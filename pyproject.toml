@@ -1,0 +1,14 @@
+[project]
+name = "syncope"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "aiogram>=3.31.0",
+    "aiogram-dialog>=2.6.0",
+    "aiosqlite>=0.22.1",
+    "jmespath>=1.1.0",
+    "mutagen>=1.48.1",
+    "pandas>=3.0.6",
+    "pyyaml>=6.0.3",
+    "sqlalchemy>=2.1.1",
+]
