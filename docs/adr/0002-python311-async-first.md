@@ -1,0 +1,32 @@
+# ADR-0002: Async-first on Python 3.11+
+
+- **Status:** Accepted
+- **Date:** 2026-10-10
+- **Source:** `docs/базовая концепция.txt` (RU), §1 (key paradigms), §2 (stack)
+
+## Context
+
+Library operations are long-running: scanning, hashing, ADB file transfers, network downloads. The control panel must stay responsive the whole time, while background tasks run in parallel.
+
+## Decision
+
+- Runtime: **Python 3.11+**.
+- A fully non-blocking I/O model:
+  - DB: `aiosqlite` + SQLAlchemy `AsyncSession`;
+  - network: `aiohttp`;
+  - external CLI (`adb`, `yt-dlp`): `asyncio.subprocess`;
+  - filesystem: `pathlib.Path` (+ `asyncio.to_thread` for synchronous APIs).
+- A single application event loop is started in `bootstrap` / `main`.
+- Known blocking libraries (e.g. `mutagen`) are called via `asyncio.to_thread`.
+- Parallelism of long-running operations is configured in `config.yaml` (e.g. `concurrent_cache_workers` for the caching pool).
+
+## Consequences
+
+**Benefits:**
+
+- The UI and background tasks never block each other; natural worker concurrency.
+
+**Trade-offs:**
+
+- Blocking calls must never appear in handlers — this requires discipline and code review.
+- Async chains are harder to debug (race conditions, task cancellation).
