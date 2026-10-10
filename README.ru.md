@@ -1,0 +1,55 @@
+# Syncope
+
+[English](README.md) | [Русский](README.ru.md)
+
+Локальный асинхронный сервис для каталогизации, интеллектуальной дедупликации и кроссплатформенной синхронизации музыкальной медиатеки между ПК (Windows) и Android-устройством (через ADB), а также управления плейлистами.
+
+> **Статус:** ранняя стадия разработки. Архитектура, документация и инструменты уже настроены; движки ещё не реализованы.
+
+## Ключевые идеи
+
+- **Гипер-настраиваемость** — поведение любого узла системы (стратегии матчинга, пулы загрузок, Master-устройство, раскладка файлов) определяется гранулярным `config/config.yaml`, который правится как вручную, так и через бота на лету.
+- **Headless-ядро с Telegram UI** — Sync/Catalog Engine работает автономно; Telegram-бот (`aiogram 3.x` + `aiogram-dialog`) — внешний пульт управления и визуализатор стейта.
+- **DDD & Data Mapper** — слои `domain` / `application` / `infra` / `db` с контрактами `Base*`; ORM-модели изолированы от доменных сущностей.
+- **Async-first** — полная неблокирующая модель I/O: диск, сеть, `adb` и CLI-подпроцессы.
+
+## Технологический стек
+
+Python 3.11+ · SQLite (aiosqlite) · SQLAlchemy 2.0 · Alembic · ruamel.yaml + pydantic · mutagen · aiohttp · jmespath · aiogram 3.x + aiogram-dialog · matplotlib · openpyxl · Fluent (i18n)
+
+Разработка: uv · ruff · mypy (strict) · pytest
+
+## Структура проекта
+
+```
+src/syncope/
+├── application/   # use-cases: каталог, матчинг, синхронизация, удаление, задачи, ...
+├── bootstrap/     # composition root, жизненный цикл приложения
+├── config/        # YAML Engine: загрузка / запись / валидация config.yaml
+├── core/          # события, порт i18n
+├── db/            # SQLAlchemy-модели, мапперы, репозитории, миграции
+├── domain/        # сущности и правила Base*
+├── infra/         # адаптеры: adb, fs, hashing, metadata, http, cache, proc
+├── plugins/       # модули расширения: ytdlp, vk_music, shazamio, tag_organizer
+└── ui/telegram/   # бот: диалоги, клавиатуры, мидлвары, презентеры, локали
+tests/             # unit / integration / e2e + factories и fixtures
+docs/adr/          # архитектурные решения (EN)
+```
+
+## Разработка
+
+```bash
+uv sync                 # установить зависимости в .venv
+uv run ruff check .     # линт
+uv run mypy             # проверка типов (strict)
+uv run pytest           # тесты
+```
+
+## Документация
+
+- Базовая концепция (RU): [`docs/базовая концепция.txt`](docs/%D0%B1%D0%B0%D0%B7%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BA%D0%BE%D0%BD%D1%86%D0%B5%D0%BF%D1%86%D0%B8%D1%8F.txt)
+- ADR (EN): [`docs/adr/README.md`](docs/adr/README.md)
+
+## Лицензия
+
+См. [LICENSE](LICENSE).
