@@ -10,8 +10,8 @@ The project starts from scratch, and the quality profile (linting, typing, tests
 
 ## Decision
 
-- **Environment and dependencies:** `uv` (`pyproject.toml` + `uv.lock`), Python 3.11+ (the project `.venv` runs 3.12).
-- **Linting and formatting:** `ruff` (config in `pyproject.toml`: `target-version = py311`, `line-length = 120`, first-party `syncope`, rules E/W/F/I/N/UP/B/A/C4/SIM/RUF).
+- **Environment and dependencies:** `uv` (`pyproject.toml` + `uv.lock`), Python 3.12+ (raised from 3.11 by [ADR-0016](0016-python312-runtime.md)).
+- **Linting and formatting:** `ruff` (config in `pyproject.toml`: `target-version = py312`, `line-length = 120`, first-party `syncope`, rules E/W/F/I/N/UP/B/A/C4/SIM/RUF).
 - **Typing:** `mypy` in `strict` mode, `mypy_path = src`, the `pydantic.mypy` plugin.
 - **Tests:** `pytest` + `pytest-asyncio` (`asyncio_mode = auto`). Development dependencies live in `[dependency-groups] dev`, not in runtime.
 - **Test pyramid:**

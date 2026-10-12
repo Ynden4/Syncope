@@ -1,7 +1,7 @@
 [project]
 name = "syncope"
 version = "0.1.0"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "aiogram>=3.31.0",
     "aiogram-dialog>=2.6.0",
@@ -16,6 +16,7 @@ dependencies = [
     "matplotlib>=3.11.2",
     "openpyxl>=3.1.5",
     "ruamel-yaml>=0.19.1",
+    "pure-python-adb-reborn>=1.0.0",
 ]
 
 [dependency-groups]
@@ -34,7 +35,7 @@ build-backend = "hatchling.build"
 packages = ["src/syncope"]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 line-length = 120
 src = ["src", "tests"]
 
@@ -50,7 +51,7 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 mypy_path = "src"
 files = ["src/syncope"]
 plugins = ["pydantic.mypy"]
@@ -70,6 +71,7 @@ module = [
     "matplotlib.*",
     "mutagen.*",
     "openpyxl.*",
+    "ppadb.*",
     "ruamel.*",
 ]
 ignore_missing_imports = true

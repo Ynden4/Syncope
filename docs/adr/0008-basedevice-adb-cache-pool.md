@@ -1,6 +1,6 @@
 # ADR-0008: BaseDevice — WindowsDevice and AndroidDevice (ADB-only)
 
-- **Status:** Accepted
+- **Status:** Accepted — transport amended by [ADR-0017](0017-android-transport-ppadb.md) (`pure-python-adb-reborn` replaces `adb` CLI subprocess calls)
 - **Date:** 2026-10-10
 - **Source:** `docs/базовая концепция.txt` (RU), §4.3
 
@@ -14,10 +14,10 @@ Synchronization operates on two physically different storage nodes: the local Wi
 
 - **`WindowsDevice`:** direct access to the local filesystem via `pathlib`.
 - **`AndroidDevice` (ADB-only at start):**
-  - interaction via the `adb` CLI (USB and Wi-Fi `adb connect` mode), calls through `asyncio.subprocess` (ADR-0002);
-  - directory scanning — `adb shell`;
-  - file transfer — `adb push` / `adb pull`;
-  - deletion — `adb shell rm`.
+  - interaction via the Python-native ADB client `pure-python-adb-reborn` (ADR-0016), USB and Wi-Fi (`adb connect`) modes;
+  - directory scanning — remote `shell` listing;
+  - file transfer — push / pull over the ADB sync protocol;
+  - deletion — remote `shell rm`.
 - **Caching pool:** when byte-level analysis/hashing is required but impossible or inefficient on Android itself, file **slices** are downloaded into a temporary PC cache. Slice size and the number of concurrent workers come from the `hashing` config section (`concurrent_cache_workers`).
 
 ## Consequences
@@ -29,5 +29,5 @@ Synchronization operates on two physically different storage nodes: the local Wi
 
 **Trade-offs:**
 
-- `adb` is an external system dependency (must be in PATH, the device must be authorized).
+- Device connectivity still relies on the ADB stack (an authorized device / an established connection); the client library replaces only the CLI transport.
 - Transfers are long and interruptible — progress and timeouts belong to the task subsystem (Task Progress, ADR-0001).

@@ -11,11 +11,11 @@
 - **Гипер-настраиваемость** — поведение любого узла системы (стратегии матчинга, пулы загрузок, Master-устройство, раскладка файлов) определяется гранулярным `config/config.yaml`, который правится как вручную, так и через бота на лету.
 - **Headless-ядро с Telegram UI** — Sync/Catalog Engine работает автономно; Telegram-бот (`aiogram 3.x` + `aiogram-dialog`) — внешний пульт управления и визуализатор стейта.
 - **DDD & Data Mapper** — слои `domain` / `application` / `infra` / `db` с контрактами `Base*`; ORM-модели изолированы от доменных сущностей.
-- **Async-first** — полная неблокирующая модель I/O: диск, сеть, `adb` и CLI-подпроцессы.
+- **Async-first** — полная неблокирующая модель I/O: диск, сеть, ADB (`pure-python-adb-reborn`) и CLI-подпроцессы.
 
 ## Технологический стек
 
-Python 3.11+ · SQLite (aiosqlite) · SQLAlchemy 2.0 · Alembic · ruamel.yaml + pydantic · mutagen · aiohttp · jmespath · aiogram 3.x + aiogram-dialog · matplotlib · openpyxl · Fluent (i18n)
+Python 3.12+ · SQLite (aiosqlite) · SQLAlchemy 2.0 · Alembic · ruamel.yaml + pydantic · mutagen · aiohttp · jmespath · pure-python-adb-reborn · aiogram 3.x + aiogram-dialog · matplotlib · openpyxl · Fluent (i18n)
 
 Разработка: uv · ruff · mypy (strict) · pytest
 
