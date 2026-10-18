@@ -1,8 +1,13 @@
+"""Domain models for audio tracks (ADR-0006)."""
+
+import hashlib
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Self
 
 from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.tracks.errors import InvalidTrackDurationError
 
 
 class TrackFormat(StrEnum):
@@ -16,8 +21,7 @@ class TrackFormat(StrEnum):
     OGA = "oga"
     WAV = "wav"
     AIFF = "aiff"
-    DSF = "dsf"
-    DFF = "dff"
+    DSD = "dsd"
     ALAC = "alac"
     APE = "ape"
     M4A = "m4a"
@@ -25,8 +29,28 @@ class TrackFormat(StrEnum):
     M4R = "m4r"
 
 
-class InvalidTrackDurationError(ValueError):
-    """Raised when a track duration is not a positive number of seconds."""
+def _normalize_meta(value: str | None) -> str:
+    """Minimal meta normalization: casefold plus whitespace collapsing (ADR-0006)."""
+    return " ".join((value or "").casefold().split())
+
+
+@dataclass(frozen=True, slots=True)
+class TrackId:
+    """Stable identity of a logical track: the meta-hash of ADR-0006.
+
+    Computed as SHA-256 over normalized `artist|title|duration`. It is the
+    business key for matching, deduplication and lookup. For the database use
+    a surrogate primary key with a unique index on this value: editing tags
+    (e.g. via the tag organizer) changes the hash.
+    """
+
+    value: str
+
+    @classmethod
+    def from_meta(cls, artist: str | None, title: str | None, duration: "TrackDuration") -> Self:
+        """Build the meta-hash from artist, title and duration."""
+        payload = f"{_normalize_meta(artist)}|{_normalize_meta(title)}|{duration.value}"
+        return cls(value=hashlib.sha256(payload.encode("utf-8")).hexdigest())
 
 
 @dataclass(slots=True, frozen=True)
@@ -62,6 +86,11 @@ class Track:
     title: str | None = None
     locations: frozenset[DeviceLocation] | None = None
 
+    @property
+    def track_id(self) -> TrackId:
+        """Identity of the track: meta-hash of artist, title and duration (ADR-0006)."""
+        return TrackId.from_meta(self.artist, self.title, self.duration)
+
 
 @dataclass(slots=True)
 class TrackList:
@@ -76,6 +105,7 @@ class TrackList:
                 self.tracks.append(item)
 
     def remove(self, item: Track) -> None:
+        #ValueError убрать надо, заменить на ошибку домена соответствующую
         """Remove a track; raises `ValueError` if it is not in the list."""
         self.tracks.remove(item)
 

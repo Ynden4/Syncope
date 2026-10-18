@@ -1,15 +1,19 @@
+"""Port contract for storage node transports (variant A: thin descriptor + rich port)."""
+
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.paths.models import DeviceLocation, RelativePath
+from syncope.domain.snapshots.models import DeviceSnapshot
 
 
 class BaseDevice(ABC):
     """Contract of a storage node transport (ADR-0008).
 
-    Concrete implementations (`WindowsDevice`, `AndroidDevice`) live in `syncope.infra`.
+    Concrete implementations (`WindowsDevice`, `AndroidDevice`) live in
+    `syncope.infra`; application services receive them via the constructor.
     """
 
     @property
@@ -19,7 +23,11 @@ class BaseDevice(ABC):
 
     @abstractmethod
     async def scan(self, path: RelativePath) -> Sequence[DeviceLocation]:
-        """List files under a library-relative path."""
+        """List files under a library-relative path (a subtree of one slot root)."""
+
+    @abstractmethod
+    async def full_scan(self) -> Sequence[DeviceLocation]:
+        """List all files under the device roots, skipping excluded folders."""
 
     @abstractmethod
     async def exists(self, location: DeviceLocation) -> bool:
@@ -40,3 +48,11 @@ class BaseDevice(ABC):
     @abstractmethod
     async def read_slice(self, location: DeviceLocation, offset: int, size: int) -> bytes:
         """Read a byte slice for hashing (caching pool, ADR-0008)."""
+
+    @abstractmethod
+    async def take_snapshot(self) -> DeviceSnapshot:
+        """Take a snapshot of the whole device (all roots, skipping excluded folders)."""
+
+    @abstractmethod
+    async def take_snapshot_for(self, locations: Iterable[DeviceLocation]) -> DeviceSnapshot:
+        """Take a snapshot covering the given locations (a single file or several)."""

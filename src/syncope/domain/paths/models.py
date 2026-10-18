@@ -1,3 +1,5 @@
+"""Domain value objects for device and library paths (ADR-0007)."""
+
 from dataclasses import dataclass
 from pathlib import PurePath
 
@@ -14,6 +16,19 @@ class DeviceLocation:
 
 @dataclass(slots=True, frozen=True)
 class RelativePath:
-    """Library-relative path, independent of a device's file layout."""
+    """Path within a library slot, independent of a device's file layout."""
 
     value: PurePath
+
+
+@dataclass(frozen=True, slots=True)
+class CanonicalPath:
+    """Canonical identity of a file in the library: a slot plus the path within it.
+
+    Roots sharing a slot mirror the same section (ADR-0007). Resolution of
+    identical relative paths across different slots is an open design point and
+    is intentionally not handled here yet.
+    """
+
+    slot: str
+    path: RelativePath

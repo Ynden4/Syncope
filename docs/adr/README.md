@@ -23,5 +23,7 @@ The records are derived from [`../базовая концепция.txt`](../%D0
 | [0015](0015-dev-tooling-quality.md) | Development tooling and quality profile | Accepted |
 | [0016](0016-python312-runtime.md) | Runtime baseline: Python 3.12+ (`pure-python-adb-reborn`) | Accepted (amends 0002) |
 | [0017](0017-android-transport-ppadb.md) | Android transport: abandoning the `adb` CLI for `pure-python-adb-reborn` | Accepted (amends 0008) |
+| [0018](0018-db-top-level-layer.md) | Persistence as a dedicated top-level layer (`syncope/db/`) | Accepted (clarifies 0003, 0004) |
+| [0019](0019-naming-entities-vs-contracts.md) | Naming: plain entities, `Base*` reserved for contracts | Accepted (clarifies 0003, 0006, 0007) |
 
 Record format — the classic ADR: **Status / Context / Decision / Consequences**.
