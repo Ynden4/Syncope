@@ -51,8 +51,13 @@ class BaseDevice(ABC):
 
     @abstractmethod
     async def take_snapshot(self) -> DeviceSnapshot:
-        """Take a snapshot of the whole device (all roots, skipping excluded folders)."""
+        """Observe all roots; record roots/exclusions and set complete only on success."""
 
     @abstractmethod
     async def take_snapshot_for(self, locations: Iterable[DeviceLocation]) -> DeviceSnapshot:
-        """Take a snapshot covering the given locations (a single file or several)."""
+        """Use LOCATIONS scope containing every requested path, including absent files.
+
+        Never compare this observation against a LIBRARY snapshot. All file
+        operations must verify resolved containment and reject symlinks/junctions;
+        lexical domain validation alone is not a filesystem security boundary.
+        """

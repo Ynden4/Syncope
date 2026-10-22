@@ -1,13 +1,14 @@
 """Domain models for cross-cutting deletion (Omni-Delete, ADR-0011)."""
 
-from dataclasses import dataclass, field
+from collections.abc import Iterable
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Self
 
 from syncope.domain.deletion.errors import InvalidDeletionStepError, UnscannedTrackError
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.paths.models import DeviceLocation
-from syncope.domain.tracks.models import Track
+from syncope.domain.tracks.models import Track, TrackId
 
 
 class DeletionStep(StrEnum):
@@ -42,6 +43,11 @@ class DeletionStepRecord:
     status: DeletionStepStatus = DeletionStepStatus.PENDING
     error: str | None = None
 
+    def __setattr__(self, name: str, value: object) -> None:
+        if name in {"step", "target"} and hasattr(self, name):
+            raise AttributeError("planned step and target cannot be reassigned")
+        object.__setattr__(self, name, value)
+
     def __post_init__(self) -> None:
         if self.step is DeletionStep.DELETE_FILE:
             if not isinstance(self.target, DeviceLocation):
@@ -53,34 +59,37 @@ class DeletionStepRecord:
             raise InvalidDeletionStepError("mark_db_deleted step must not have a target")
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class DeletionPlan:
-    """Ordered steps of one Omni-Delete operation over a single track.
+    """Fixed operation identity and targets; only step progress is mutable."""
 
-    The plan carries the track itself and resolves concrete per-device
-    locations from it, so deletion works on real file locations and is immune
-    to path canonicalization and collision questions (ADR-0011).
-    """
+    track_id: TrackId
+    steps: tuple[DeletionStepRecord, ...]
 
-    track: Track
-    steps: list[DeletionStepRecord] = field(default_factory=list)
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "steps", tuple(self.steps))
+        if not self.steps or self.steps[0].step is not DeletionStep.MARK_DB_DELETED:
+            raise InvalidDeletionStepError("deletion plan must start with the database mark")
 
     @classmethod
-    def for_track(cls, track: Track) -> Self:
+    def for_track(cls, track: Track, *, playlist_devices: Iterable[DeviceId]) -> Self:
         """Build the default plan from the track's known locations.
 
         Raises `UnscannedTrackError` when the locations are unknown; a track
-        present on no device still gets the database mark step. Steps are
-        built in deterministic order.
+        present on no device still gets database and playlist cleanup steps.
+        The caller must supply the complete managed-device/playlist scope,
+        including devices with no audio file. Steps are deterministic.
         """
         if track.locations is None:
             raise UnscannedTrackError("cannot plan deletion for a track with unknown locations")
         locations = tuple(sorted(track.locations, key=lambda loc: (loc.device_id.value, loc.raw_path)))
         steps = [DeletionStepRecord(DeletionStep.MARK_DB_DELETED)]
         steps.extend(DeletionStepRecord(DeletionStep.DELETE_FILE, target=location) for location in locations)
-        devices = list(dict.fromkeys(location.device_id for location in locations))
+        devices = sorted(
+            {*playlist_devices, *(location.device_id for location in locations)}, key=lambda item: item.value
+        )
         steps.extend(DeletionStepRecord(DeletionStep.PURGE_PLAYLISTS, target=device) for device in devices)
-        return cls(track=track, steps=steps)
+        return cls(track_id=track.track_id, steps=tuple(steps))
 
     @property
     def is_complete(self) -> bool:

@@ -1,9 +1,10 @@
 """Domain value objects for device and library paths (ADR-0007)."""
 
 from dataclasses import dataclass
-from pathlib import PurePath
+from pathlib import PurePath, PurePosixPath, PureWindowsPath
 
 from syncope.domain.devices.models import DeviceId
+from syncope.domain.paths.errors import InvalidPathError
 
 
 @dataclass(frozen=True, slots=True)
@@ -13,6 +14,13 @@ class DeviceLocation:
     device_id: DeviceId
     raw_path: str
 
+    def __post_init__(self) -> None:
+        if not self.raw_path or any(ord(char) < 32 for char in self.raw_path):
+            raise InvalidPathError("device location must not be empty or contain control characters")
+        posix, windows = PurePosixPath(self.raw_path), PureWindowsPath(self.raw_path)
+        if not (posix.is_absolute() or windows.is_absolute()) or ".." in posix.parts or ".." in windows.parts:
+            raise InvalidPathError("device location must be absolute and contain no parent traversal")
+
 
 @dataclass(slots=True, frozen=True)
 class RelativePath:
@@ -20,15 +28,29 @@ class RelativePath:
 
     value: PurePath
 
+    def __post_init__(self) -> None:
+        path = self.value
+        if path.anchor or ".." in path.parts:
+            raise InvalidPathError("library path must be relative and must not contain parent traversal")
+        # Backslashes in POSIX names would become separators on Windows.
+        if any("\\" in part or PureWindowsPath(part).drive for part in path.parts):
+            raise InvalidPathError("library path contains an ambiguous separator or drive")
+        if any(ord(char) < 32 for char in str(path)):
+            raise InvalidPathError("library path contains control characters")
+        object.__setattr__(self, "value", PurePosixPath(*path.parts))
+
 
 @dataclass(frozen=True, slots=True)
 class CanonicalPath:
     """Canonical identity of a file in the library: a slot plus the path within it.
 
-    Roots sharing a slot mirror the same section (ADR-0007). Resolution of
-    identical relative paths across different slots is an open design point and
-    is intentionally not handled here yet.
+    Roots sharing a slot mirror the same section (ADR-0007). Different slots
+    are deliberately distinct identities even when relative paths coincide.
     """
 
     slot: str
     path: RelativePath
+
+    def __post_init__(self) -> None:
+        if not self.slot.strip():
+            raise InvalidPathError("canonical slot must not be empty")

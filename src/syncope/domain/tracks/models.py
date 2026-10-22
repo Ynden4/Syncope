@@ -1,13 +1,15 @@
 """Domain models for audio tracks (ADR-0006)."""
 
 import hashlib
+import json
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Self
+from uuid import uuid4
 
 from syncope.domain.paths.models import DeviceLocation
-from syncope.domain.tracks.errors import InvalidTrackDurationError
+from syncope.domain.tracks.errors import InvalidTrackDurationError, InvalidTrackIdError, TrackNotInListError
 
 
 class TrackFormat(StrEnum):
@@ -36,20 +38,25 @@ def _normalize_meta(value: str | None) -> str:
 
 @dataclass(frozen=True, slots=True)
 class TrackId:
-    """Stable identity of a logical track: the meta-hash of ADR-0006.
+    """Opaque persistent identity; unrelated to editable metadata (ADR-0020)."""
 
-    Computed as SHA-256 over normalized `artist|title|duration`. It is the
-    business key for matching, deduplication and lookup. For the database use
-    a surrogate primary key with a unique index on this value: editing tags
-    (e.g. via the tag organizer) changes the hash.
-    """
+    value: str = field(default_factory=lambda: uuid4().hex)
+
+    def __post_init__(self) -> None:
+        if not self.value.strip():
+            raise InvalidTrackIdError("track id must not be empty")
+
+
+@dataclass(frozen=True, slots=True)
+class TrackMetaHash:
+    """Non-unique candidate lookup key, never a primary key."""
 
     value: str
 
     @classmethod
     def from_meta(cls, artist: str | None, title: str | None, duration: "TrackDuration") -> Self:
         """Build the meta-hash from artist, title and duration."""
-        payload = f"{_normalize_meta(artist)}|{_normalize_meta(title)}|{duration.value}"
+        payload = json.dumps([_normalize_meta(artist), _normalize_meta(title), duration.value], ensure_ascii=False)
         return cls(value=hashlib.sha256(payload.encode("utf-8")).hexdigest())
 
 
@@ -60,7 +67,7 @@ class TrackDuration:
     value: int
 
     def __post_init__(self) -> None:
-        if self.value <= 0:
+        if type(self.value) is not int or self.value <= 0:
             raise InvalidTrackDurationError(f"track duration must be positive, got {self.value}")
 
     def get_duration_text(self) -> str:
@@ -72,7 +79,7 @@ class TrackDuration:
         return f"{minutes}:{seconds:02d}"
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, eq=False)
 class Track:
     """Audio track: metadata plus device presence.
 
@@ -85,33 +92,47 @@ class Track:
     artist: str | None = None
     title: str | None = None
     locations: frozenset[DeviceLocation] | None = None
+    track_id: TrackId = field(default_factory=TrackId)
+    is_deleted: bool = False
+
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "track_id" and hasattr(self, "track_id"):
+            raise AttributeError("track identity cannot be reassigned")
+        object.__setattr__(self, name, value)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Track):
+            return NotImplemented
+        return self.track_id == other.track_id
 
     @property
-    def track_id(self) -> TrackId:
-        """Identity of the track: meta-hash of artist, title and duration (ADR-0006)."""
-        return TrackId.from_meta(self.artist, self.title, self.duration)
+    def meta_hash(self) -> TrackMetaHash:
+        """Non-unique lookup hint; changes when metadata changes."""
+        return TrackMetaHash.from_meta(self.artist, self.title, self.duration)
 
 
 @dataclass(slots=True)
 class TrackList:
-    """Ordered collection of tracks; order is meaningful for playlists."""
+    """Ordered entries, including repetitions (playlist semantics).
+
+    Catalog uniqueness is enforced by the repository's stable TrackId key.
+    """
 
     tracks: list[Track]
 
     def add_tracks(self, *items: Track) -> None:
-        """Append tracks that are not in the list yet, preserving order."""
-        for item in items:
-            if item not in self.tracks:
-                self.tracks.append(item)
+        """Append entries in linear time, preserving intentional repetitions."""
+        self.tracks.extend(items)
 
     def remove(self, item: Track) -> None:
-        #ValueError убрать надо, заменить на ошибку домена соответствующую
-        """Remove a track; raises `ValueError` if it is not in the list."""
+        """Remove a track; raises `TrackNotInListError` if it is not in the list."""
+        if item not in self.tracks:
+            raise TrackNotInListError("track is not in the list")
         self.tracks.remove(item)
 
     def extend(self, items: Iterable[Track]) -> None:
-        """Append many tracks, preserving order and uniqueness."""
-        self.add_tracks(*items)
+        """Append an iterable without materializing it as positional arguments."""
+        self.tracks.extend(items)
 
     def __iter__(self) -> Iterator[Track]:
         return iter(self.tracks)

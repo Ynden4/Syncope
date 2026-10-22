@@ -15,7 +15,7 @@
 
 ## Технологический стек
 
-Python 3.12+ · SQLite (aiosqlite) · SQLAlchemy 2.0 · Alembic · ruamel.yaml + pydantic · mutagen · aiohttp · jmespath · pure-python-adb-reborn · aiogram 3.x + aiogram-dialog · matplotlib · openpyxl · Fluent (i18n)
+Python 3.12+ · SQLite (aiosqlite) · SQLAlchemy 2.1.4 · Alembic · ruamel.yaml + pydantic · mutagen · aiohttp · jmespath · pure-python-adb-reborn · aiogram 3.x + aiogram-dialog · matplotlib · openpyxl · Fluent (i18n)
 
 Разработка: uv · ruff · mypy (strict) · pytest
 
@@ -28,7 +28,7 @@ src/syncope/
 ├── config/        # YAML Engine: загрузка / запись / валидация config.yaml
 ├── core/          # события, порт i18n
 ├── db/            # SQLAlchemy-модели, мапперы, репозитории, миграции
-├── domain/        # сущности и правила Base*
+├── domain/        # сущности, объекты-значения, правила и порты
 ├── infra/         # адаптеры: adb, fs, hashing, metadata, http, cache, proc
 ├── plugins/       # модули расширения: ytdlp, vk_music, shazamio, tag_organizer
 └── ui/telegram/   # бот: диалоги, клавиатуры, мидлвары, презентеры, локали
@@ -41,6 +41,7 @@ docs/adr/          # архитектурные решения (EN)
 ```bash
 uv sync                 # установить зависимости в .venv
 uv run ruff check .     # линт
+uv run ruff format --check . # форматирование
 uv run mypy             # проверка типов (strict)
 uv run pytest           # тесты
 ```
@@ -52,4 +53,4 @@ uv run pytest           # тесты
 
 ## Лицензия
 
-См. [LICENSE](LICENSE).
+Лицензия пока не выбрана; пустой файл LICENSE не предоставляет прав на использование.

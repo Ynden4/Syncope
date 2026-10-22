@@ -1,11 +1,12 @@
 """Comparison of two device snapshots (ADR-0010)."""
 
-from syncope.domain.snapshots.errors import SnapshotDeviceMismatchError
+from syncope.domain.devices.models import path_key
+from syncope.domain.snapshots.errors import SnapshotCoverageError, SnapshotDeviceMismatchError
 from syncope.domain.snapshots.models import DeviceSnapshot, SnapshotDiff, TrackSnapshot
 
 
 def compare_snapshots(old: DeviceSnapshot, new: DeviceSnapshot) -> SnapshotDiff:
-    """Compare two snapshots of one device, matching entries by raw path.
+    """Compare complete snapshots with identical coverage using platform path keys.
 
     An entry counts as `modified` when its size or modification time differs;
     probe-only fields (bitrate, duration) are ignored so that lazy probing
@@ -14,8 +15,10 @@ def compare_snapshots(old: DeviceSnapshot, new: DeviceSnapshot) -> SnapshotDiff:
     """
     if old.device_id != new.device_id:
         raise SnapshotDeviceMismatchError("cannot compare snapshots of different devices")
-    old_by_path = {entry.location.raw_path: entry for entry in old.entries}
-    new_by_path = {entry.location.raw_path: entry for entry in new.entries}
+    if old.kind is not new.kind or not old.complete or not new.complete or old.coverage != new.coverage:
+        raise SnapshotCoverageError("comparison requires complete snapshots of the same platform and coverage")
+    old_by_path = {path_key(old.kind, entry.location.raw_path): entry for entry in old.entries}
+    new_by_path = {path_key(new.kind, entry.location.raw_path): entry for entry in new.entries}
     added = tuple(new_by_path[path] for path in sorted(new_by_path.keys() - old_by_path.keys()))
     removed = tuple(old_by_path[path] for path in sorted(old_by_path.keys() - new_by_path.keys()))
     modified: list[tuple[TrackSnapshot, TrackSnapshot]] = []

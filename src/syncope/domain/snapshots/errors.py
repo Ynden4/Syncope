@@ -9,3 +9,7 @@ class InvalidDeviceSnapshotError(DomainError):
 
 class SnapshotDeviceMismatchError(DomainError):
     """Raised when snapshots of different devices are compared."""
+
+
+class SnapshotCoverageError(DomainError):
+    """Snapshots are incomplete or have incompatible observation scopes."""

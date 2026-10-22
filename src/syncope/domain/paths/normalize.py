@@ -5,15 +5,32 @@ different slots, and a file mirrored under several roots of one slot, are not
 resolved to a single identity here.
 """
 
-from pathlib import PurePath, PurePosixPath, PureWindowsPath
+from pathlib import PurePath, PureWindowsPath
 
-from syncope.domain.devices.models import Device, DeviceKind, DeviceRoot
+from syncope.domain.devices.models import Device, DeviceKind, DeviceRoot, device_path
+from syncope.domain.paths.errors import InvalidPathError
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation, RelativePath
 
 
 def _pure(kind: DeviceKind, raw: str) -> PurePath:
     """Build a path of the flavour matching the device kind (Windows paths are case-insensitive)."""
-    return PureWindowsPath(raw) if kind is DeviceKind.WINDOWS else PurePosixPath(raw)
+    return device_path(kind, raw)
+
+
+def _join(canonical: CanonicalPath, device: Device, root: DeviceRoot) -> DeviceLocation:
+    if device.kind is DeviceKind.WINDOWS:
+        for part in canonical.path.value.parts:
+            if (
+                any(char in '<>:"|?*' for char in part)
+                or part.endswith((".", " "))
+                or PureWindowsPath(part).is_reserved()
+            ):
+                raise InvalidPathError(f"name cannot be represented safely on Windows: {part!r}")
+    root_path = _pure(device.kind, root.raw)
+    raw = root_path.joinpath(*canonical.path.value.parts)
+    if not raw.is_relative_to(root_path):
+        raise InvalidPathError("destination escapes its library root")
+    return DeviceLocation(device_id=device.device_id, raw_path=str(raw))
 
 
 def to_canonical(location: DeviceLocation, device: Device) -> CanonicalPath | None:
@@ -47,8 +64,7 @@ def to_locations(canonical: CanonicalPath, device: Device) -> tuple[DeviceLocati
     for root in device.roots:
         if root.slot != canonical.slot:
             continue
-        raw = _pure(device.kind, root.raw).joinpath(*canonical.path.value.parts)
-        locations.append(DeviceLocation(device_id=device.device_id, raw_path=str(raw)))
+        locations.append(_join(canonical, device, root))
     return tuple(locations)
 
 
@@ -57,5 +73,4 @@ def to_target(canonical: CanonicalPath, device: Device) -> DeviceLocation | None
     root = device.target_root
     if root.slot != canonical.slot:
         return None
-    raw = _pure(device.kind, root.raw).joinpath(*canonical.path.value.parts)
-    return DeviceLocation(device_id=device.device_id, raw_path=str(raw))
+    return _join(canonical, device, root)

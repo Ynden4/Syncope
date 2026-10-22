@@ -15,7 +15,7 @@ Local async service for cataloging, intelligent deduplication and cross-platform
 
 ## Tech stack
 
-Python 3.12+ · SQLite (aiosqlite) · SQLAlchemy 2.0 · Alembic · ruamel.yaml + pydantic · mutagen · aiohttp · jmespath · pure-python-adb-reborn · aiogram 3.x + aiogram-dialog · matplotlib · openpyxl · Fluent (i18n)
+Python 3.12+ · SQLite (aiosqlite) · SQLAlchemy 2.1.4 · Alembic · ruamel.yaml + pydantic · mutagen · aiohttp · jmespath · pure-python-adb-reborn · aiogram 3.x + aiogram-dialog · matplotlib · openpyxl · Fluent (i18n)
 
 Development: uv · ruff · mypy (strict) · pytest
 
@@ -28,7 +28,7 @@ src/syncope/
 ├── config/        # YAML Engine: config.yaml loader / writer / validators
 ├── core/          # events, i18n port
 ├── db/            # SQLAlchemy models, mappers, repositories, migrations
-├── domain/        # Base* entities and rules
+├── domain/        # entities, value objects, rules and ports
 ├── infra/         # adapters: adb, fs, hashing, metadata, http, cache, proc
 ├── plugins/       # extension modules: ytdlp, vk_music, shazamio, tag_organizer
 └── ui/telegram/   # bot: dialogs, keyboards, middlewares, presenters, locales
@@ -41,6 +41,7 @@ docs/adr/          # architectural decision records (EN)
 ```bash
 uv sync                 # install dependencies into .venv
 uv run ruff check .     # lint
+uv run ruff format --check . # formatting
 uv run mypy             # type-check (strict)
 uv run pytest           # tests
 ```
@@ -52,4 +53,4 @@ uv run pytest           # tests
 
 ## License
 
-See [LICENSE](LICENSE).
+No license has been selected yet; the empty LICENSE file does not grant usage rights.
