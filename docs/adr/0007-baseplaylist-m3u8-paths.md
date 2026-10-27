@@ -1,6 +1,6 @@
 # ADR-0007: BasePlaylist — .m3u8 Format and Path Normalization
 
-- **Status:** Accepted
+- **Status:** Accepted — amended by [ADR-0020](0020-domain-safety-and-identity.md) (path safety)
 - **Date:** 2026-10-10
 - **Source:** `docs/базовая концепция.txt` (RU), §4.2
 

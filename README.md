@@ -4,18 +4,18 @@
 
 Local async service for cataloging, intelligent deduplication and cross-platform synchronization of a music library between a Windows PC and an Android device (via ADB), with playlist management.
 
-> **Status:** early development. Architecture, documentation and tooling are in place; the engines are not implemented yet.
+> **Status:** early development. The domain layer with unit tests, architecture documentation and tooling are in place; persistence, application services and engines are not implemented yet.
 
 ## Key ideas
 
 - **Hyper-configurability** — behavior of every system node (matching strategies, download pools, master device, file layout) is defined by a granular `config/config.yaml`, editable both by hand and via the bot at runtime.
 - **Headless core with a Telegram UI** — the Sync/Catalog Engine runs autonomously; the Telegram bot (`aiogram 3.x` + `aiogram-dialog`) is an external control panel and state visualizer.
 - **DDD & Data Mapper** — `domain` / `application` / `infra` / `db` layers with `Base*` contracts; ORM models are isolated from domain entities.
-- **Async-first** — fully non-blocking I/O: disk, network, ADB (`pure-python-adb-reborn`) and CLI subprocesses.
+- **Async-first** — fully non-blocking I/O: disk, network, ADB (`async_adbutils`) and CLI subprocesses.
 
 ## Tech stack
 
-Python 3.12+ · SQLite (aiosqlite) · SQLAlchemy 2.1.4 · Alembic · ruamel.yaml + pydantic · mutagen · aiohttp · jmespath · pure-python-adb-reborn · aiogram 3.x + aiogram-dialog · matplotlib · openpyxl · Fluent (i18n)
+Python 3.12+ · SQLite (aiosqlite) · SQLAlchemy 2.1.4 · Alembic · ruamel.yaml + pydantic · mutagen · aiohttp · jmespath · async_adbutils · aiogram 3.x + aiogram-dialog · matplotlib · openpyxl · Fluent (i18n)
 
 Development: uv · ruff · mypy (strict) · pytest
 

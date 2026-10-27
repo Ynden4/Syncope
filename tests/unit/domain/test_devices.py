@@ -1,19 +1,20 @@
 """Unit tests for storage node models and the transport port (ADR-0008)."""
 
 import dataclasses
-from collections.abc import Iterable, Sequence
-from pathlib import Path, PurePosixPath
+from collections.abc import Iterable
+from pathlib import Path
 
 import pytest
 
 from factories.devices import ANDROID_ROOT, WINDOWS_ROOT, make_android_device, make_root, make_windows_device
-from factories.paths import make_location
+from factories.paths import make_canonical, make_location
 from factories.snapshots import make_snapshot
 from syncope.domain.devices.errors import EmptyDeviceIdError, EmptyDeviceRootError, InvalidDeviceRootsError
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot
 from syncope.domain.devices.ports import BaseDevice
-from syncope.domain.paths.models import DeviceLocation, RelativePath
-from syncope.domain.snapshots.models import DeviceSnapshot
+from syncope.domain.devices.scan import FilePrecondition, ScanProgressCallback, ScanResult
+from syncope.domain.paths.models import CanonicalPath, DeviceLocation
+from syncope.domain.snapshots.models import SnapshotResult
 
 
 class TestDeviceId:
@@ -136,32 +137,47 @@ class _CompleteTransport(BaseDevice):
     def device_id(self) -> DeviceId:
         return self._device_id
 
-    async def scan(self, path: RelativePath) -> Sequence[DeviceLocation]:
-        return ()
+    async def scan(
+        self,
+        path: CanonicalPath,
+        *,
+        on_progress: ScanProgressCallback | None = None,
+    ) -> ScanResult:
+        return ScanResult(entries=())
 
-    async def full_scan(self) -> Sequence[DeviceLocation]:
-        return ()
+    async def full_scan(self, *, on_progress: ScanProgressCallback | None = None) -> ScanResult:
+        return ScanResult(entries=())
 
     async def exists(self, location: DeviceLocation) -> bool:
         return False
 
-    async def push(self, local: Path, location: DeviceLocation) -> None:
+    async def push(self, local: Path, location: DeviceLocation, *, expected: FilePrecondition) -> None:
         return None
 
-    async def pull(self, location: DeviceLocation, local: Path) -> None:
+    async def pull(self, location: DeviceLocation, local: Path, *, expected: FilePrecondition) -> None:
         return None
 
-    async def remove(self, location: DeviceLocation) -> None:
+    async def remove(self, location: DeviceLocation, *, expected: FilePrecondition) -> None:
         return None
 
     async def read_slice(self, location: DeviceLocation, offset: int, size: int) -> bytes:
         return b""
 
-    async def take_snapshot(self) -> DeviceSnapshot:
-        return make_snapshot(device_id=self._device_id.value)
+    async def take_snapshot(
+        self,
+        path: CanonicalPath | None = None,
+        *,
+        on_progress: ScanProgressCallback | None = None,
+    ) -> SnapshotResult:
+        return SnapshotResult(snapshot=make_snapshot(device_id=self._device_id.value))
 
-    async def take_snapshot_for(self, locations: Iterable[DeviceLocation]) -> DeviceSnapshot:
-        return make_snapshot(device_id=self._device_id.value)
+    async def take_snapshot_for(
+        self,
+        locations: Iterable[DeviceLocation],
+        *,
+        on_progress: ScanProgressCallback | None = None,
+    ) -> SnapshotResult:
+        return SnapshotResult(snapshot=make_snapshot(device_id=self._device_id.value))
 
 
 class _IncompleteTransport(BaseDevice):
@@ -193,8 +209,8 @@ class TestBaseDevicePort:
         transport = _CompleteTransport(DeviceId(value="pc"))
         location = make_location("pc")
 
-        assert await transport.scan(RelativePath(value=PurePosixPath("Artist"))) == ()
+        assert await transport.scan(make_canonical()) == ScanResult(entries=())
         assert await transport.exists(location) is False
         assert await transport.read_slice(location, 0, 1) == b""
-        assert (await transport.take_snapshot()).device_id == transport.device_id
-        assert (await transport.take_snapshot_for([location])).device_id == transport.device_id
+        assert (await transport.take_snapshot()).snapshot.device_id == transport.device_id
+        assert (await transport.take_snapshot_for([location])).snapshot.device_id == transport.device_id

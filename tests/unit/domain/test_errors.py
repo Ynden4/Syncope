@@ -3,7 +3,14 @@
 import pytest
 
 from syncope.domain.deletion.errors import InvalidDeletionStepError, UnscannedTrackError
-from syncope.domain.devices.errors import EmptyDeviceIdError, EmptyDeviceRootError, InvalidDeviceRootsError
+from syncope.domain.devices.errors import (
+    EmptyDeviceIdError,
+    EmptyDeviceRootError,
+    InvalidDeviceRootsError,
+    InvalidFilePreconditionError,
+    InvalidScanProgressError,
+    InvalidScanResultError,
+)
 from syncope.domain.matching.errors import InvalidMatchEvidenceError
 from syncope.domain.paths.errors import InvalidPathError
 from syncope.domain.playlists.errors import InvalidPlaylistFilterError
@@ -27,7 +34,10 @@ DOMAIN_ERRORS = [
     EmptyDeviceIdError,
     EmptyDeviceRootError,
     InvalidDeviceRootsError,
+    InvalidFilePreconditionError,
     InvalidMatchEvidenceError,
+    InvalidScanProgressError,
+    InvalidScanResultError,
     InvalidPathError,
     InvalidPlaylistFilterError,
     InvalidDeviceSnapshotError,

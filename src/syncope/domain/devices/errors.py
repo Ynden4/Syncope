@@ -13,3 +13,15 @@ class EmptyDeviceRootError(DomainError):
 
 class InvalidDeviceRootsError(DomainError):
     """Raised when the root layout is inconsistent (no roots, target not among roots, or target excluded)."""
+
+
+class InvalidScanResultError(DomainError):
+    """Raised when a scan result or issue is inconsistent."""
+
+
+class InvalidScanProgressError(DomainError):
+    """Raised when a scan progress event has invalid counters or phase completeness."""
+
+
+class InvalidFilePreconditionError(DomainError):
+    """Raised when an observed file state used as an operation precondition is invalid."""

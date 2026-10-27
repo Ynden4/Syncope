@@ -6,6 +6,7 @@ from enum import StrEnum
 
 from syncope.domain.devices.errors import InvalidDeviceRootsError
 from syncope.domain.devices.models import DeviceId, DeviceKind, device_path, path_key
+from syncope.domain.devices.scan import ScanIssue
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.snapshots.errors import InvalidDeviceSnapshotError
 from syncope.domain.tracks.models import TrackDuration
@@ -93,6 +94,19 @@ class DeviceSnapshot:
             frozenset(path_key(self.kind, raw) for raw in self.scope),
             frozenset(path_key(self.kind, raw) for raw in self.excluded),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotResult:
+    """A snapshot together with the observations that prevented completeness."""
+
+    snapshot: DeviceSnapshot
+    issues: tuple[ScanIssue, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "issues", tuple(self.issues))
+        if self.snapshot.complete != (not self.issues):
+            raise InvalidDeviceSnapshotError("snapshot completeness must match observation issues")
 
 
 @dataclass(frozen=True, slots=True)

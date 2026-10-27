@@ -1,6 +1,6 @@
 # ADR-0002: Async-first Runtime Model
 
-- **Status:** Accepted — amended by [ADR-0016](0016-python312-runtime.md) (runtime baseline raised to Python 3.12+)
+- **Status:** Accepted — amended by [ADR-0016](0016-python312-runtime.md) (runtime baseline raised to Python 3.12+); ADB transport bullet superseded by [ADR-0021](0021-android-transport-async-adbutils.md)
 - **Date:** 2026-10-10
 - **Source:** `docs/базовая концепция.txt` (RU), §1 (key paradigms), §2 (stack)
 

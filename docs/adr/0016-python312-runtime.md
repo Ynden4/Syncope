@@ -1,6 +1,6 @@
 # ADR-0016: Runtime Baseline — Python 3.12+ (pure-python-adb-reborn)
 
-- **Status:** Accepted (amends [ADR-0002](0002-async-first-runtime.md))
+- **Status:** Accepted (amends [ADR-0002](0002-async-first-runtime.md); original motivation superseded by [ADR-0021](0021-android-transport-async-adbutils.md) — the baseline stands)
 - **Date:** 2026-10-10
 - **Source:** project decision; requirement of `pure-python-adb-reborn`
 

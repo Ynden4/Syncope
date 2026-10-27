@@ -31,3 +31,7 @@ Desktop.ini
 *.swo
 /docs/базовая концепция.txt
 /docs/блокнот идей.txt
+
+# AI agent handoff notes (local only)
+/ai-context/
+/.kilo/

@@ -1,6 +1,6 @@
 # ADR-0011: Omni-Delete — Cross-cutting Track Deletion
 
-- **Status:** Accepted
+- **Status:** Accepted — amended by [ADR-0020](0020-domain-safety-and-identity.md) (stable track id and fixed targets)
 - **Date:** 2026-10-10
 - **Source:** `docs/базовая концепция.txt` (RU), §5.3, §6.1
 

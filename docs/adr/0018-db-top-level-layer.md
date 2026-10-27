@@ -1,6 +1,6 @@
 # ADR-0018: Persistence as a Dedicated Top-Level Layer (`syncope/db/`)
 
-- **Status:** Accepted (clarifies [ADR-0003](0003-ddd-layering-base-contracts.md) and [ADR-0004](0004-sqlite-aiosqlite-sqlalchemy2.md); the directory state that placed the layer at `infra/db/` is superseded)
+- **Status:** Accepted (clarifies [ADR-0003](0003-ddd-layering-base-contracts.md) and [ADR-0004](0004-sqlite-aiosqlite-sqlalchemy2.md); the directory state that placed the layer at `infra/db/` is superseded); clarified by [ADR-0020](0020-domain-safety-and-identity.md) (UnitOfWork and repository mutations)
 - **Date:** 2026-10-13
 - **Source:** project decision; structure review of 2026-10-13
 

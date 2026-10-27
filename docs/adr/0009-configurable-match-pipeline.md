@@ -1,6 +1,6 @@
 # ADR-0009: Configurable Match Pipeline
 
-- **Status:** Accepted
+- **Status:** Accepted — amended by [ADR-0020](0020-domain-safety-and-identity.md) (rule ids and score bounds)
 - **Date:** 2026-10-10
 - **Source:** `docs/базовая концепция.txt` (RU), §5.1
 

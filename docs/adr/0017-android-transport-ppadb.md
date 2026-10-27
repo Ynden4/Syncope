@@ -1,6 +1,6 @@
 # ADR-0017: Android Transport — Abandoning the `adb` CLI for `pure-python-adb-reborn`
 
-- **Status:** Accepted (amends the transport part of [ADR-0008](0008-basedevice-adb-cache-pool.md); motivated the runtime raise in [ADR-0016](0016-python312-runtime.md))
+- **Status:** Accepted (amends the transport part of [ADR-0008](0008-basedevice-adb-cache-pool.md); motivated the runtime raise in [ADR-0016](0016-python312-runtime.md); client library superseded by [ADR-0021](0021-android-transport-async-adbutils.md))
 - **Date:** 2026-10-10
 - **Source:** project decision
 

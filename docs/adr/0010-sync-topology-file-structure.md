@@ -1,6 +1,6 @@
 # ADR-0010: Synchronization Topology and File Layout
 
-- **Status:** Accepted
+- **Status:** Accepted — amended by [ADR-0020](0020-domain-safety-and-identity.md) (resolved sync locations and stale-plan guards)
 - **Date:** 2026-10-10
 - **Source:** `docs/базовая концепция.txt` (RU), §5.2
 

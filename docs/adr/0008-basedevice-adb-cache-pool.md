@@ -1,6 +1,6 @@
 # ADR-0008: BaseDevice — WindowsDevice and AndroidDevice (ADB-only)
 
-- **Status:** Accepted — transport amended by [ADR-0017](0017-android-transport-ppadb.md) (`pure-python-adb-reborn` replaces `adb` CLI subprocess calls)
+- **Status:** Accepted — transport amended by [ADR-0017](0017-android-transport-ppadb.md) (`pure-python-adb-reborn` replaces `adb` CLI subprocess calls); layout and safety amended by [ADR-0020](0020-domain-safety-and-identity.md); client library amended by [ADR-0021](0021-android-transport-async-adbutils.md) (`async_adbutils` replaces `pure-python-adb-reborn`)
 - **Date:** 2026-10-10
 - **Source:** `docs/базовая концепция.txt` (RU), §4.3
 

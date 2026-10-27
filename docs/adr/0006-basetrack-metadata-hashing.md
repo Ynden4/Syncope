@@ -1,6 +1,6 @@
 # ADR-0006: BaseTrack — Metadata via mutagen and Triple Identification
 
-- **Status:** Accepted
+- **Status:** Accepted — amended by [ADR-0020](0020-domain-safety-and-identity.md) (identity and hashing)
 - **Date:** 2026-10-10
 - **Source:** `docs/базовая концепция.txt` (RU), §2 (audio metadata), §4.1
 
