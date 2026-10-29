@@ -36,6 +36,7 @@ class FakeAdbServer:
         self.max_active = 0
         self.connections = 0
         self.writes: dict[str, bytes] = {}
+        self.sync_commands: list[bytes] = []
         self._server: asyncio.AbstractServer | None = None
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -112,9 +113,10 @@ class FakeAdbServer:
 
     async def _sync(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         command = await reader.readexactly(4)
+        self.sync_commands.append(command)
         length = struct.unpack("<I", await reader.readexactly(4))[0]
         path = (await reader.readexactly(length)).decode("utf-8", "surrogateescape")
-        if command in (b"STAT", b"STA2"):
+        if command in (b"STAT", b"STA2", b"LST2"):
             if self.delay:
                 await asyncio.sleep(self.delay)
             if self.malformed_stat:
@@ -126,19 +128,22 @@ class FakeAdbServer:
                 writer.write(b"FAIL" + struct.pack("<I", len(message)) + message)
                 await writer.drain()
                 return
-            if path not in self.stats:
-                message = b"No such file or directory"
-                writer.write(b"FAIL" + struct.pack("<I", len(message)) + message)
+            if command == b"STAT":
+                mode, size, mtime = self.stats.get(path, (0, 0, 0))
+                if path not in self.stats:
+                    message = b"No such file or directory"
+                    writer.write(b"FAIL" + struct.pack("<I", len(message)) + message)
+                else:
+                    writer.write(b"STAT" + struct.pack("<III", mode, size, mtime))
                 await writer.drain()
                 return
-            mode, size, mtime = self.stats[path]
-            if command == b"STA2":
-                writer.write(b"STA2" + struct.pack("<QQQQQ", mode, size, mtime, 9, 10))
-            else:
-                writer.write(b"STAT" + struct.pack("<III", mode, size, mtime))
+            error = 0 if path in self.stats else 2
+            mode, size, mtime = self.stats.get(path, (0, 0, 0))
+            payload = struct.pack("<IQQIIIIQqqq", error, 9, 10, mode, 1, 0, 0, size, 0, mtime, mtime)
+            writer.write(command + payload)
             await writer.drain()
             return
-        if command in (b"LIST", b"LST2"):
+        if command in (b"LIST", b"LIS2"):
             if path not in self.listings:
                 message = b"No such file or directory"
                 writer.write(b"FAIL" + struct.pack("<I", len(message)) + message)
@@ -146,8 +151,9 @@ class FakeAdbServer:
                 return
             for name in self.listings[path]:
                 encoded = name.encode("utf-8")
-                if command == b"LST2":
-                    writer.write(b"DENT" + struct.pack("<QQQQQI", 0o100644, 3, 7, 9, 10, len(encoded)) + encoded)
+                if command == b"LIS2":
+                    payload = struct.pack("<IQQIIIIQqqqI", 0, 9, 10, 0o100644, 1, 0, 0, 3, 0, 7, 7, len(encoded))
+                    writer.write(b"DNT2" + payload + encoded)
                 else:
                     writer.write(b"DENT" + struct.pack("<IIII", 0o100644, 3, 7, len(encoded)) + encoded)
             writer.write(b"DONE")
@@ -216,6 +222,8 @@ def test_features_stat_list_recv_and_send() -> None:
 
             await gateway.send("/new", chunks(), mode=0o644, mtime=42)
             assert server.writes["/new"] == b"abcdef"
+            assert b"LST2" in server.sync_commands
+            assert b"LIS2" in server.sync_commands
         finally:
             await gateway.close()
 

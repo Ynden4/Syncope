@@ -18,6 +18,7 @@ from syncope.domain.paths.models import DeviceLocation
 from syncope.infra.adb.android_device import AndroidDevice
 from syncope.infra.adb.errors import (
     AdbAlreadyExistsError,
+    AdbConfigurationError,
     AdbIOError,
     AdbNotFoundError,
     AdbPreconditionError,
@@ -186,6 +187,18 @@ def test_remove_checks_precondition_and_is_idempotent_only_before_first_delete()
         asyncio.run(adapter.remove(location("a.bin"), expected=expected))
 
 
+def test_overlong_sync_path_is_rejected_before_remote_side_effects(tmp_path: Path) -> None:
+    gateway = make_gateway()
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"x")
+    long_path = "/".join(f"segment-{index:03d}-abcdefgh" for index in range(80)) + "/file.bin"
+
+    with pytest.raises(AdbConfigurationError):
+        asyncio.run(adapter.push(source, location(long_path), expected=make_precondition(source)))
+    assert gateway.node(PHYSICAL + "/segment-000-abcdefgh") is None
+
+
 def test_mtime_epoch_zero_is_not_absence() -> None:
     gateway = make_gateway()
     gateway.put_file(PHYSICAL + "/zero.bin", b"", mtime=0)
@@ -248,3 +261,17 @@ def test_push_reports_uncertain_after_exclusive_partial_side_effect(tmp_path: Pa
         asyncio.run(adapter.push(source, location("fallback.bin"), expected=make_precondition(source)))
     assert caught.value.stage == "exclusive-publish"
     assert caught.value.side_effect_possible is True
+
+
+def test_push_reports_clean_failure_when_exclusive_create_was_denied(tmp_path: Path) -> None:
+    gateway = make_gateway()
+    gateway.hardlink_supported = False
+    gateway.exclusive_failure_code = 6
+    local = FakeLocalBackend()
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway, local_backend=local)
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"fallback")
+
+    with pytest.raises(AdbIOError):
+        asyncio.run(adapter.push(source, location("fallback.bin"), expected=make_precondition(source)))
+    assert gateway.node(PHYSICAL + "/fallback.bin") is None

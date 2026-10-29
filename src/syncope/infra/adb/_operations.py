@@ -13,7 +13,7 @@ from syncope.domain.devices.models import Device
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
 from syncope.infra.adb._capabilities import CapabilityProbe, MutationCapabilities
-from syncope.infra.adb._client import AdbGateway, RemoteStat
+from syncope.infra.adb._client import MAX_SYNC_PATH, AdbGateway, RemoteStat
 from syncope.infra.adb._paths import AndroidPathMap, ensure_parent_chain, validate_device_location
 from syncope.infra.adb._shell import (
     dd_slice,
@@ -130,7 +130,11 @@ async def _resolve(
     configured = validate_device_location(device, location)
     await probe.base()
     mapping = await path_map.ensure(gateway, require_all=False)
-    return configured, path_map.physical_root(configured, mapping), path_map.physical(configured, mapping)
+    physical_root = path_map.physical_root(configured, mapping)
+    physical = path_map.physical(configured, mapping)
+    if len(str(physical).encode("utf-8", "surrogateescape")) > MAX_SYNC_PATH:
+        raise AdbConfigurationError(f"ADB sync path is limited to {MAX_SYNC_PATH} bytes: {configured}")
+    return configured, physical_root, physical
 
 
 def _check_remote_precondition(observed: RemoteStat | None, expected: FilePrecondition, path: str) -> None:
@@ -379,6 +383,19 @@ async def _publish_push(
     code = await exclusive_publish(gateway, str(payload), str(target), size=size, mtime=mtime)
     if code == 1:
         raise AdbAlreadyExistsError(f"target already exists: {target}")
+    if code == 6:
+        try:
+            existing = await gateway.stat(str(target))
+        except AdbTransportError as error:
+            raise AdbUncertainMutationError(
+                f"exclusive publication result could not be verified: {target}",
+                operation="push",
+                path=str(target),
+                stage="exclusive-create-verify",
+            ) from error
+        if existing is not None:
+            raise AdbAlreadyExistsError(f"target already exists: {target}")
+        raise AdbIOError(f"exclusive publication could not create the target: {target}")
     if code != 0:
         raise AdbUncertainMutationError(
             f"exclusive publication failed after possible side effect: {target}",

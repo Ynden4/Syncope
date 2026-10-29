@@ -277,6 +277,10 @@ class FakeGateway:
             return ShellResult(b"", 0)
         if command.startswith("p=") and "SYNCOPE_REMOVE" in command:
             return self._remove_checked(command)
+        if command.startswith("if ( set -C; : >"):
+            return self._exclusive_publish(command)
+        if command.startswith("( set -C; if exec 3>"):
+            return self._exclusive_publish(command)
         if command.startswith("if ( set -C; exec 3>"):
             return self._exclusive_publish(command)
         if command.startswith("( set -C; : > "):
@@ -340,7 +344,10 @@ class FakeGateway:
         return ShellResult(b"SYNCOPE_REMOVE:0", 0)
 
     def _exclusive_publish(self, command: str) -> ShellResult:
-        target = shlex.split(command.split("exec 3> ", 1)[1].split(" )", 1)[0])[0]
+        if ": > " in command:
+            target = shlex.split(command.split(": > ", 1)[1].split(";", 1)[0])[0]
+        else:
+            target = shlex.split(command.split("exec 3> ", 1)[1].split(" )", 1)[0])[0].rstrip(";")
         if "SYNCOPE_PUBLISH" not in command:
             staging = shlex.split(command.split("cat ", 1)[1].split(" >&3", 1)[0])[0]
             node = self.node(staging)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import stat
 import struct
 from collections.abc import AsyncIterable, AsyncIterator
@@ -43,7 +44,10 @@ _SYNC_DATA_MAX = 64 * 1024
 _FAIL_MISSING = ("no such file", "not found", "does not exist")
 _STATUS_MARKER = b"\x1eSYNCOPE_STATUS:"
 _V2_STAT = "stat_v2"
+MAX_SYNC_PATH = 1024
 _MAX_EPOCH_SECONDS = 253_402_300_799
+_V2_STAT_STRUCT = struct.Struct("<IQQIIIIQqqq")
+_V2_DENT_STRUCT = struct.Struct("<IQQIIIIQqqqI")
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,8 +161,8 @@ class _NoSpawnConnection(AdbConnection):  # type: ignore[misc]
 def _encode_path(path: str) -> bytes:
     """Encode a configured path into ADB sync bytes."""
     encoded = path.encode("utf-8", "surrogateescape")
-    if not encoded or len(encoded) > 0xFFFFFFFF:
-        raise AdbConfigurationError(f"remote path is not representable: {path!r}")
+    if not encoded or len(encoded) > MAX_SYNC_PATH:
+        raise AdbConfigurationError(f"ADB sync path must contain 1..{MAX_SYNC_PATH} bytes: {path!r}")
     return encoded
 
 
@@ -188,6 +192,21 @@ def _transport_failure(message: str) -> AdbDeviceError:
     if "no devices" in lowered or "not found" in lowered or "cannot connect" in lowered:
         return AdbTransportUnavailableError(message)
     return AdbTransportError(message)
+
+
+def _errno_failure(error: int, path: str) -> AdbDeviceError:
+    """Translate a sync-v2 errno into a typed Android error."""
+    if error == errno.ENOENT:
+        return AdbNotFoundError(f"path does not exist: {path}")
+    if error in (errno.EACCES, errno.EPERM):
+        return AdbAccessError(f"access denied: {path}")
+    if error == errno.ENOTDIR:
+        return AdbNotADirectoryError(f"not a directory: {path}")
+    if error == errno.EISDIR:
+        return AdbNotAFileError(f"not a regular file: {path}")
+    if error == errno.EEXIST:
+        return AdbAlreadyExistsError(f"target already exists: {path}")
+    return AdbIOError(f"remote operation failed for {path}: errno {error}")
 
 
 class AsyncAdbGateway:
@@ -314,6 +333,8 @@ class AsyncAdbGateway:
     async def _send_command(self, connection: AdbConnection, command: str) -> None:
         """Send one length-prefixed ADB service command."""
         encoded = command.encode("utf-8")
+        if len(encoded) > 0xFFFF:
+            raise AdbConfigurationError(f"ADB service command is too long: {len(encoded)} bytes")
         await self._send_bytes(connection, f"{len(encoded):04x}".encode("ascii") + encoded)
         await self._check_okay(connection)
 
@@ -385,7 +406,7 @@ class AsyncAdbGateway:
         """Observe one path with 64-bit numeric facts when available."""
         v2 = await self._uses_v2()
         async with self._session("sync:") as connection:
-            command = b"STA2" if v2 else b"STAT"
+            command = b"LST2" if v2 else b"STAT"
             await self._send_bytes(connection, self._sync_request(command, path))
             tag = await self._read_exact(connection, 4)
             if tag == b"FAIL":
@@ -396,16 +417,22 @@ class AsyncAdbGateway:
             if tag == b"STAT":
                 mode, size, mtime = struct.unpack("<III", await self._read_exact(connection, 12))
                 return RemoteStat(mode=mode, size=size, mtime=mtime)
-            if tag != b"STA2":
+            if tag not in (b"LST2", b"STA2"):
                 raise AdbProtocolError(f"unexpected sync stat response: {tag!r}")
-            mode, size, mtime, dev, ino = struct.unpack("<QQQQQ", await self._read_exact(connection, 40))
+            error, dev, ino, mode, _nlink, _uid, _gid, size, _atime, mtime, _ctime = _V2_STAT_STRUCT.unpack(
+                await self._read_exact(connection, _V2_STAT_STRUCT.size)
+            )
+            if error == errno.ENOENT:
+                return None
+            if error:
+                raise _errno_failure(error, path)
             return RemoteStat(mode=mode, size=size, mtime=mtime, dev=dev, ino=ino)
 
     async def listdir(self, path: str) -> tuple[RemoteDirEntry, ...] | None:
         """List one directory using binary sync entries."""
         v2 = await self._uses_v2()
         async with self._session("sync:") as connection:
-            command = b"LST2" if v2 else b"LIST"
+            command = b"LIS2" if v2 else b"LIST"
             await self._send_bytes(connection, self._sync_request(command, path))
             entries: list[RemoteDirEntry] = []
             while True:
@@ -417,13 +444,28 @@ class AsyncAdbGateway:
                     if any(marker in message.casefold() for marker in _FAIL_MISSING):
                         return None
                     raise _remote_failure(message, path)
-                if tag != b"DENT":
-                    raise AdbProtocolError(f"unexpected sync list response: {tag!r}")
                 if v2:
-                    mode, size, mtime, dev, ino, name_length = struct.unpack(
-                        "<QQQQQI", await self._read_exact(connection, 44)
-                    )
+                    if tag != b"DNT2":
+                        raise AdbProtocolError(f"unexpected sync list response: {tag!r}")
+                    (
+                        error,
+                        dev,
+                        ino,
+                        mode,
+                        _nlink,
+                        _uid,
+                        _gid,
+                        size,
+                        _atime,
+                        mtime,
+                        _ctime,
+                        name_length,
+                    ) = _V2_DENT_STRUCT.unpack(await self._read_exact(connection, _V2_DENT_STRUCT.size))
+                    if error:
+                        raise _errno_failure(error, path)
                 else:
+                    if tag != b"DENT":
+                        raise AdbProtocolError(f"unexpected sync list response: {tag!r}")
                     mode, size, mtime, name_length = struct.unpack("<IIII", await self._read_exact(connection, 16))
                     dev, ino = None, None
                 if name_length > 4096:
@@ -466,6 +508,8 @@ class AsyncAdbGateway:
             raise AdbConfigurationError("remote mtime must fit an unsigned 32-bit integer")
         encoded = _encode_path(path)
         spec = encoded + b"," + str(mode).encode("ascii")
+        if len(spec) > MAX_SYNC_PATH:
+            raise AdbConfigurationError(f"ADB SEND path specification is limited to {MAX_SYNC_PATH} bytes")
         async with self._session("sync:") as connection:
             await self._send_bytes(connection, b"SEND" + struct.pack("<I", len(spec)) + spec)
             async for chunk in chunks:

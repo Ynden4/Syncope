@@ -90,10 +90,29 @@ async def resolve_root(gateway: AdbGateway, raw: str) -> str | None:
     return physical or None
 
 
-async def stat_chain(gateway: AdbGateway, paths: Sequence[str]) -> tuple[ChainEntry, ...]:
-    """Observe every prefix and distinguish missing from inaccessible objects."""
-    if not paths:
-        return ()
+_MAX_SCRIPT_CHARS = 20_000
+
+
+def _path_batches(paths: Sequence[str]) -> tuple[tuple[str, ...], ...]:
+    """Split path inspections so one shell service request stays bounded."""
+    batches: list[tuple[str, ...]] = []
+    current: list[str] = []
+    size = 0
+    for path in paths:
+        cost = len(path.encode("utf-8", "surrogateescape")) * 3 + 400
+        if current and size + cost > _MAX_SCRIPT_CHARS:
+            batches.append(tuple(current))
+            current = []
+            size = 0
+        current.append(path)
+        size += cost
+    if current:
+        batches.append(tuple(current))
+    return tuple(batches)
+
+
+async def _stat_batch(gateway: AdbGateway, paths: Sequence[str]) -> tuple[ChainEntry, ...]:
+    """Inspect one bounded batch of path prefixes."""
     shell = gateway.shell
     statements = ["i=0"]
     for path in paths:
@@ -101,7 +120,9 @@ async def stat_chain(gateway: AdbGateway, paths: Sequence[str]) -> tuple[ChainEn
         statements.append("unset out")
         statements.append(
             f"if out=$(stat -c '{STAT_FORMAT}' \"$p\" 2>/dev/null); then rc=0; "
-            'elif [ -e "$p" ] || [ -L "$p" ]; then rc=13; else rc=2; fi'
+            f'elif [ -e "$p" ] || [ -L "$p" ]; then '
+            f"if out=$(stat -c '{STAT_FORMAT}' \"$p\" 2>/dev/null); then rc=0; else rc=13; fi; "
+            "else rc=2; fi"
         )
         statements.append('printf \'S%s\\t%s\\t%s\\n\' "$i" "$rc" "$out"')
         statements.append("i=$((i+1))")
@@ -136,16 +157,20 @@ async def stat_chain(gateway: AdbGateway, paths: Sequence[str]) -> tuple[ChainEn
     return tuple(entries)
 
 
+async def stat_chain(gateway: AdbGateway, paths: Sequence[str]) -> tuple[ChainEntry, ...]:
+    """Observe every prefix and distinguish missing from inaccessible objects."""
+    if not paths:
+        return ()
+    entries: list[ChainEntry] = []
+    for batch in _path_batches(paths):
+        entries.extend(await _stat_batch(gateway, batch))
+    return tuple(entries)
+
+
 async def stat_path(gateway: AdbGateway, path: str) -> RemoteStat | None:
     """Observe one path with a numeric shell stat."""
-    shell = gateway.shell
-    result: ShellResult = await shell(f"stat -c '{STAT_FORMAT}' {quote(path)} 2>/dev/null")
-    if result.status != 0:
-        check: ShellResult = await shell(f"if [ -e {quote(path)} ] || [ -L {quote(path)} ]; then true; else false; fi")
-        if check.status == 0:
-            raise AdbAccessError(f"access denied: {path}")
-        return None
-    return parse_stat_fields(_decode(result).strip())
+    entries = await stat_chain(gateway, [path])
+    return entries[0].stat if entries else None
 
 
 async def touch_mtime(gateway: AdbGateway, path: str, seconds: int) -> bool:
@@ -200,10 +225,8 @@ async def hardlink(gateway: AdbGateway, source: str, target: str) -> ShellResult
     return result
 
 
-async def ensure_directories(gateway: AdbGateway, paths: Sequence[str]) -> None:
-    """Create missing absolute directory prefixes (parents must exist)."""
-    if not paths:
-        return
+async def _ensure_directory_batch(gateway: AdbGateway, paths: Sequence[str]) -> None:
+    """Create one bounded batch of missing absolute directory prefixes."""
     shell = gateway.shell
     statements = ["i=0"]
     for path in paths:
@@ -235,6 +258,14 @@ async def ensure_directories(gateway: AdbGateway, paths: Sequence[str]) -> None:
         created += 1
     if created != len(paths):
         raise AdbProtocolError("directory creation returned an incomplete result")
+
+
+async def ensure_directories(gateway: AdbGateway, paths: Sequence[str]) -> None:
+    """Create missing absolute directory prefixes (parents must exist)."""
+    if not paths:
+        return
+    for batch in _path_batches(paths):
+        await _ensure_directory_batch(gateway, batch)
 
 
 async def probe_capabilities(gateway: AdbGateway) -> frozenset[str]:
@@ -325,14 +356,16 @@ async def exclusive_publish(
     """Create the final path exclusively and copy staging through fd 3.
 
     Returns 0 on a verified copy, 1 when the target already exists, 2 when the
-    copy failed, 3 when the timestamp could not be set and 4 when read-back did
-    not match. A non-zero result after exclusive creation is a partial file.
+    copy or reopen failed after creation, 3 when the timestamp could not be set,
+    4 when read-back did not match and 6 when exclusive creation failed without
+    creating the target. Results 2-4 are partial-file outcomes.
     """
     shell = gateway.shell
     staged = quote(staging)
     final = quote(target)
     script = (
-        f"if ( set -C; exec 3> {final} ); then "
+        f"if ( set -C; : > {final} ) 2>/dev/null; then "
+        f"if exec 3>> {final}; then "
         f"if cat {staged} >&3; then "
         "exec 3>&-; "
         f"if touch -d @{mtime} {final} 2>/dev/null; then "
@@ -341,7 +374,9 @@ async def exclusive_publish(
         "printf 'SYNCOPE_PUBLISH:0\\n'; else printf 'SYNCOPE_PUBLISH:4\\n'; fi; "
         "else printf 'SYNCOPE_PUBLISH:3\\n'; fi; "
         "else exec 3>&-; printf 'SYNCOPE_PUBLISH:2\\n'; fi; "
-        "else printf 'SYNCOPE_PUBLISH:1\\n'; fi"
+        "else printf 'SYNCOPE_PUBLISH:2\\n'; fi; "
+        "else if [ -e {final} ] || [ -L {final} ]; then printf 'SYNCOPE_PUBLISH:1\\n'; "
+        "else printf 'SYNCOPE_PUBLISH:6\\n'; fi; fi"
     )
     result: ShellResult = await shell(script)
     if result.status != 0:

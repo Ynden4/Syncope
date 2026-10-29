@@ -279,6 +279,20 @@ def test_empty_targeted_snapshot_does_not_touch_the_device() -> None:
     assert gateway.shell_calls == []
 
 
+def test_scan_reports_unrepresentable_names_without_aborting() -> None:
+    gateway, adapter = make_gateway()
+    gateway.put_file(PHYSICAL + "/bad\udcffname", b"x")
+    gateway.put_file(PHYSICAL + "/line\nbreak", b"y")
+    gateway.put_file(PHYSICAL + "/ok.bin", b"z")
+
+    result = asyncio.run(adapter.full_scan())
+
+    assert result.complete is False
+    assert [entry.raw_path for entry in result.entries] == [CONFIGURED + "/ok.bin"]
+    assert len(result.issues) == 2
+    assert all(issue.kind.value == "unsupported_object" for issue in result.issues)
+
+
 def test_progress_is_monotonic_and_terminal() -> None:
     gateway = FakeGateway()
     gateway.add_root(CONFIGURED, PHYSICAL)

@@ -49,6 +49,13 @@ uv run python scripts/adb_setup.py status
 
 `usb-tcpip` требует `--yes` и явный `--serial`, если подключено несколько устройств; используйте его только в доверенной сети. Вернуть устройство на USB: `scripts/adb_setup.py usb --serial SERIAL`. Код сопряжения запрашивается интерактивно и передаётся через stdin — он не попадает в argv или логи.
 
+Hardware-тесты опциональны и создают только одноразовые подкаталоги внутри указанного root:
+
+```bash
+SYNCOPE_ANDROID_SERIAL=emulator-5554 SYNCOPE_ANDROID_ROOT=/sdcard/Download \
+  uv run pytest tests/integration/adb -m hardware
+```
+
 ## Разработка
 
 ```bash

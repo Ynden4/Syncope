@@ -211,8 +211,10 @@ class CapabilityProbe:
     async def _probe_exclusive_copy(self, source: PurePosixPath, target: PurePosixPath) -> bool:
         """Probe exclusive create plus copy through the opened descriptor."""
         script = (
-            f"if ( set -C; exec 3> {quote(str(target))} ); then "
+            f"if ( set -C; : > {quote(str(target))} ) 2>/dev/null; then "
+            f"if exec 3>> {quote(str(target))}; then "
             f"if cat {quote(str(source))} >&3; then exec 3>&-; true; else exec 3>&-; false; fi; "
+            "else false; fi; "
             "else false; fi"
         )
         first = await self._gateway.shell(script)

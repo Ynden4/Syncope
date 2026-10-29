@@ -61,12 +61,15 @@ connectivity setup path.
   the destination. A disconnect or cancellation after exclusive creation
   reports an uncertain mutation outcome; callers must run a targeted
   observation instead of retrying blindly.
-- **Observations and preconditions.** Scans and snapshots use 64-bit sync
-  `LST2`/`STA2` facts (`stat_v2` is required). They walk every regular file,
-  apply configured exclusions, preserve mirrored roots and fall back to nested
-  roots only when a covering walk was incomplete. Transport failures keep
-  already found entries, add an issue, stop further commands and never yield a
-  complete result. Targeted snapshots keep absent requested paths in scope.
+- **Observations and preconditions.** Scans and snapshots use the 64-bit sync
+  v2 frames (`LIS2` dirs, `DNT2` entries and `LST2` lstat facts; `stat_v2` is
+  required). They walk every regular file, apply configured exclusions, preserve
+  mirrored roots and fall back to nested roots only when a covering walk was
+  incomplete. Transport failures keep already found entries, add an issue, stop
+  further commands and never yield a complete result. Targeted snapshots keep
+  absent requested paths in scope. The ADB sync path field is limited to 1024
+  bytes; longer direct operations fail closed with `AdbConfigurationError`
+  before creating remote parents.
 - **Errors.** The adapter exposes configuration, boundary, unsafe, not-found,
   access, already-exists, precondition, transport/offline/unauthorized,
   timeout/protocol, unsupported capability and uncertain-mutation errors.
@@ -87,10 +90,14 @@ connectivity setup path.
 
 - `stat_v2` is required; older devices fail closed with an explicit unsupported
   capability instead of silently using legacy 32-bit fields or naive time.
+- Remote paths longer than the ADB sync limit (1024 bytes) are rejected before
+  mutation; supporting them would require a separate shell-based transfer mode.
 - External TOCTOU races remain possible without an Android helper or root.
 - The exclusive-publication fallback can expose a partial file to concurrent
   readers and cannot be rolled back automatically.
-- Version evidence: `async_adbutils` 0.1.1 is the tested client. Platform-tools
-  and real-device capabilities are verified only by the opt-in hardware tests;
-  until those are run, this record does not claim a specific Android version or
-  removable-filesystem support.
+- Version evidence: `async_adbutils` 0.1.1 is the tested client. The opt-in
+  hardware suite was run against an Android 15 emulator (SDK 35) with
+  `/sdcard`: sync v2 framing, exclusive fallback on FUSE, special filenames,
+  sparse >4 GiB observations, long-path batching, surrogate-name rejection
+  and concurrent transfers were exercised. Removable filesystems and
+  other vendor builds still require their own hardware run.
