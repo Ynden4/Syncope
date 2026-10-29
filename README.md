@@ -4,7 +4,7 @@
 
 Local async service for cataloging, intelligent deduplication and cross-platform synchronization of a music library between a Windows PC and an Android device (via ADB), with playlist management.
 
-> **Status:** early development. The domain layer with unit tests, architecture documentation and tooling are in place; persistence, application services and engines are not implemented yet.
+> **Status:** early development. The domain layer with unit tests, architecture documentation, tooling, the Windows filesystem transport and the Android ADB transport are in place; persistence, application services and engines are not implemented yet.
 
 ## Key ideas
 
@@ -35,6 +35,19 @@ src/syncope/
 tests/             # unit / integration / e2e + factories & fixtures
 docs/adr/          # architectural decision records (EN)
 ```
+
+## Android setup
+
+File operations never invoke the `adb` CLI. Install platform-tools separately and use the explicit setup helper:
+
+```bash
+uv run python scripts/adb_setup.py start-server
+uv run python scripts/adb_setup.py pair --pair-address 192.0.2.10:37000
+uv run python scripts/adb_setup.py connect --address 192.0.2.10:5555
+uv run python scripts/adb_setup.py status
+```
+
+`usb-tcpip` requires `--yes`, an explicit `--serial` when several devices are attached, and should be used only on a trusted network. Return the device to USB with `scripts/adb_setup.py usb --serial SERIAL`. The pairing code is read interactively and passed on stdin; it is never placed in argv or logs.
 
 ## Development
 

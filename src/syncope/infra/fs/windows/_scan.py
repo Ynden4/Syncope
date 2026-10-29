@@ -8,7 +8,6 @@ import os
 import stat
 import sys
 import threading
-import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -23,7 +22,7 @@ from syncope.domain.devices.scan import (
     ScanProgress,
     ScanProgressCallback,
 )
-from syncope.infra.fs import _paths, _win32
+from syncope.infra._progress import ProgressCounts, ProgressRelay
 from syncope.infra.fs._runtime import run_blocking, shutdown_executor
 from syncope.infra.fs.errors import (
     DeviceAccessError,
@@ -34,6 +33,7 @@ from syncope.infra.fs.errors import (
     DeviceUnsafePathError,
     WindowsDeviceError,
 )
+from syncope.infra.fs.windows import _paths, _win32
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,13 +63,6 @@ class ScanOutcome:
 
 
 @dataclass(frozen=True, slots=True)
-class _Counts:
-    directories: int
-    files: int
-    issues: int
-
-
-@dataclass(frozen=True, slots=True)
 class _JobOutcome:
     facts: tuple[FileFact, ...]
     issues: tuple[ScanIssue, ...]
@@ -78,154 +71,6 @@ class _JobOutcome:
 
 class _StopWalkError(Exception):
     """Internal cooperative stop signal for a worker."""
-
-
-class _ProgressRelay:
-    """Coalesce worker counters into rate-limited progress callbacks."""
-
-    def __init__(
-        self,
-        callback: ScanProgressCallback,
-        stop: threading.Event,
-        interval: float,
-    ) -> None:
-        self._callback = callback
-        self._stop = stop
-        self._interval = interval
-        self._loop = asyncio.get_running_loop()
-        self._lock = threading.Lock()
-        self._wakeup = asyncio.Event()
-        self._directories = 0
-        self._files = 0
-        self._issues = 0
-        self._root: str | None = None
-        self._path: str | None = None
-        self._seen_directories: set[str] = set()
-        self._seen_files: set[str] = set()
-        self._seen_issues: set[str] = set()
-        self._dirty = False
-        self._wake_scheduled = False
-        self._closed = False
-        self._last_emit = 0.0
-        self._error: BaseException | None = None
-        self._task = self._loop.create_task(self._run())
-
-    @property
-    def error(self) -> BaseException | None:
-        """Callback failure, if any."""
-        return self._error
-
-    def _record(
-        self,
-        *,
-        directory: bool = False,
-        file: bool = False,
-        issue: bool = False,
-        root: PureWindowsPath,
-        path: PureWindowsPath,
-    ) -> None:
-        key = path_key(DeviceKind.WINDOWS, str(path))
-        with self._lock:
-            changed = False
-            if directory and key not in self._seen_directories:
-                self._seen_directories.add(key)
-                self._directories += 1
-                changed = True
-            if file and key not in self._seen_files:
-                self._seen_files.add(key)
-                self._files += 1
-                changed = True
-            if issue and key not in self._seen_issues:
-                self._seen_issues.add(key)
-                self._issues += 1
-                changed = True
-            if not changed:
-                return
-            self._root = str(root)
-            self._path = str(path)
-            self._dirty = True
-            schedule = not self._wake_scheduled and not self._closed
-            if schedule:
-                self._wake_scheduled = True
-        if schedule:
-            with contextlib.suppress(RuntimeError):
-                self._loop.call_soon_threadsafe(self._wakeup.set)
-
-    def record_directory(self, root: PureWindowsPath, path: PureWindowsPath) -> None:
-        """Count one observed directory."""
-        self._record(directory=True, root=root, path=path)
-
-    def record_file(self, root: PureWindowsPath, path: PureWindowsPath) -> None:
-        """Count one observed regular file."""
-        self._record(file=True, root=root, path=path)
-
-    def record_issue(self, root: PureWindowsPath, path: PureWindowsPath) -> None:
-        """Count one observation issue."""
-        self._record(issue=True, root=root, path=path)
-
-    def counts(self) -> _Counts:
-        """Return the latest aggregate counters."""
-        with self._lock:
-            return _Counts(self._directories, self._files, self._issues)
-
-    def _closed_now(self) -> bool:
-        with self._lock:
-            return self._closed
-
-    async def _run(self) -> None:
-        try:
-            while True:
-                await self._wakeup.wait()
-                self._wakeup.clear()
-                if self._closed_now():
-                    return
-                with self._lock:
-                    self._wake_scheduled = False
-                    delay = self._interval - (time.monotonic() - self._last_emit)
-                if delay > 0:
-                    await asyncio.sleep(delay)
-                if self._closed_now():
-                    return
-                with self._lock:
-                    if not self._dirty:
-                        continue
-                    self._dirty = False
-                    progress = ScanProgress(
-                        phase=ScanPhase.RUNNING,
-                        directories=self._directories,
-                        files=self._files,
-                        issues=self._issues,
-                        root=self._root,
-                        path=self._path,
-                    )
-                    self._last_emit = time.monotonic()
-                await self._callback(progress)
-        except asyncio.CancelledError:
-            raise
-        except BaseException as error:
-            self._error = error
-            self._stop.set()
-
-    async def close(self) -> None:
-        """Stop the relay after the final pending callback and surface its error."""
-        with self._lock:
-            self._closed = True
-        self._wakeup.set()
-        if not self._task.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-        if self._error is not None:
-            raise self._error
-
-    async def abort(self) -> None:
-        """Stop the relay immediately, cancelling an in-flight callback."""
-        with self._lock:
-            self._closed = True
-        self._wakeup.set()
-        if not self._task.done():
-            self._task.cancel()
-        with contextlib.suppress(BaseException):
-            await self._task
 
 
 def issue_from_error(path: PureWindowsPath | str, error: BaseException) -> ScanIssue:
@@ -325,7 +170,7 @@ def _walk_job(
     *,
     with_facts: bool,
     stop: threading.Event,
-    relay: _ProgressRelay | None,
+    relay: ProgressRelay | None,
 ) -> _JobOutcome:
     facts: list[FileFact] = []
     issues: list[ScanIssue] = []
@@ -340,7 +185,7 @@ def _walk_job(
 
 def _record_issue(
     issues: list[ScanIssue],
-    relay: _ProgressRelay | None,
+    relay: ProgressRelay | None,
     root: PureWindowsPath,
     path: PureWindowsPath,
     error: BaseException,
@@ -357,7 +202,7 @@ def _walk(
     *,
     with_facts: bool,
     stop: threading.Event,
-    relay: _ProgressRelay | None,
+    relay: ProgressRelay | None,
     facts: list[FileFact],
     issues: list[ScanIssue],
 ) -> None:
@@ -462,7 +307,7 @@ def _observe_file(
     *,
     with_facts: bool,
     issues: list[ScanIssue],
-    relay: _ProgressRelay | None,
+    relay: ProgressRelay | None,
     root: PureWindowsPath,
 ) -> FileFact | None:
     if with_facts:
@@ -522,7 +367,7 @@ def _observe_locations_worker(
     device: Device,
     paths: Sequence[PureWindowsPath],
     stop: threading.Event,
-    relay: _ProgressRelay | None,
+    relay: ProgressRelay | None,
 ) -> ScanOutcome:
     facts: list[FileFact] = []
     issues: list[ScanIssue] = []
@@ -564,11 +409,13 @@ async def observe_locations(
 ) -> ScanOutcome:
     """Observe explicit file locations, keeping absent paths as a successful result."""
     stop = threading.Event()
-    relay: _ProgressRelay | None = None
+    relay: ProgressRelay | None = None
     try:
         if on_progress is not None:
             await on_progress(ScanProgress(phase=ScanPhase.STARTED))
-            relay = _ProgressRelay(on_progress, stop, progress_interval)
+            relay = ProgressRelay(
+                on_progress, stop, progress_interval, normalize_path=lambda path: path_key(DeviceKind.WINDOWS, path)
+            )
         outcome = await run_blocking(lambda stop_event: _observe_locations_worker(device, paths, stop_event, relay))
         if relay is not None:
             await relay.close()
@@ -587,7 +434,7 @@ async def observe_locations(
         stop.set()
         await _abort_relay(relay)
         if on_progress is not None:
-            counts = relay.counts() if relay is not None else _Counts(0, 0, 0)
+            counts = relay.counts() if relay is not None else ProgressCounts(0, 0, 0)
             with contextlib.suppress(BaseException):
                 await on_progress(
                     ScanProgress(
@@ -603,7 +450,7 @@ async def observe_locations(
         stop.set()
         await _abort_relay(relay)
         if on_progress is not None:
-            counts = relay.counts() if relay is not None else _Counts(0, 0, 0)
+            counts = relay.counts() if relay is not None else ProgressCounts(0, 0, 0)
             with contextlib.suppress(BaseException):
                 await on_progress(
                     ScanProgress(
@@ -620,7 +467,7 @@ async def observe_locations(
         await _abort_relay(relay)
 
 
-async def _abort_relay(relay: _ProgressRelay | None) -> None:
+async def _abort_relay(relay: ProgressRelay | None) -> None:
     if relay is not None:
         with contextlib.suppress(BaseException):
             await relay.abort()
@@ -633,7 +480,7 @@ async def _run_job(
     *,
     with_facts: bool,
     stop: threading.Event,
-    relay: _ProgressRelay | None,
+    relay: ProgressRelay | None,
     outcomes: dict[str, _JobOutcome],
     collected: list[_JobOutcome],
 ) -> None:
@@ -656,17 +503,19 @@ async def scan_jobs(
 ) -> ScanOutcome:
     """Observe all jobs with bounded parallelism and coalesced progress."""
     stop = threading.Event()
-    relay: _ProgressRelay | None = None
+    relay: ProgressRelay | None = None
     executor: ThreadPoolExecutor | None = None
-    counts = _Counts(0, 0, 0)
+    counts = ProgressCounts(0, 0, 0)
 
-    def current_counts() -> _Counts:
+    def current_counts() -> ProgressCounts:
         return relay.counts() if relay is not None else counts
 
     try:
         if on_progress is not None:
             await on_progress(ScanProgress(phase=ScanPhase.STARTED))
-            relay = _ProgressRelay(on_progress, stop, progress_interval)
+            relay = ProgressRelay(
+                on_progress, stop, progress_interval, normalize_path=lambda path: path_key(DeviceKind.WINDOWS, path)
+            )
         executor = ThreadPoolExecutor(max_workers=scan_workers, thread_name_prefix="syncope-fs-scan")
         primary, fallbacks = _plan_jobs(jobs)
         outcomes: dict[str, _JobOutcome] = {}

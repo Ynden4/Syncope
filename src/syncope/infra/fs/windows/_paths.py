@@ -10,7 +10,6 @@ from syncope.domain.devices.models import Device, DeviceKind, DeviceRoot, device
 from syncope.domain.paths.errors import InvalidPathError
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation
 from syncope.domain.paths.normalize import to_locations
-from syncope.infra.fs import _win32
 from syncope.infra.fs.errors import (
     DeviceAccessError,
     DeviceAlreadyExistsError,
@@ -25,6 +24,7 @@ from syncope.infra.fs.errors import (
     DeviceUnsafePathError,
     WindowsDeviceError,
 )
+from syncope.infra.fs.windows import _win32
 
 
 def translate_os_error(error: OSError, path: str) -> WindowsDeviceError:

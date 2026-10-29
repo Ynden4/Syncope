@@ -13,7 +13,7 @@ The records are derived from [`../базовая концепция.txt`](../%D0
 | [0005](0005-yaml-config-source-of-truth.md) | `config.yaml` — single source of truth (YAML Engine) | Accepted |
 | [0006](0006-basetrack-metadata-hashing.md) | BaseTrack: metadata via mutagen and triple identification | Accepted (amended by 0020) |
 | [0007](0007-baseplaylist-m3u8-paths.md) | BasePlaylist: `.m3u8` and path normalization | Accepted (amended by 0020) |
-| [0008](0008-basedevice-adb-cache-pool.md) | BaseDevice: WindowsDevice and AndroidDevice (ADB-only) | Accepted (amended by 0017, 0020, 0021, 0022) |
+| [0008](0008-basedevice-adb-cache-pool.md) | BaseDevice: WindowsDevice and AndroidDevice (ADB-only) | Accepted (amended by 0017, 0020, 0021, 0022, 0023) |
 | [0009](0009-configurable-match-pipeline.md) | Configurable Match Pipeline | Accepted (amended by 0020) |
 | [0010](0010-sync-topology-file-structure.md) | Synchronization topology and file layout | Accepted (amended by 0020) |
 | [0011](0011-omni-delete.md) | Omni-Delete: cross-cutting track deletion | Accepted (amended by 0020) |
@@ -25,8 +25,9 @@ The records are derived from [`../базовая концепция.txt`](../%D0
 | [0017](0017-android-transport-ppadb.md) | Android transport: abandoning the `adb` CLI for `pure-python-adb-reborn` | Accepted (amends 0008; client library superseded by 0021) |
 | [0018](0018-db-top-level-layer.md) | Persistence as a dedicated top-level layer (`syncope/db/`) | Accepted (clarifies 0003, 0004; clarified by 0020) |
 | [0019](0019-naming-entities-vs-contracts.md) | Naming: plain entity names, `Base*` reserved for contracts | Accepted (clarifies 0003) |
-| [0020](0020-domain-safety-and-identity.md) | Domain identity, path safety and explicit operation coverage | Accepted (amends 0006–0011, clarifies 0018; amended by 0022) |
-| [0021](0021-android-transport-async-adbutils.md) | Android transport: `async_adbutils` replaces `pure-python-adb-reborn` | Accepted (amends 0008, 0017; supersedes the motivation of 0016) |
-| [0022](0022-filesystem-scan-contracts.md) | Filesystem scan contracts, progress and Win32 safety | Accepted (amends 0008, 0020) |
+| [0020](0020-domain-safety-and-identity.md) | Domain identity, path safety and explicit operation coverage | Accepted (amends 0006–0011, clarifies 0018; amended by 0022, 0023) |
+| [0021](0021-android-transport-async-adbutils.md) | Android transport: `async_adbutils` replaces `pure-python-adb-reborn` | Accepted (amends 0008, 0017; supersedes the motivation of 0016; amended by 0023) |
+| [0022](0022-filesystem-scan-contracts.md) | Filesystem scan contracts, progress and Win32 safety | Accepted (amends 0008, 0020; amended by 0023) |
+| [0023](0023-android-transport-implementation.md) | Android transport implementation, setup boundary and local backend | Accepted (amends 0008, 0020, 0021, 0022) |
 
 Record format — the classic ADR: **Status / Context / Decision / Consequences**.

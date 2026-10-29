@@ -1,0 +1,33 @@
+#!/bin/sh
+
+set -u
+
+if ! command -v uv >/dev/null 2>&1; then
+    echo "pre-push: uv is not installed or not on PATH; run 'uv sync --locked' first." >&2
+    exit 1
+fi
+
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
+
+failed=0
+
+run() {
+    printf '\n==> %s\n' "$*"
+    if ! "$@"; then
+        failed=1
+    fi
+}
+
+run uv run --no-sync ruff check .
+run uv run --no-sync ruff format --check .
+run uv run --no-sync mypy
+run uv run --no-sync mypy --platform linux
+run uv run --no-sync pytest
+
+if [ "$failed" -ne 0 ]; then
+    printf '\npre-push: checks failed; push blocked.\n' >&2
+    exit 1
+fi
+
+printf '\npre-push: all checks passed.\n'

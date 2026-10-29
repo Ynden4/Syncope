@@ -20,14 +20,14 @@ from syncope.domain.snapshots.models import (
     SnapshotScopeKind,
     TrackSnapshot,
 )
-from syncope.infra.fs import _operations, _paths, _scan, _win32
 from syncope.infra.fs._runtime import run_blocking
-from syncope.infra.fs._scan import ScanJob
 from syncope.infra.fs.errors import (
     DeviceBoundaryError,
     DeviceConfigurationError,
     UnsupportedDeviceKindError,
 )
+from syncope.infra.fs.windows import _operations, _paths, _scan, _win32
+from syncope.infra.fs.windows._scan import ScanJob
 
 
 class WindowsDevice(BaseDevice):
@@ -60,6 +60,7 @@ class WindowsDevice(BaseDevice):
             UnsupportedDeviceKindError: The descriptor is not a Windows device.
             DeviceConfigurationError: `scan_workers` or `progress_interval` is
                 invalid.
+
         """
         if device.kind is not DeviceKind.WINDOWS:
             raise UnsupportedDeviceKindError("WindowsDevice requires a Windows device descriptor")

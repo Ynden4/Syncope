@@ -6,12 +6,10 @@ import contextlib
 import os
 import threading
 from pathlib import Path, PureWindowsPath
-from uuid import uuid4
 
 from syncope.domain.devices.models import Device
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
-from syncope.infra.fs import _paths, _win32
 from syncope.infra.fs.errors import (
     DeviceAlreadyExistsError,
     DeviceConfigurationError,
@@ -21,8 +19,11 @@ from syncope.infra.fs.errors import (
     DevicePreconditionError,
     DeviceRootUnavailableError,
 )
+from syncope.infra.fs.windows import _paths, _win32
+from syncope.infra.fs.windows.local import create_temp_file, delete_quietly, target_exists
 
 _COPY_CHUNK = 1024 * 1024
+_O_BINARY = int(getattr(os, "O_BINARY", 0))
 
 
 def _check_stop(stop: threading.Event) -> None:
@@ -35,24 +36,6 @@ def _check_precondition(info: _win32.FileInfo, expected: FilePrecondition, path:
         raise DevicePreconditionError(f"file does not match its observed state: {path}")
 
 
-def _target_exists(path: PureWindowsPath) -> bool:
-    try:
-        handle = _win32.open_path(
-            path,
-            _win32.FILE_READ_ATTRIBUTES,
-            _win32.FILE_SHARE_READ | _win32.FILE_SHARE_WRITE,
-            _win32.OPEN_EXISTING,
-            _win32.FILE_FLAG_BACKUP_SEMANTICS | _win32.FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    except OSError as error:
-        typed = _paths.translate_os_error(error, str(path))
-        if isinstance(typed, DeviceNotFoundError):
-            return False
-        raise typed from error
-    _win32.close_quietly(handle)
-    return True
-
-
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
@@ -60,48 +43,6 @@ def _write_all(fd: int, data: bytes) -> None:
         if written <= 0:
             raise DeviceIOError("short write to a temporary file")
         view = view[written:]
-
-
-def _create_temp(parent: PureWindowsPath) -> tuple[PureWindowsPath, _win32.Handle]:
-    for _ in range(4):
-        path = parent / f".syncope-{uuid4().hex}.tmp"
-        try:
-            handle = _win32.open_path(
-                path,
-                _win32.FILE_WRITE_DATA
-                | _win32.FILE_WRITE_ATTRIBUTES
-                | _win32.FILE_READ_ATTRIBUTES
-                | _win32.DELETE
-                | _win32.SYNCHRONIZE,
-                _win32.FILE_SHARE_READ,
-                _win32.CREATE_NEW,
-                _win32.FILE_ATTRIBUTE_NORMAL,
-            )
-        except OSError as error:
-            typed = _paths.translate_os_error(error, str(path))
-            if isinstance(typed, DeviceAlreadyExistsError):
-                continue
-            raise typed from error
-        return path, handle
-    raise DeviceAlreadyExistsError("could not allocate a unique temporary file")
-
-
-def _delete_quietly(path: PureWindowsPath) -> None:
-    try:
-        handle = _win32.open_path(
-            path,
-            _win32.DELETE | _win32.FILE_READ_ATTRIBUTES,
-            _win32.FILE_SHARE_READ | _win32.FILE_SHARE_WRITE | _win32.FILE_SHARE_DELETE,
-            _win32.OPEN_EXISTING,
-            _win32.FILE_FLAG_OPEN_REPARSE_POINT,
-        )
-    except OSError:
-        return
-    try:
-        with contextlib.suppress(OSError):
-            _win32.delete_on_close(handle)
-    finally:
-        _win32.close_quietly(handle)
 
 
 def _copy_file(
@@ -118,11 +59,11 @@ def _copy_file(
     published = False
     try:
         _check_stop(stop)
-        if _target_exists(target):
+        if target_exists(target):
             raise DeviceAlreadyExistsError(f"target already exists: {target}")
-        temp_path, temp_handle = _create_temp(target.parent)
-        source_fd = _win32.to_fd(source, os.O_RDONLY | os.O_BINARY)
-        temp_fd = _win32.to_fd(temp_handle, os.O_WRONLY | os.O_BINARY)
+        temp_path, temp_handle = create_temp_file(target.parent)
+        source_fd = _win32.to_fd(source, os.O_RDONLY | _O_BINARY)
+        temp_fd = _win32.to_fd(temp_handle, os.O_WRONLY | _O_BINARY)
         while True:
             _check_stop(stop)
             chunk = os.read(source_fd, _COPY_CHUNK)
@@ -157,7 +98,7 @@ def _copy_file(
         else:
             _win32.close_quietly(source)
         if temp_path is not None and not published:
-            _delete_quietly(temp_path)
+            delete_quietly(temp_path)
 
 
 def _open_local_source(
@@ -288,7 +229,7 @@ def read_slice(device: Device, location: DeviceLocation, offset: int, size: int)
     )
     fd: int | None = None
     try:
-        fd = _win32.to_fd(handle, os.O_RDONLY | os.O_BINARY)
+        fd = _win32.to_fd(handle, os.O_RDONLY | _O_BINARY)
         os.lseek(fd, offset, os.SEEK_SET)
         return os.read(fd, size)
     except OSError as error:

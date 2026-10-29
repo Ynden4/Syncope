@@ -3,7 +3,7 @@
 from pathlib import PureWindowsPath
 
 from syncope.domain.devices.models import DeviceKind, path_key
-from syncope.infra.fs._scan import ScanJob, _plan_jobs, normalize_jobs
+from syncope.infra.fs.windows._scan import ScanJob, _plan_jobs, normalize_jobs
 
 
 def _job(path: str, *, is_root: bool = True) -> ScanJob:

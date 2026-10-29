@@ -16,7 +16,7 @@ dependencies = [
     "matplotlib>=3.11.2",
     "openpyxl>=3.1.5",
     "ruamel-yaml>=0.19.1",
-    "pure-python-adb-reborn>=1.0.0",
+    "async-adbutils==0.1.1",
 ]
 
 [dependency-groups]
@@ -66,12 +66,12 @@ module = [
     "aiogram_dialog.*",
     "aiohttp.*",
     "alembic.*",
+    "async_adbutils.*",
     "fluent.*",
     "jmespath.*",
     "matplotlib.*",
     "mutagen.*",
     "openpyxl.*",
-    "ppadb.*",
     "ruamel.*",
 ]
 ignore_missing_imports = true
@@ -80,3 +80,6 @@ ignore_missing_imports = true
 asyncio_mode = "auto"
 testpaths = ["tests"]
 pythonpath = ["tests"]
+markers = [
+    "hardware: opt-in tests that require a real Android device and disposable root",
+]

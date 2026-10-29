@@ -115,13 +115,14 @@ class FileInfo:
 
 
 _kernel32: Any = None
+_IS_WINDOWS = sys.platform == "win32"
 
 
 def _load_api() -> Any:
     global _kernel32
     if _kernel32 is not None:
         return _kernel32
-    if sys.platform != "win32":
+    if not _IS_WINDOWS:
         raise UnsupportedPlatformError("Win32 filesystem API is only available on Windows")
     factory = getattr(ctypes, "WinDLL")  # noqa: B009
     api = factory("kernel32", use_last_error=True)

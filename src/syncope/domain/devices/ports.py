@@ -11,10 +11,17 @@ from syncope.domain.snapshots.models import SnapshotResult
 
 
 class BaseDevice(ABC):
-    """Contract of a storage node transport (ADR-0008, ADR-0022).
+    """Contract of a storage node transport (ADR-0008, ADR-0020, ADR-0023).
 
     Concrete implementations (`WindowsDevice`, `AndroidDevice`) live in
     `syncope.infra`; application services receive them via the constructor.
+
+    File modification times are preserved up to the destination's supported
+    precision. The Windows transport keeps microseconds; the Android transport
+    declares whole UTC seconds for both observations and writes. No-overwrite
+    is mandatory on every platform. A failed or cancelled remote mutation may
+    still have produced a side effect; callers re-observe targeted paths instead
+    of assuming that the file is absent or unchanged.
     """
 
     @property
@@ -48,7 +55,8 @@ class BaseDevice(ABC):
         """Tell whether a regular file exists at the location.
 
         A directory, an unsafe path or an inaccessible root is an error, not
-        an absence.
+        an absence. Only a confirmed absence of the regular leaf returns
+        `False`.
         """
 
     @abstractmethod
@@ -61,7 +69,11 @@ class BaseDevice(ABC):
     ) -> None:
         """Upload a local file to the device without replacing an existing target.
 
-        `expected` describes the source file state observed by the caller.
+        `expected` describes the source file state observed by the caller and
+        is checked against the opened local handle before and after the copy.
+        The source timestamp is written to the destination at the destination's
+        supported precision. An interrupted publication may leave a partial
+        new file; a retry is not automatic.
         """
 
     @abstractmethod
@@ -74,16 +86,28 @@ class BaseDevice(ABC):
     ) -> None:
         """Download a file from the device without replacing an existing local target.
 
-        `expected` describes the remote source file state observed by the caller.
+        `expected` describes the remote source file state observed by the
+        caller. The remote timestamp is written to the local temporary file
+        before no-overwrite publication.
         """
 
     @abstractmethod
     async def remove(self, location: DeviceLocation, *, expected: FilePrecondition) -> None:
-        """Delete a file if it still matches the observed target state."""
+        """Delete a file if it still matches the observed target state.
+
+        Verification and unlink are as close as the platform permits, but an
+        external replacement race cannot be fully excluded without a device
+        helper. A transport failure after the request may have performed the
+        deletion.
+        """
 
     @abstractmethod
     async def read_slice(self, location: DeviceLocation, offset: int, size: int) -> bytes:
-        """Read a byte slice for hashing (caching pool, ADR-0008)."""
+        """Read a byte slice for hashing (caching pool, ADR-0008).
+
+        Only the requested range is transferred. A range past EOF returns a
+        short result or `b""`; an unsupported transport is an explicit error.
+        """
 
     @abstractmethod
     async def take_snapshot(
