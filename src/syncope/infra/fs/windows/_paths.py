@@ -10,6 +10,7 @@ from syncope.domain.devices.models import Device, DeviceKind, DeviceRoot, device
 from syncope.domain.paths.errors import InvalidPathError
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation
 from syncope.domain.paths.normalize import to_locations
+from syncope.infra._namespace import contains_reserved_component
 from syncope.infra.fs.errors import (
     DeviceAccessError,
     DeviceAlreadyExistsError,
@@ -68,6 +69,8 @@ def validate_device_location(device: Device, location: DeviceLocation) -> PureWi
         path = PureWindowsPath(device_path(DeviceKind.WINDOWS, location.raw_path))
     except (InvalidDeviceRootsError, InvalidPathError) as error:
         raise DeviceBoundaryError(str(error)) from error
+    if contains_reserved_component(path):
+        raise DeviceBoundaryError(f"location uses a reserved service namespace: {location.raw_path}")
     root = matching_root(device, path)
     if root is None:
         raise DeviceBoundaryError(f"location is outside managed roots: {location.raw_path}")
@@ -87,6 +90,9 @@ def canonical_paths(device: Device, canonical: CanonicalPath) -> tuple[PureWindo
     except InvalidPathError as error:
         raise DeviceBoundaryError(str(error)) from error
     paths = tuple(PureWindowsPath(device_path(DeviceKind.WINDOWS, location.raw_path)) for location in locations)
+    for path in paths:
+        if contains_reserved_component(path):
+            raise DeviceBoundaryError(f"canonical path uses a reserved service namespace: {path}")
     allowed = tuple(path for path in paths if not is_excluded(device, path))
     if not allowed:
         raise DeviceExcludedPathError(f"canonical path is entirely excluded: {canonical.slot}/{canonical.path.value}")
@@ -95,11 +101,11 @@ def canonical_paths(device: Device, canonical: CanonicalPath) -> tuple[PureWindo
 
 def all_scan_roots(device: Device) -> tuple[PureWindowsPath, ...]:
     """Return all managed roots that are not excluded."""
-    roots = tuple(
-        PureWindowsPath(device_path(DeviceKind.WINDOWS, root.raw))
-        for root in device.roots
-        if not is_excluded(device, PureWindowsPath(device_path(DeviceKind.WINDOWS, root.raw)))
-    )
+    candidates = tuple(PureWindowsPath(device_path(DeviceKind.WINDOWS, root.raw)) for root in device.roots)
+    for root in candidates:
+        if contains_reserved_component(root):
+            raise DeviceBoundaryError(f"managed root uses a reserved service namespace: {root}")
+    roots = tuple(root for root in candidates if not is_excluded(device, root))
     if not roots:
         raise DeviceExcludedPathError("all device roots are excluded")
     return roots
@@ -123,6 +129,8 @@ def local_path(local: Path) -> PureWindowsPath:
         raise DeviceBoundaryError("local path must be absolute and free of traversal or control characters")
     if str(path).startswith(("\\\\?\\", "\\\\.\\")):
         raise DeviceBoundaryError("Windows device namespaces are not supported")
+    if contains_reserved_component(path):
+        raise DeviceBoundaryError(f"local path uses a reserved service namespace: {raw}")
     return path
 
 

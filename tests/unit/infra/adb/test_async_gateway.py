@@ -16,19 +16,22 @@ from syncope.infra.adb.errors import (
     AdbProtocolError,
     AdbTimeoutError,
     AdbTransportUnavailableError,
+    AdbUnsupportedCapabilityError,
 )
 
 
 class FakeAdbServer:
     """Minimal ADB server implementing the frames used by the gateway."""
 
-    def __init__(self, *, features: bytes = b"stat_v2,shell_v2") -> None:
+    def __init__(self, *, features: bytes = b"stat_v2,ls_v2,shell_v2") -> None:
         self.features = features
         self.stats: dict[str, tuple[int, int, int]] = {}
         self.listings: dict[str, list[str]] = {}
         self.files: dict[str, bytes] = {}
         self.shell_output = b""
         self.fail_stats: dict[str, str] = {}
+        self.fail_listings: dict[str, str] = {}
+        self.dnt_error: int | None = None
         self.malformed_stat = False
         self.transport_fail: str | None = None
         self.delay = 0.0
@@ -144,15 +147,21 @@ class FakeAdbServer:
             await writer.drain()
             return
         if command in (b"LIST", b"LIS2"):
+            if path in self.fail_listings:
+                message = self.fail_listings[path].encode()
+                writer.write(b"FAIL" + struct.pack("<I", len(message)) + message)
+                await writer.drain()
+                return
             if path not in self.listings:
                 message = b"No such file or directory"
                 writer.write(b"FAIL" + struct.pack("<I", len(message)) + message)
                 await writer.drain()
                 return
-            for name in self.listings[path]:
+            for index, name in enumerate(self.listings[path]):
                 encoded = name.encode("utf-8")
                 if command == b"LIS2":
-                    payload = struct.pack("<IQQIIIIQqqqI", 0, 9, 10, 0o100644, 1, 0, 0, 3, 0, 7, 7, len(encoded))
+                    error = self.dnt_error if index == 0 and self.dnt_error is not None else 0
+                    payload = struct.pack("<IQQIIIIQqqqI", error, 9, 10, 0o100644, 1, 0, 0, 3, 0, 7, 7, len(encoded))
                     writer.write(b"DNT2" + payload + encoded)
                 else:
                     writer.write(b"DENT" + struct.pack("<IIII", 0o100644, 3, 7, len(encoded)) + encoded)
@@ -212,8 +221,11 @@ def test_features_stat_list_recv_and_send() -> None:
             assert "stat_v2" in await gateway.features()
             assert await gateway.stat("/a") == RemoteStat(0o100644, 5, 123, 9, 10)
             assert await gateway.stat("/missing") is None
-            entries = await gateway.listdir("/")
-            assert [entry.name for entry in entries or ()] == ["a", "b"]
+            listing = await gateway.listdir("/")
+            assert listing is not None
+            assert listing.complete is False
+            assert listing.reason is not None
+            assert [entry.name for entry in listing.entries] == ["a", "b"]
             assert b"".join([chunk async for chunk in gateway.recv("/a")]) == b"hello"
 
             async def chunks():
@@ -318,6 +330,65 @@ def test_offline_and_unauthorized_transports_are_typed() -> None:
             server.transport_fail = "unauthorized"
             with pytest.raises(AdbDeviceUnauthorizedError):
                 await gateway.stat("/a")
+        finally:
+            await gateway.close()
+
+    asyncio.run(_with_server(scenario))  # type: ignore[arg-type]
+
+
+def test_listing_requires_the_ls_v2_profile() -> None:
+    async def scenario(server: FakeAdbServer, port: int) -> None:
+        server.features = b"stat_v2,shell_v2"
+        gateway = AsyncAdbGateway("SERIAL", port=port, read_timeout=1)
+        try:
+            with pytest.raises(AdbUnsupportedCapabilityError):
+                await gateway.listdir("/")
+        finally:
+            await gateway.close()
+
+    asyncio.run(_with_server(scenario))  # type: ignore[arg-type]
+
+
+def test_partial_listing_with_entry_error_keeps_entries_and_is_not_complete() -> None:
+    async def scenario(server: FakeAdbServer, port: int) -> None:
+        server.listings["/"] = ["a", "b"]
+        server.dnt_error = 13
+        gateway = AsyncAdbGateway("SERIAL", port=port, read_timeout=1)
+        try:
+            listing = await gateway.listdir("/")
+            assert listing is not None
+            assert listing.complete is False
+            assert isinstance(listing.error, AdbAccessError)
+            assert [entry.name for entry in listing.entries] == ["b"]
+        finally:
+            await gateway.close()
+
+    asyncio.run(_with_server(scenario))  # type: ignore[arg-type]
+
+
+def test_missing_and_empty_listings_are_distinct_and_empty_is_not_complete() -> None:
+    async def scenario(server: FakeAdbServer, port: int) -> None:
+        server.listings["/"] = []
+        gateway = AsyncAdbGateway("SERIAL", port=port, read_timeout=1)
+        try:
+            assert await gateway.listdir("/missing") is None
+            listing = await gateway.listdir("/")
+            assert listing is not None
+            assert listing.entries == ()
+            assert listing.complete is False
+        finally:
+            await gateway.close()
+
+    asyncio.run(_with_server(scenario))  # type: ignore[arg-type]
+
+
+def test_listing_eacces_is_an_access_error_not_absence() -> None:
+    async def scenario(server: FakeAdbServer, port: int) -> None:
+        server.fail_listings["/private"] = "Permission denied"
+        gateway = AsyncAdbGateway("SERIAL", port=port, read_timeout=1)
+        try:
+            with pytest.raises(AdbAccessError):
+                await gateway.listdir("/private")
         finally:
             await gateway.close()
 

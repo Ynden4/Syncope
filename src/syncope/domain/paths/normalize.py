@@ -1,8 +1,9 @@
 """Pure normalization between device layouts and the canonical library path (ADR-0007).
 
-Open design point (intentionally not handled yet): identical relative paths in
-different slots, and a file mirrored under several roots of one slot, are not
-resolved to a single identity here.
+Roots may be nested. Longest-root resolution applies on the way in, and the
+outgoing join refuses to produce a location that a deeper root would own under a
+different slot or relative path: silently dropping such a mirror would report a
+false complete coverage. Ordinary non-overlapping mirrors are preserved.
 """
 
 from pathlib import PurePath, PureWindowsPath
@@ -15,6 +16,20 @@ from syncope.domain.paths.models import CanonicalPath, DeviceLocation, RelativeP
 def _pure(kind: DeviceKind, raw: str) -> PurePath:
     """Build a path of the flavour matching the device kind (Windows paths are case-insensitive)."""
     return device_path(kind, raw)
+
+
+def _matching_root(device: Device, raw: PurePath) -> DeviceRoot | None:
+    """Return the longest configured root owning a raw path."""
+    best: DeviceRoot | None = None
+    best_length = -1
+    for root in device.roots:
+        root_path = _pure(device.kind, root.raw)
+        if not raw.is_relative_to(root_path):
+            continue
+        if len(root_path.parts) > best_length:
+            best = root
+            best_length = len(root_path.parts)
+    return best
 
 
 def _join(canonical: CanonicalPath, device: Device, root: DeviceRoot) -> DeviceLocation:
@@ -30,6 +45,10 @@ def _join(canonical: CanonicalPath, device: Device, root: DeviceRoot) -> DeviceL
     raw = root_path.joinpath(*canonical.path.value.parts)
     if not raw.is_relative_to(root_path):
         raise InvalidPathError("destination escapes its library root")
+    owner = _matching_root(device, raw)
+    if owner != root:
+        owner_raw = owner.raw if owner is not None else "<none>"
+        raise InvalidPathError(f"joined path is owned by nested root {owner_raw!r} instead of {root.raw!r}: {raw}")
     return DeviceLocation(device_id=device.device_id, raw_path=str(raw))
 
 
@@ -41,25 +60,20 @@ def to_canonical(location: DeviceLocation, device: Device) -> CanonicalPath | No
     if location.device_id != device.device_id:
         return None
     raw = _pure(device.kind, location.raw_path)
-    best_root: DeviceRoot | None = None
-    best_rel: PurePath | None = None
-    best_len = -1
-    for root in device.roots:
-        root_path = _pure(device.kind, root.raw)
-        try:
-            rel = raw.relative_to(root_path)
-        except ValueError:
-            continue
-        root_len = len(root_path.parts)
-        if root_len > best_len:
-            best_root, best_rel, best_len = root, rel, root_len
-    if best_root is None or best_rel is None:
+    best_root = _matching_root(device, raw)
+    if best_root is None:
         return None
-    return CanonicalPath(slot=best_root.slot, path=RelativePath(best_rel))
+    root_path = _pure(device.kind, best_root.raw)
+    relative = raw.relative_to(root_path)
+    return CanonicalPath(slot=best_root.slot, path=RelativePath(relative))
 
 
 def to_locations(canonical: CanonicalPath, device: Device) -> tuple[DeviceLocation, ...]:
-    """All device locations of a canonical path: one slot may have several roots on a device."""
+    """All device locations of a canonical path: one slot may have several roots on a device.
+
+    Raises `InvalidPathError` when a mirror would be owned by a nested root and
+    therefore could not round-trip back to the same canonical identity.
+    """
     locations: list[DeviceLocation] = []
     for root in device.roots:
         if root.slot != canonical.slot:

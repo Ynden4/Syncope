@@ -6,7 +6,7 @@ import pytest
 
 from factories.paths import make_location, make_relative
 from factories.tracks import make_track, make_track_list
-from syncope.domain.playlists.errors import InvalidPlaylistFilterError
+from syncope.domain.playlists.errors import InvalidPlaylistFilterError, InvalidPlaylistIdError
 from syncope.domain.playlists.filters import (
     FormatPlaylistFilter,
     NamePlaylistFilter,
@@ -18,9 +18,86 @@ from syncope.domain.playlists.filters import (
     SortPlaylistsFilter,
     TrackCountPlaylistFilter,
 )
-from syncope.domain.playlists.models import Playlist, PlaylistFormat
+from syncope.domain.playlists.models import Playlist, PlaylistFormat, PlaylistId
 from syncope.domain.sorting import SortOrder
 from syncope.domain.tracks.models import TrackList
+
+
+def make_playlist(
+    *,
+    name: str = "Party 2026",
+    filename: str = "party.m3u8",
+    location: str = "pc",
+    playlist_id: PlaylistId | None = None,
+) -> Playlist:
+    """Build a playlist copy; the identity is generated unless given."""
+    return Playlist(
+        name=name,
+        filename=filename,
+        tracks=make_track_list(make_track(filename="first.mp3")),
+        relative_path=make_relative(f"{filename}"),
+        location=make_location(device_id=location),
+        format=PlaylistFormat.M3U8,
+        playlist_id=PlaylistId() if playlist_id is None else playlist_id,
+    )
+
+
+class TestPlaylistId:
+    """`PlaylistId` is an opaque persistent identity like `TrackId` (ADR-0020)."""
+
+    def test_generates_unique_hex_values(self) -> None:
+        first, second = PlaylistId(), PlaylistId()
+
+        assert first != second
+        assert len(first.value) == 32
+        assert first.value == first.value.lower()
+        assert all(character in "0123456789abcdef" for character in first.value)
+
+    def test_restores_a_persisted_value(self) -> None:
+        assert PlaylistId("persisted").value == "persisted"
+
+    @pytest.mark.parametrize("value", ["", "   "])
+    def test_empty_value_is_rejected(self, value: str) -> None:
+        with pytest.raises(InvalidPlaylistIdError):
+            PlaylistId(value)
+
+    def test_is_frozen(self) -> None:
+        playlist_id = PlaylistId()
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            playlist_id.value = "other"
+
+
+class TestPlaylistIdentity:
+    """A playlist compares by its stable identity, not by mutable fields."""
+
+    def test_same_identity_with_different_fields_is_equal(self) -> None:
+        playlist_id = PlaylistId()
+
+        first = make_playlist(name="First", location="pc", playlist_id=playlist_id)
+        second = make_playlist(name="Second", location="phone", playlist_id=playlist_id)
+
+        assert first == second
+
+    def test_different_identities_are_not_equal(self) -> None:
+        first = make_playlist(playlist_id=PlaylistId("one"))
+        second = make_playlist(playlist_id=PlaylistId("two"))
+
+        assert first != second
+
+    def test_identity_cannot_be_reassigned(self) -> None:
+        playlist = make_playlist()
+
+        with pytest.raises(AttributeError):
+            playlist.playlist_id = PlaylistId()
+
+    def test_replace_keeps_identity(self) -> None:
+        playlist = make_playlist()
+
+        renamed = dataclasses.replace(playlist, name="New")
+
+        assert renamed.playlist_id == playlist.playlist_id
+        assert renamed == playlist
 
 
 class TestPlaylistModel:

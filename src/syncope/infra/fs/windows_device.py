@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path, PureWindowsPath
@@ -75,6 +76,7 @@ class WindowsDevice(BaseDevice):
         self.device = device
         self._scan_workers = scan_workers
         self._progress_interval = float(progress_interval)
+        self._coordination = asyncio.Lock()
 
     @property
     def device_id(self) -> DeviceId:
@@ -98,22 +100,23 @@ class WindowsDevice(BaseDevice):
         full coverage. Excluded folders are skipped as planned exclusions.
         """
         self._ensure_platform()
-        paths = _paths.canonical_paths(self.device, path)
-        jobs = await self._prepare_jobs(self._jobs_for_paths(paths))
-        outcome = await _scan.scan_jobs(
-            self.device,
-            jobs,
-            with_facts=False,
-            on_progress=on_progress,
-            scan_workers=self._scan_workers,
-            progress_interval=self._progress_interval,
-        )
-        return ScanResult(
-            entries=tuple(
-                DeviceLocation(device_id=self.device.device_id, raw_path=str(fact.path)) for fact in outcome.facts
-            ),
-            issues=outcome.issues,
-        )
+        async with self._coordination:
+            paths = _paths.canonical_paths(self.device, path)
+            jobs = await self._prepare_jobs(self._jobs_for_paths(paths))
+            outcome = await _scan.scan_jobs(
+                self.device,
+                jobs,
+                with_facts=False,
+                on_progress=on_progress,
+                scan_workers=self._scan_workers,
+                progress_interval=self._progress_interval,
+            )
+            return ScanResult(
+                entries=tuple(
+                    DeviceLocation(device_id=self.device.device_id, raw_path=str(fact.path)) for fact in outcome.facts
+                ),
+                issues=outcome.issues,
+            )
 
     async def full_scan(self, *, on_progress: ScanProgressCallback | None = None) -> ScanResult:
         """Observe every ordinary file under the configured device roots.
@@ -123,22 +126,23 @@ class WindowsDevice(BaseDevice):
         result is reported with `complete=False`.
         """
         self._ensure_platform()
-        paths = _paths.all_scan_roots(self.device)
-        jobs = await self._prepare_jobs(self._jobs_for_paths(paths))
-        outcome = await _scan.scan_jobs(
-            self.device,
-            jobs,
-            with_facts=False,
-            on_progress=on_progress,
-            scan_workers=self._scan_workers,
-            progress_interval=self._progress_interval,
-        )
-        return ScanResult(
-            entries=tuple(
-                DeviceLocation(device_id=self.device.device_id, raw_path=str(fact.path)) for fact in outcome.facts
-            ),
-            issues=outcome.issues,
-        )
+        async with self._coordination:
+            paths = _paths.all_scan_roots(self.device)
+            jobs = await self._prepare_jobs(self._jobs_for_paths(paths))
+            outcome = await _scan.scan_jobs(
+                self.device,
+                jobs,
+                with_facts=False,
+                on_progress=on_progress,
+                scan_workers=self._scan_workers,
+                progress_interval=self._progress_interval,
+            )
+            return ScanResult(
+                entries=tuple(
+                    DeviceLocation(device_id=self.device.device_id, raw_path=str(fact.path)) for fact in outcome.facts
+                ),
+                issues=outcome.issues,
+            )
 
     async def exists(self, location: DeviceLocation) -> bool:
         """Tell whether a regular file exists at the location.
@@ -147,7 +151,8 @@ class WindowsDevice(BaseDevice):
         not an absence; only a verified absence returns `False`.
         """
         self._ensure_platform()
-        return await run_blocking(lambda stop: _operations.exists(self.device, location))
+        async with self._coordination:
+            return await run_blocking(lambda stop: _operations.exists(self.device, location))
 
     async def push(
         self,
@@ -163,7 +168,8 @@ class WindowsDevice(BaseDevice):
         not already exist.
         """
         self._ensure_platform()
-        await run_blocking(lambda stop: _operations.push(self.device, local, location, expected, stop))
+        async with self._coordination:
+            await run_blocking(lambda stop: _operations.push(self.device, local, location, expected, stop))
 
     async def pull(
         self,
@@ -179,12 +185,14 @@ class WindowsDevice(BaseDevice):
         does not already exist.
         """
         self._ensure_platform()
-        await run_blocking(lambda stop: _operations.pull(self.device, location, local, expected, stop))
+        async with self._coordination:
+            await run_blocking(lambda stop: _operations.pull(self.device, location, local, expected, stop))
 
     async def remove(self, location: DeviceLocation, *, expected: FilePrecondition) -> None:
         """Delete a regular file if it still matches the observed target state."""
         self._ensure_platform()
-        await run_blocking(lambda stop: _operations.remove(self.device, location, expected, stop))
+        async with self._coordination:
+            await run_blocking(lambda stop: _operations.remove(self.device, location, expected, stop))
 
     async def read_slice(self, location: DeviceLocation, offset: int, size: int) -> bytes:
         """Read a byte slice from a regular file for hashing (ADR-0008).
@@ -193,7 +201,8 @@ class WindowsDevice(BaseDevice):
         non-negative `offset` and `size` are required.
         """
         self._ensure_platform()
-        return await run_blocking(lambda stop: _operations.read_slice(self.device, location, offset, size))
+        async with self._coordination:
+            return await run_blocking(lambda stop: _operations.read_slice(self.device, location, offset, size))
 
     async def take_snapshot(
         self,
@@ -209,36 +218,37 @@ class WindowsDevice(BaseDevice):
         after their coverage is resolved (ADR-0010).
         """
         self._ensure_platform()
-        if path is None:
-            scope_paths = tuple(
-                PureWindowsPath(device_path(DeviceKind.WINDOWS, root.raw)) for root in self.device.roots
+        async with self._coordination:
+            if path is None:
+                scope_paths = tuple(
+                    PureWindowsPath(device_path(DeviceKind.WINDOWS, root.raw)) for root in self.device.roots
+                )
+                job_paths = _paths.all_scan_roots(self.device)
+                excluded = tuple(root.raw for root in self.device.excluded)
+            else:
+                scope_paths = _paths.canonical_paths(self.device, path)
+                job_paths = scope_paths
+                excluded = _paths.relevant_exclusions(self.device, scope_paths)
+            jobs = await self._prepare_jobs(self._jobs_for_paths(job_paths))
+            outcome = await _scan.scan_jobs(
+                self.device,
+                jobs,
+                with_facts=True,
+                on_progress=on_progress,
+                scan_workers=self._scan_workers,
+                progress_interval=self._progress_interval,
             )
-            job_paths = _paths.all_scan_roots(self.device)
-            excluded = tuple(root.raw for root in self.device.excluded)
-        else:
-            scope_paths = _paths.canonical_paths(self.device, path)
-            job_paths = scope_paths
-            excluded = _paths.relevant_exclusions(self.device, scope_paths)
-        jobs = await self._prepare_jobs(self._jobs_for_paths(job_paths))
-        outcome = await _scan.scan_jobs(
-            self.device,
-            jobs,
-            with_facts=True,
-            on_progress=on_progress,
-            scan_workers=self._scan_workers,
-            progress_interval=self._progress_interval,
-        )
-        snapshot = DeviceSnapshot(
-            device_id=self.device.device_id,
-            taken_at=datetime.now(UTC),
-            entries=tuple(self._snapshot_entry(fact) for fact in outcome.facts),
-            kind=DeviceKind.WINDOWS,
-            scope=tuple(str(scope_path) for scope_path in scope_paths),
-            scope_kind=SnapshotScopeKind.LIBRARY,
-            excluded=excluded,
-            complete=not outcome.issues,
-        )
-        return SnapshotResult(snapshot=snapshot, issues=outcome.issues)
+            snapshot = DeviceSnapshot(
+                device_id=self.device.device_id,
+                taken_at=datetime.now(UTC),
+                entries=tuple(self._snapshot_entry(fact) for fact in outcome.facts),
+                kind=DeviceKind.WINDOWS,
+                scope=tuple(str(scope_path) for scope_path in scope_paths),
+                scope_kind=SnapshotScopeKind.LIBRARY,
+                excluded=excluded,
+                complete=not outcome.issues,
+            )
+            return SnapshotResult(snapshot=snapshot, issues=outcome.issues)
 
     async def take_snapshot_for(
         self,
@@ -254,28 +264,29 @@ class WindowsDevice(BaseDevice):
         absent. Never compare this observation against a `LIBRARY` snapshot.
         """
         self._ensure_platform()
-        unique: dict[str, PureWindowsPath] = {}
-        for location in tuple(locations):
-            path = _paths.validate_device_location(self.device, location)
-            unique.setdefault(_paths.path_sort_key(path), path)
-        paths = tuple(unique[key] for key in sorted(unique))
-        outcome = await _scan.observe_locations(
-            self.device,
-            paths,
-            on_progress=on_progress,
-            progress_interval=self._progress_interval,
-        )
-        snapshot = DeviceSnapshot(
-            device_id=self.device.device_id,
-            taken_at=datetime.now(UTC),
-            entries=tuple(self._snapshot_entry(fact) for fact in outcome.facts),
-            kind=DeviceKind.WINDOWS,
-            scope=tuple(str(path) for path in paths),
-            scope_kind=SnapshotScopeKind.LOCATIONS,
-            excluded=(),
-            complete=not outcome.issues,
-        )
-        return SnapshotResult(snapshot=snapshot, issues=outcome.issues)
+        async with self._coordination:
+            unique: dict[str, PureWindowsPath] = {}
+            for location in tuple(locations):
+                path = _paths.validate_device_location(self.device, location)
+                unique.setdefault(_paths.path_sort_key(path), path)
+            paths = tuple(unique[key] for key in sorted(unique))
+            outcome = await _scan.observe_locations(
+                self.device,
+                paths,
+                on_progress=on_progress,
+                progress_interval=self._progress_interval,
+            )
+            snapshot = DeviceSnapshot(
+                device_id=self.device.device_id,
+                taken_at=datetime.now(UTC),
+                entries=tuple(self._snapshot_entry(fact) for fact in outcome.facts),
+                kind=DeviceKind.WINDOWS,
+                scope=tuple(str(path) for path in paths),
+                scope_kind=SnapshotScopeKind.LOCATIONS,
+                excluded=(),
+                complete=not outcome.issues,
+            )
+            return SnapshotResult(snapshot=snapshot, issues=outcome.issues)
 
     def _jobs_for_paths(self, paths: tuple[PureWindowsPath, ...]) -> tuple[ScanJob, ...]:
         """Attach each physical path to its managed root as a walk job."""

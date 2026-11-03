@@ -9,7 +9,11 @@ from factories.paths import make_location
 from factories.snapshots import DEFAULT_TAKEN_AT, make_snapshot, make_track_snapshot
 from factories.tracks import make_duration
 from syncope.domain.snapshots.compare import compare_snapshots
-from syncope.domain.snapshots.errors import InvalidDeviceSnapshotError, SnapshotDeviceMismatchError
+from syncope.domain.snapshots.errors import (
+    InvalidDeviceSnapshotError,
+    SnapshotCoverageError,
+    SnapshotDeviceMismatchError,
+)
 from syncope.domain.snapshots.models import SnapshotDiff, TrackSnapshot
 from syncope.domain.tracks.models import TrackDuration
 
@@ -168,6 +172,14 @@ class TestCompareSnapshots:
         assert [entry.location.raw_path for entry in diff.added] == [r"C:\Music\c.mp3", r"C:\Music\d.mp3"]
         assert [entry.location.raw_path for entry in diff.removed] == [r"C:\Music\b.mp3"]
         assert [entry.location.raw_path for entry in diff.unchanged] == [r"C:\Music\a.mp3"]
+
+    def test_incomplete_snapshot_is_never_compared(self) -> None:
+        incomplete = make_snapshot(complete=False)
+
+        with pytest.raises(SnapshotCoverageError):
+            compare_snapshots(incomplete, make_snapshot(taken_at=LATER))
+        with pytest.raises(SnapshotCoverageError):
+            compare_snapshots(make_snapshot(), make_snapshot(taken_at=LATER, complete=False))
 
     def test_snapshots_of_different_devices_cannot_be_compared(self) -> None:
         with pytest.raises(SnapshotDeviceMismatchError):

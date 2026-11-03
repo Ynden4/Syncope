@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from math import isfinite
 
-from syncope.domain.matching.errors import InvalidMatchEvidenceError
+from syncope.domain.matching.errors import InvalidMatchEvidenceError, InvalidMatchReportError
 from syncope.domain.tracks.models import Track
 
 
@@ -49,6 +49,7 @@ class TrackMatch:
     evidence: tuple[MatchEvidence, ...]
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "evidence", tuple(self.evidence))
         if not self.evidence:
             raise InvalidMatchEvidenceError("match evidence must not be empty")
         kinds = [item.rule_id for item in self.evidence]
@@ -67,8 +68,31 @@ class TrackMatch:
 
 @dataclass(frozen=True, slots=True)
 class MatchReport:
-    """Pipeline output: matches plus tracks unmatched on each side."""
+    """Short-lived pipeline output: candidates plus tracks unmatched on each side.
+
+    `matches` are candidates, not accepted matches; many-to-many relations are
+    allowed. `unmatched_local` / `unmatched_remote` contain tracks that appear
+    in no candidate on their side by stable `TrackId`. A report is not a frozen
+    audit fact about mutable tracks; persisted evidence and versioning belong to
+    the application/matching layer.
+    """
 
     matches: tuple[TrackMatch, ...]
     unmatched_local: tuple[Track, ...]
     unmatched_remote: tuple[Track, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "matches", tuple(self.matches))
+        object.__setattr__(self, "unmatched_local", tuple(self.unmatched_local))
+        object.__setattr__(self, "unmatched_remote", tuple(self.unmatched_remote))
+        matched_local = {candidate.local.track_id for candidate in self.matches}
+        matched_remote = {candidate.remote.track_id for candidate in self.matches}
+        for name, unmatched, matched in (
+            ("unmatched_local", self.unmatched_local, matched_local),
+            ("unmatched_remote", self.unmatched_remote, matched_remote),
+        ):
+            ids = [track.track_id for track in unmatched]
+            if len(ids) != len(set(ids)):
+                raise InvalidMatchReportError(f"{name} must not repeat a track id")
+            if matched.intersection(ids):
+                raise InvalidMatchReportError(f"{name} must not contain a track with a candidate match")

@@ -13,7 +13,7 @@ from syncope.domain.devices.errors import (
 )
 from syncope.domain.matching.errors import InvalidMatchEvidenceError
 from syncope.domain.paths.errors import InvalidPathError
-from syncope.domain.playlists.errors import InvalidPlaylistFilterError
+from syncope.domain.playlists.errors import InvalidPlaylistFilterError, InvalidPlaylistIdError
 from syncope.domain.snapshots.errors import (
     InvalidDeviceSnapshotError,
     SnapshotCoverageError,
@@ -40,6 +40,7 @@ DOMAIN_ERRORS = [
     InvalidScanResultError,
     InvalidPathError,
     InvalidPlaylistFilterError,
+    InvalidPlaylistIdError,
     InvalidDeviceSnapshotError,
     SnapshotCoverageError,
     SnapshotDeviceMismatchError,

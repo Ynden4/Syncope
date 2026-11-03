@@ -137,7 +137,8 @@ def test_sparse_large_file_and_zero_mtime(tmp_path: Path) -> None:
                     path=RelativePath(PurePosixPath(f"sparse-{directory.rsplit('-', 1)[-1]}")),
                 )
             )
-            assert listing.snapshot.complete
+            assert listing.snapshot.complete is False
+            assert any("does not confirm" in issue.message for issue in listing.issues)
             assert listing.snapshot.entries[0].size == 5 * 1024**3
 
             zero_source = tmp_path / "zero.bin"
@@ -204,7 +205,8 @@ def test_concurrent_many_files_scan_and_large_transfer(tmp_path: Path) -> None:
                     path=RelativePath(PurePosixPath(f"batch-{directory.rsplit('-', 1)[-1]}")),
                 )
             )
-            assert result.complete
+            assert result.complete is False
+            assert any("does not confirm" in issue.message for issue in result.issues)
             assert len(result.entries) == count
 
             large_location = location(f"batch-{directory.rsplit('-', 1)[-1]}/large.bin")

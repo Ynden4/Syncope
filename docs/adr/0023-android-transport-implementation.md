@@ -1,6 +1,6 @@
 # ADR-0023: Android device transport implementation and setup boundary
 
-- **Status:** Accepted (amends [0008](0008-basedevice-adb-cache-pool.md), [0020](0020-domain-safety-and-identity.md), [0021](0021-android-transport-async-adbutils.md) and [0022](0022-filesystem-scan-contracts.md))
+- **Status:** Accepted (amends [0008](0008-basedevice-adb-cache-pool.md), [0020](0020-domain-safety-and-identity.md), [0021](0021-android-transport-async-adbutils.md) and [0022](0022-filesystem-scan-contracts.md); amended 2026-11-03)
 - **Date:** 2026-10-29
 - **Source:** implementation of `infra/adb` and the reusable Windows local backend
 
@@ -62,8 +62,9 @@ connectivity setup path.
   reports an uncertain mutation outcome; callers must run a targeted
   observation instead of retrying blindly.
 - **Observations and preconditions.** Scans and snapshots use the 64-bit sync
-  v2 frames (`LIS2` dirs, `DNT2` entries and `LST2` lstat facts; `stat_v2` is
-  required). They walk every regular file, apply configured exclusions, preserve
+  v2 frames (`LIS2` dirs, `DNT2` entries and `LST2` lstat facts; `stat_v2` and
+  `ls_v2` are required for library scans, while direct observations need only
+  `stat_v2`). They walk every regular file, apply configured exclusions, preserve
   mirrored roots and fall back to nested roots only when a covering walk was
   incomplete. Transport failures keep already found entries, add an issue, stop
   further commands and never yield a complete result. Targeted snapshots keep
@@ -75,6 +76,57 @@ connectivity setup path.
   timeout/protocol, unsupported capability and uncertain-mutation errors.
   Android and transport failures never become `WindowsDeviceError`; local
   Win32 failures are translated at the transfer boundary.
+
+## Amendment 2026-11-03 (pre-database correctness)
+
+- `stat_v2` and `ls_v2` are negotiated separately. `stat` requires `stat_v2`;
+  `listdir` requires `ls_v2`. The legacy 32-bit `LIST` response is never used as
+  an equivalent observation. A missing profile raises an explicit unsupported
+  capability error before a scan.
+- Path prefix observations use bounded batches of numeric sync-v2 lstat calls,
+  preserving request order. `ENOENT` is absence; `EACCES`/`EPERM` and other
+  errno values are typed errors, never inferred from shell exit codes or
+  localized stderr. Symlink checks cover every prefix.
+- Directory enumeration returns entries plus an explicit coverage statement.
+  A sync `DONE` proves only that the daemon finished writing; it does not prove
+  that `opendir` and every `readdir` succeeded. Listings keep useful entries but
+  are always marked incomplete and produce a scan issue. Entry-level errors are
+  preserved as partial results. Root stat, `test -r`, a repeated LIST or a
+  separate `ls >/dev/null` do not remove this restriction. No verified
+  error-aware stock-Android enumerator exists, so library scans remain
+  intentionally partial; an incomplete listing never proves deletion.
+- A negative leaf observation re-checks the root mapping and the physical root
+  object. A missing, replaced, symlinked or inaccessible root is an issue, not
+  absence. The same check is used by `exists`, scoped scans and targeted
+  snapshots.
+- Exclusive publication opens the final name once with noclobber and keeps that
+  descriptor through copy, timestamp and verification. The procedure runs in an
+  inner `sh -c` so a failed `exec` does not terminate the status-reporting
+  shell. The descriptor timestamp uses `touch -d @SECONDS - >&3`; numeric stat
+  uses `/proc/$$/fd/3` because `/proc/self/fd/3` in a child command refers to
+  the child and the shell's descriptor is close-on-exec. The final path must
+  still be a non-symlink with the same dev/ino and expected size/mtime;
+  otherwise the result is an uncertain mutation, not success. No path-based
+  touch follows the open. Shell here-documents are not used because they do not
+  return an exit status through the shell-v2 transport.
+- The capability probe runs that exact primitive in an owned probe directory
+  and checks an existing regular target, a symlink target, unchanged foreign
+  content/mtime and the real `mtime=0` value. Replacement after open is covered
+  by the deterministic test suite. If the target filesystem denies symlink
+  creation to the transport (Android emulated storage), the symlink case is not
+  applicable and is skipped; the regular-target and mtime checks still gate
+  publication. If the safe descriptor fallback is not verified, publication
+  uses only a verified hard link; otherwise it fails before creating the final
+  target.
+- Cancellation or transport failure after possible creation keeps
+  `AdbUncertainMutationError`; cleanup removes only owned staging objects and
+  never the final path, which may already belong to a foreign file. Cancellation
+  while the staging directory is being created best-effort removes that owned
+  candidate before re-raising, so an interrupted upload does not leave a
+  `.syncope-<32 hex>` directory behind.
+- Reserved service names are skipped during enumeration and rejected for direct
+  user paths and managed roots. A single adapter coordination lock serializes
+  scans, targeted observations, mutations and probes.
 
 ## Consequences
 
@@ -88,8 +140,9 @@ connectivity setup path.
 
 **Trade-offs:**
 
-- `stat_v2` is required; older devices fail closed with an explicit unsupported
-  capability instead of silently using legacy 32-bit fields or naive time.
+- `stat_v2` is required for direct observations and `ls_v2` for library scans;
+  older devices fail closed with an explicit unsupported capability instead of
+  silently using legacy 32-bit fields, naive time or an unconfirmed listing.
 - Remote paths longer than the ADB sync limit (1024 bytes) are rejected before
   mutation; supporting them would require a separate shell-based transfer mode.
 - External TOCTOU races remain possible without an Android helper or root.

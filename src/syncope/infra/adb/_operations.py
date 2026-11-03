@@ -14,7 +14,12 @@ from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
 from syncope.infra.adb._capabilities import CapabilityProbe, MutationCapabilities
 from syncope.infra.adb._client import MAX_SYNC_PATH, AdbGateway, RemoteStat
-from syncope.infra.adb._paths import AndroidPathMap, ensure_parent_chain, validate_device_location
+from syncope.infra.adb._paths import (
+    AndroidPathMap,
+    ensure_parent_chain,
+    validate_device_location,
+    verify_root,
+)
 from syncope.infra.adb._shell import (
     dd_slice,
     exclusive_publish,
@@ -36,7 +41,6 @@ from syncope.infra.adb.errors import (
     AdbNotFoundError,
     AdbOperationCancelledError,
     AdbPreconditionError,
-    AdbRootUnavailableError,
     AdbTransportError,
     AdbUncertainMutationError,
     AdbUnsafePathError,
@@ -178,10 +182,10 @@ async def exists(
         await ensure_parent_chain(gateway, physical_root, physical, create=False)
         observed = await gateway.stat(str(physical))
     except AdbNotFoundError:
-        if await gateway.stat(str(physical_root)) is None:
-            raise AdbRootUnavailableError(f"device root is unavailable: {configured}") from None
+        await verify_root(gateway, device, path_map, configured, physical_root)
         return False
     if observed is None:
+        await verify_root(gateway, device, path_map, configured, physical_root)
         return False
     if observed.is_symlink:
         raise AdbUnsafePathError(f"symlink is not allowed: {configured}")
@@ -242,7 +246,13 @@ async def _create_staging_directory(gateway: AdbGateway, parent: PurePosixPath) 
     """Create a unique operation-owned staging directory beside the target."""
     for _ in range(4):
         candidate = parent / f".syncope-{uuid4().hex}"
-        if await make_directory(gateway, str(candidate)):
+        try:
+            created = await make_directory(gateway, str(candidate))
+        except BaseException:
+            with contextlib.suppress(AdbDeviceError):
+                await remove_directory(gateway, str(candidate))
+            raise
+        if created:
             return candidate
         if await gateway.stat(str(candidate)) is None:
             raise AdbIOError(f"could not create a staging directory under {parent}")
@@ -338,10 +348,7 @@ async def push(
             with contextlib.suppress(BaseException):
                 await source.close()
         if staging is not None and payload is not None:
-            with contextlib.suppress(AdbDeviceError):
-                await remove_file(gateway, str(payload))
-            with contextlib.suppress(AdbDeviceError):
-                await remove_directory(gateway, str(staging))
+            await _cleanup_staging(gateway, staging, payload)
 
 
 async def _publish_push(
@@ -485,6 +492,7 @@ async def remove(
 ) -> None:
     """Verify the observed file and unlink it in one shell procedure."""
     configured, physical_root, physical = await _resolve(gateway, device, path_map, location, probe)
+    await probe.require_tool("stat")
     await probe.require_tool("rm")
     observed = await _regular_leaf(gateway, physical_root, physical)
     _check_remote_precondition(observed, expected, str(configured))

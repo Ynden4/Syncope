@@ -1,10 +1,10 @@
 """Query filters and directives for tracks: domain-level criteria translated to storage queries by the db layer."""
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation, RelativePath
+from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.query import validate_pattern
 from syncope.domain.sorting import SortOrder
 from syncope.domain.tracks.errors import InvalidTrackFilterError
@@ -28,7 +28,12 @@ class DurationTrackFilter(TrackFilter):
 
 @dataclass(frozen=True, slots=True)
 class FilenameTrackFilter(TrackFilter):
-    """Match tracks by file name."""
+    """Match `Track.filename` (the primary file-version name), not every copy basename.
+
+    A copy's basename is available through its `DeviceLocation`; queries by
+    location use `DeviceTrackLocationFilter`. Renamed copies are not required
+    to share basenames.
+    """
 
     name: str
 
@@ -101,7 +106,12 @@ class FormatTrackFilter(TrackFilter):
 
 
 class RegexTarget(StrEnum):
-    """Part of a track record a regex filter applies to."""
+    """Part of a track record a regex filter applies to.
+
+    `FILENAME` is `Track.filename`; `RAW_PATH` applies to device locations and
+    is resolved by the storage adapter. There is no implicit search over all
+    copy basenames.
+    """
 
     FILENAME = "filename"
     RAW_PATH = "raw_path"
@@ -123,16 +133,23 @@ class RegexTrackFilter(TrackFilter):
 
 @dataclass(frozen=True, slots=True)
 class TrackInPlaylistFilter(TrackFilter):
-    """Match tracks that belong to the given playlists (joined by playlist name)."""
+    """Match tracks that belong to at least one of the given playlist identities.
 
-    playlist_names: Sequence[str]
+    Membership is by stable `PlaylistId`, never by a name: equally named
+    playlists on different devices are different entities. Several membership
+    filters in one query are ANDed. Name search remains `NamePlaylistFilter`.
+    """
+
+    playlist_ids: tuple[PlaylistId, ...]
 
     def __post_init__(self) -> None:
-        if isinstance(self.playlist_names, str) or not self.playlist_names:
-            raise InvalidTrackFilterError("playlist names must be a non-empty sequence")
-        if any(not name.strip() for name in self.playlist_names):
-            raise InvalidTrackFilterError("playlist names must not be empty")
-        object.__setattr__(self, "playlist_names", tuple(self.playlist_names))
+        object.__setattr__(self, "playlist_ids", tuple(self.playlist_ids))
+        if not self.playlist_ids:
+            raise InvalidTrackFilterError("playlist ids must be a non-empty sequence")
+        if any(not isinstance(item, PlaylistId) for item in self.playlist_ids):
+            raise InvalidTrackFilterError("playlist ids must be PlaylistId values")
+        if len(self.playlist_ids) != len(set(self.playlist_ids)):
+            raise InvalidTrackFilterError("playlist ids must not repeat")
 
 
 class TrackSortField(StrEnum):

@@ -7,10 +7,12 @@ is parsed instead of human-readable listing text.
 
 from __future__ import annotations
 
+import asyncio
 import shlex
 import stat as stat_module
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 
 from syncope.infra.adb._client import AdbGateway, RemoteStat, ShellResult
 from syncope.infra.adb.errors import AdbAccessError, AdbIOError, AdbNotFoundError, AdbProtocolError
@@ -41,22 +43,6 @@ def _require(result: ShellResult, operation: str) -> str:
     return _decode(result)
 
 
-def parse_stat_fields(text: str) -> RemoteStat:
-    """Parse ``%d %i %f %s %Y`` output."""
-    fields = text.split()
-    if len(fields) != 5:
-        raise AdbProtocolError(f"malformed stat output: {text!r}")
-    try:
-        device = int(fields[0])
-        inode = int(fields[1])
-        mode = int(fields[2], 16)
-        size = int(fields[3])
-        mtime = int(fields[4])
-    except ValueError as error:
-        raise AdbProtocolError(f"non-numeric stat output: {text!r}") from error
-    return RemoteStat(mode=mode, size=size, mtime=mtime, dev=device, ino=inode)
-
-
 def regular_mode(mode: int) -> bool:
     """Whether a raw mode describes a regular file."""
     return stat_module.S_ISREG(mode)
@@ -80,14 +66,35 @@ class ChainEntry:
     stat: RemoteStat | None
 
 
+def parse_readlink_output(output: bytes) -> str | None:
+    """Parse ``readlink -f`` output without stripping significant spaces.
+
+    Exactly one trailing line separator is removed. An empty or non-absolute
+    response is a protocol error; ``None`` means the root is unavailable.
+    """
+    text = _decode_bytes(output)
+    if not text:
+        raise AdbProtocolError("readlink returned an empty path")
+    if "\x00" in text:
+        raise AdbProtocolError("readlink output contains a NUL byte")
+    if text.endswith("\n"):
+        text = text[:-1]
+    if not text:
+        raise AdbProtocolError("readlink returned an empty path")
+    if "\r" in text or "\n" in text:
+        raise AdbProtocolError(f"readlink returned more than one line: {text!r}")
+    if not text.startswith("/"):
+        raise AdbProtocolError(f"readlink returned a non-absolute path: {text!r}")
+    return text
+
+
 async def resolve_root(gateway: AdbGateway, raw: str) -> str | None:
     """Resolve a configured root alias to its physical path."""
     shell = gateway.shell
     result: ShellResult = await shell(f"readlink -f {quote(raw)}")
     if result.status != 0:
         return None
-    physical = _decode(result).strip()
-    return physical or None
+    return parse_readlink_output(result.output)
 
 
 _MAX_SCRIPT_CHARS = 20_000
@@ -112,53 +119,19 @@ def _path_batches(paths: Sequence[str]) -> tuple[tuple[str, ...], ...]:
 
 
 async def _stat_batch(gateway: AdbGateway, paths: Sequence[str]) -> tuple[ChainEntry, ...]:
-    """Inspect one bounded batch of path prefixes."""
-    shell = gateway.shell
-    statements = ["i=0"]
-    for path in paths:
-        statements.append(f"p={quote(path)}")
-        statements.append("unset out")
-        statements.append(
-            f"if out=$(stat -c '{STAT_FORMAT}' \"$p\" 2>/dev/null); then rc=0; "
-            f'elif [ -e "$p" ] || [ -L "$p" ]; then '
-            f"if out=$(stat -c '{STAT_FORMAT}' \"$p\" 2>/dev/null); then rc=0; else rc=13; fi; "
-            "else rc=2; fi"
-        )
-        statements.append('printf \'S%s\\t%s\\t%s\\n\' "$i" "$rc" "$out"')
-        statements.append("i=$((i+1))")
-    result: ShellResult = await shell("; ".join(statements))
-    if result.status != 0:
-        raise AdbIOError(f"path inspection failed: {_decode(result).strip()}")
-    entries: list[ChainEntry] = []
-    for line in _decode(result).splitlines():
-        if not line.startswith("S"):
-            continue
-        parts = line.split("\t", 2)
-        if len(parts) != 3:
-            raise AdbProtocolError(f"malformed path inspection line: {line!r}")
-        try:
-            index = int(parts[0][1:])
-            code = int(parts[1])
-        except ValueError as error:
-            raise AdbProtocolError(f"malformed path inspection line: {line!r}") from error
-        if index < 0 or index >= len(paths):
-            raise AdbProtocolError("path inspection returned an unknown index")
-        path = paths[index]
-        if code == 2:
-            entries.append(ChainEntry(path, None))
-        elif code == 13:
-            raise AdbAccessError(f"access denied: {path}")
-        elif code == 0:
-            entries.append(ChainEntry(path, parse_stat_fields(parts[2])))
-        else:
-            raise AdbIOError(f"stat failed for {path} with status {code}")
-    if len(entries) != len(paths):
-        raise AdbProtocolError("path inspection returned an incomplete result")
-    return tuple(entries)
+    """Inspect one bounded batch of path prefixes with numeric sync-v2 lstat."""
+    observed = await asyncio.gather(*(gateway.stat(path) for path in paths))
+    return tuple(ChainEntry(path, value) for path, value in zip(paths, observed, strict=True))
 
 
 async def stat_chain(gateway: AdbGateway, paths: Sequence[str]) -> tuple[ChainEntry, ...]:
-    """Observe every prefix and distinguish missing from inaccessible objects."""
+    """Observe every prefix and distinguish missing from inaccessible objects.
+
+    Batching bounds the number of concurrent sync sessions; indices stay in
+    request order. Missing objects are ``None`` entries, while access and I/O
+    failures propagate as typed errors instead of being inferred from shell
+    exit codes or localized stderr.
+    """
     if not paths:
         return ()
     entries: list[ChainEntry] = []
@@ -345,6 +318,12 @@ async def remove_checked(gateway: AdbGateway, path: str, expected: RemoteStat) -
     raise AdbProtocolError("remove procedure did not return a status")
 
 
+async def symlink(gateway: AdbGateway, source: str, target: str) -> ShellResult:
+    """Create one symbolic link without following or replacing it."""
+    shell = gateway.shell
+    return await shell(f"ln -s {quote(source)} {quote(target)} 2>&1")
+
+
 async def exclusive_publish(
     gateway: AdbGateway,
     staging: str,
@@ -353,39 +332,46 @@ async def exclusive_publish(
     size: int,
     mtime: int,
 ) -> int:
-    """Create the final path exclusively and copy staging through fd 3.
+    """Create the final path exclusively and copy staging through one open descriptor.
+
+    The noclobber redirection opens fd 3 once; copying, timestamping and
+    verification use that descriptor and never reopen the final path for
+    writing. The final name is checked to still point at the same dev/ino, so a
+    replacement after open is an uncertain result rather than success.
 
     Returns 0 on a verified copy, 1 when the target already exists, 2 when the
-    copy or reopen failed after creation, 3 when the timestamp could not be set,
-    4 when read-back did not match and 6 when exclusive creation failed without
-    creating the target. Results 2-4 are partial-file outcomes.
+    copy failed after creation, 3 when the descriptor timestamp failed, 4 when
+    read-back or identity verification failed, and 6 when exclusive creation
+    failed without creating the target. Results 2-4 are partial-file outcomes.
     """
     shell = gateway.shell
     staged = quote(staging)
     final = quote(target)
+    parent = quote(str(PurePosixPath(target).parent))
     script = (
-        f"if ( set -C; : > {final} ) 2>/dev/null; then "
-        f"if exec 3>> {final}; then "
-        f"if cat {staged} >&3; then "
-        "exec 3>&-; "
-        f"if touch -d @{mtime} {final} 2>/dev/null; then "
-        f"set -- $(stat -c '{STAT_FORMAT}' {final} 2>/dev/null); "
-        f'if [ "$4" = "{size}" ] && [ "$5" = "{mtime}" ]; then '
-        "printf 'SYNCOPE_PUBLISH:0\\n'; else printf 'SYNCOPE_PUBLISH:4\\n'; fi; "
-        "else printf 'SYNCOPE_PUBLISH:3\\n'; fi; "
-        "else exec 3>&-; printf 'SYNCOPE_PUBLISH:2\\n'; fi; "
-        "else printf 'SYNCOPE_PUBLISH:2\\n'; fi; "
-        "else if [ -e {final} ] || [ -L {final} ]; then printf 'SYNCOPE_PUBLISH:1\\n'; "
-        "else printf 'SYNCOPE_PUBLISH:6\\n'; fi; fi"
+        "set -C\n"
+        f"cd {parent} || exit 6\n"
+        f"exec 3> {final} || exit 1\n"
+        "printf 'SYNCOPE_PUBLISH:OPENED\\n'\n"
+        f"cat {staged} >&3 || exit 2\n"
+        f"touch -d @{mtime} - >&3 2>/dev/null || exit 3\n"
+        "[ -f /proc/$$/fd/3 ] || exit 4\n"
+        f"set -- $(stat -L -c '{STAT_FORMAT}' /proc/$$/fd/3 2>/dev/null) || exit 4\n"
+        "fd_dev=$1; fd_ino=$2\n"
+        f'[ "$4" = "{size}" ] && [ "$5" = "{mtime}" ] || exit 4\n'
+        f"[ -L {final} ] && exit 4\n"
+        f"set -- $(stat -c '{STAT_FORMAT}' {final} 2>/dev/null) || exit 4\n"
+        'if [ "$1" = "$fd_dev" ] && [ "$2" = "$fd_ino" ] '
+        f'&& [ "$4" = "{size}" ] && [ "$5" = "{mtime}" ]; then '
+        "printf 'SYNCOPE_PUBLISH:0\\n'; else exit 4; fi\n"
     )
-    result: ShellResult = await shell(script)
-    if result.status != 0:
-        raise AdbIOError(f"exclusive publication failed: {_decode(result).strip()}")
+    result: ShellResult = await shell(f"sh -c {quote(script)}")
     text = _decode_bytes(result.output)
-    for line in reversed(text.splitlines()):
-        if line.startswith("SYNCOPE_PUBLISH:"):
-            try:
-                return int(line.split(":", 1)[1])
-            except ValueError as error:
-                raise AdbProtocolError(f"malformed publication result: {line!r}") from error
-    raise AdbProtocolError("exclusive publication did not return a status")
+    if "SYNCOPE_PUBLISH:0" in text:
+        return 0
+    if "SYNCOPE_PUBLISH:OPENED" not in text:
+        existing = await gateway.stat(target)
+        return 1 if existing is not None else 6
+    if result.status in (2, 3, 4):
+        return result.status
+    return 4

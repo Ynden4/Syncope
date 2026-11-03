@@ -31,6 +31,26 @@ class TrackFormat(StrEnum):
     M4R = "m4r"
 
 
+@dataclass(frozen=True, slots=True)
+class TrackTags:
+    """The single current container of editable audio tags (ADR-0006).
+
+    A large split of bitrate/format and a separate content-hash subsystem are
+    deliberately out of scope for this stage. Technical file data stays on
+    `Track`; size and modification time never authenticate content.
+    """
+
+    artist: str | None = None
+    title: str | None = None
+    album: str | None = None
+    album_artist: str | None = None
+    year: int | None = None
+    track_number: int | None = None
+    disc_number: int | None = None
+    bitrate: int | None = None
+    format: TrackFormat | None = None
+
+
 def _normalize_meta(value: str | None) -> str:
     """Minimal meta normalization: casefold plus whitespace collapsing (ADR-0006)."""
     return " ".join((value or "").casefold().split())
@@ -81,16 +101,26 @@ class TrackDuration:
 
 @dataclass(slots=True, eq=False)
 class Track:
-    """Audio track: metadata plus device presence.
+    """One file-based audio track version: tags, technical data and presence.
 
-    `locations` describes presence, not identity: `None` means "not scanned yet",
-    an empty set means "the track exists on no device".
+    A track is a file version, not a logical recording: FLAC and MP3 copies are
+    different `Track` entities with different `TrackId` values. Matching returns
+    candidates and never merges identities or moves candidates into
+    `locations` automatically. `TrackId` does not change when an existing entity
+    is edited; the policy for creating a new version on external changes
+    belongs to the future catalog application.
+
+    `tags` is the single source of metadata; `filename` is the primary file name
+    of this version, while a copy's basename is available through its
+    `DeviceLocation`. `locations` describes presence, not identity: `None`
+    means "not scanned yet", an empty frozenset means "the track exists on no
+    device". Persistence must preserve that distinction. Size and modification
+    time are observations, not content hashes.
     """
 
     filename: str
     duration: TrackDuration
-    artist: str | None = None
-    title: str | None = None
+    tags: TrackTags = field(default_factory=TrackTags)
     locations: frozenset[DeviceLocation] | None = None
     track_id: TrackId = field(default_factory=TrackId)
     is_deleted: bool = False
@@ -107,8 +137,8 @@ class Track:
 
     @property
     def meta_hash(self) -> TrackMetaHash:
-        """Non-unique lookup hint; changes when metadata changes."""
-        return TrackMetaHash.from_meta(self.artist, self.title, self.duration)
+        """Non-unique lookup hint; changes when tags change."""
+        return TrackMetaHash.from_meta(self.tags.artist, self.tags.title, self.duration)
 
 
 @dataclass(slots=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 from collections.abc import Iterable
 from datetime import UTC, datetime
@@ -124,6 +125,7 @@ class AndroidDevice(BaseDevice):
         self._path_map = AndroidPathMap(device)
         self._probe = CapabilityProbe(self._gateway)
         self._local = local_backend or WindowsLocalBackend()
+        self._coordination = asyncio.Lock()
         self._closed = False
 
     @property
@@ -151,53 +153,58 @@ class AndroidDevice(BaseDevice):
     ) -> ScanResult:
         """Observe a canonical subtree in every root of its slot."""
         self._ensure_open()
-        paths = canonical_paths(self.device, path)
-        await self._probe.base()
-        mapping = await self._path_map.ensure(self._gateway, require_all=False)
-        jobs, initial = build_jobs(self.device, self._path_map, paths, mapping)
-        outcome = await scan_jobs(
-            self._gateway,
-            self.device,
-            jobs,
-            on_progress=on_progress,
-            scan_workers=self._scan_workers,
-            progress_interval=self._progress_interval,
-            initial_issues=initial,
-        )
-        return ScanResult(
-            entries=tuple(
-                DeviceLocation(device_id=self.device.device_id, raw_path=str(fact.path)) for fact in outcome.facts
-            ),
-            issues=outcome.issues,
-        )
+        async with self._coordination:
+            paths = canonical_paths(self.device, path)
+            await self._probe.require_listing()
+            mapping = await self._path_map.ensure(self._gateway, require_all=False)
+            jobs, initial = build_jobs(self.device, self._path_map, paths, mapping)
+            outcome = await scan_jobs(
+                self._gateway,
+                self.device,
+                self._path_map,
+                jobs,
+                on_progress=on_progress,
+                scan_workers=self._scan_workers,
+                progress_interval=self._progress_interval,
+                initial_issues=initial,
+            )
+            return ScanResult(
+                entries=tuple(
+                    DeviceLocation(device_id=self.device.device_id, raw_path=str(fact.path)) for fact in outcome.facts
+                ),
+                issues=outcome.issues,
+            )
 
     async def full_scan(self, *, on_progress: ScanProgressCallback | None = None) -> ScanResult:
         """Observe every non-excluded managed root."""
         self._ensure_open()
-        paths = all_scan_roots(self.device)
-        await self._probe.base()
-        mapping = await self._path_map.ensure(self._gateway, require_all=False)
-        jobs, initial = build_jobs(self.device, self._path_map, paths, mapping)
-        outcome = await scan_jobs(
-            self._gateway,
-            self.device,
-            jobs,
-            on_progress=on_progress,
-            scan_workers=self._scan_workers,
-            progress_interval=self._progress_interval,
-            initial_issues=initial,
-        )
-        return ScanResult(
-            entries=tuple(
-                DeviceLocation(device_id=self.device.device_id, raw_path=str(fact.path)) for fact in outcome.facts
-            ),
-            issues=outcome.issues,
-        )
+        async with self._coordination:
+            paths = all_scan_roots(self.device)
+            await self._probe.require_listing()
+            mapping = await self._path_map.ensure(self._gateway, require_all=False)
+            jobs, initial = build_jobs(self.device, self._path_map, paths, mapping)
+            outcome = await scan_jobs(
+                self._gateway,
+                self.device,
+                self._path_map,
+                jobs,
+                on_progress=on_progress,
+                scan_workers=self._scan_workers,
+                progress_interval=self._progress_interval,
+                initial_issues=initial,
+            )
+            return ScanResult(
+                entries=tuple(
+                    DeviceLocation(device_id=self.device.device_id, raw_path=str(fact.path)) for fact in outcome.facts
+                ),
+                issues=outcome.issues,
+            )
 
     async def exists(self, location: DeviceLocation) -> bool:
         """Tell whether a regular file exists at the location."""
         self._ensure_open()
-        return await _operations.exists(self._gateway, self.device, self._path_map, location, self._probe)
+        async with self._coordination:
+            return await _operations.exists(self._gateway, self.device, self._path_map, location, self._probe)
 
     async def push(
         self,
@@ -208,16 +215,17 @@ class AndroidDevice(BaseDevice):
     ) -> None:
         """Upload a local file without replacing an existing target."""
         self._ensure_open()
-        await _operations.push(
-            self._gateway,
-            self.device,
-            self._path_map,
-            local,
-            location,
-            expected,
-            self._probe,
-            self._local,
-        )
+        async with self._coordination:
+            await _operations.push(
+                self._gateway,
+                self.device,
+                self._path_map,
+                local,
+                location,
+                expected,
+                self._probe,
+                self._local,
+            )
 
     async def pull(
         self,
@@ -228,34 +236,37 @@ class AndroidDevice(BaseDevice):
     ) -> None:
         """Download a remote file without replacing an existing local target."""
         self._ensure_open()
-        await _operations.pull(
-            self._gateway,
-            self.device,
-            self._path_map,
-            location,
-            local,
-            expected,
-            self._probe,
-            self._local,
-        )
+        async with self._coordination:
+            await _operations.pull(
+                self._gateway,
+                self.device,
+                self._path_map,
+                location,
+                local,
+                expected,
+                self._probe,
+                self._local,
+            )
 
     async def remove(self, location: DeviceLocation, *, expected: FilePrecondition) -> None:
         """Delete a regular file if it still matches the observed target state."""
         self._ensure_open()
-        await _operations.remove(self._gateway, self.device, self._path_map, location, expected, self._probe)
+        async with self._coordination:
+            await _operations.remove(self._gateway, self.device, self._path_map, location, expected, self._probe)
 
     async def read_slice(self, location: DeviceLocation, offset: int, size: int) -> bytes:
         """Read a binary slice for hashing."""
         self._ensure_open()
-        return await _operations.read_slice(
-            self._gateway,
-            self.device,
-            self._path_map,
-            location,
-            offset,
-            size,
-            self._probe,
-        )
+        async with self._coordination:
+            return await _operations.read_slice(
+                self._gateway,
+                self.device,
+                self._path_map,
+                location,
+                offset,
+                size,
+                self._probe,
+            )
 
     async def take_snapshot(
         self,
@@ -265,37 +276,41 @@ class AndroidDevice(BaseDevice):
     ) -> SnapshotResult:
         """Observe the whole library or one canonical folder in every mirror."""
         self._ensure_open()
-        if path is None:
-            scope_paths = tuple(PurePosixPath(device_path(DeviceKind.ANDROID, root.raw)) for root in self.device.roots)
-            job_paths = all_scan_roots(self.device)
-            excluded = tuple(root.raw for root in self.device.excluded)
-        else:
-            scope_paths = canonical_paths(self.device, path)
-            job_paths = scope_paths
-            excluded = relevant_exclusions(self.device, scope_paths)
-        await self._probe.base()
-        mapping = await self._path_map.ensure(self._gateway, require_all=False)
-        jobs, initial = build_jobs(self.device, self._path_map, job_paths, mapping)
-        outcome = await scan_jobs(
-            self._gateway,
-            self.device,
-            jobs,
-            on_progress=on_progress,
-            scan_workers=self._scan_workers,
-            progress_interval=self._progress_interval,
-            initial_issues=initial,
-        )
-        snapshot = DeviceSnapshot(
-            device_id=self.device.device_id,
-            taken_at=datetime.now(UTC),
-            entries=tuple(self._snapshot_entry(fact) for fact in outcome.facts),
-            kind=DeviceKind.ANDROID,
-            scope=tuple(str(scope_path) for scope_path in scope_paths),
-            scope_kind=SnapshotScopeKind.LIBRARY,
-            excluded=excluded,
-            complete=not outcome.issues,
-        )
-        return SnapshotResult(snapshot=snapshot, issues=outcome.issues)
+        async with self._coordination:
+            if path is None:
+                scope_paths = tuple(
+                    PurePosixPath(device_path(DeviceKind.ANDROID, root.raw)) for root in self.device.roots
+                )
+                job_paths = all_scan_roots(self.device)
+                excluded = tuple(root.raw for root in self.device.excluded)
+            else:
+                scope_paths = canonical_paths(self.device, path)
+                job_paths = scope_paths
+                excluded = relevant_exclusions(self.device, scope_paths)
+            await self._probe.require_listing()
+            mapping = await self._path_map.ensure(self._gateway, require_all=False)
+            jobs, initial = build_jobs(self.device, self._path_map, job_paths, mapping)
+            outcome = await scan_jobs(
+                self._gateway,
+                self.device,
+                self._path_map,
+                jobs,
+                on_progress=on_progress,
+                scan_workers=self._scan_workers,
+                progress_interval=self._progress_interval,
+                initial_issues=initial,
+            )
+            snapshot = DeviceSnapshot(
+                device_id=self.device.device_id,
+                taken_at=datetime.now(UTC),
+                entries=tuple(self._snapshot_entry(fact) for fact in outcome.facts),
+                kind=DeviceKind.ANDROID,
+                scope=tuple(str(scope_path) for scope_path in scope_paths),
+                scope_kind=SnapshotScopeKind.LIBRARY,
+                excluded=excluded,
+                complete=not outcome.issues,
+            )
+            return SnapshotResult(snapshot=snapshot, issues=outcome.issues)
 
     async def take_snapshot_for(
         self,
@@ -305,34 +320,35 @@ class AndroidDevice(BaseDevice):
     ) -> SnapshotResult:
         """Observe explicit locations in one pass, keeping absent paths in scope."""
         self._ensure_open()
-        unique: dict[str, PurePosixPath] = {}
-        for location in tuple(locations):
-            configured = validate_device_location(self.device, location)
-            unique.setdefault(path_sort_key(configured), configured)
-        paths = tuple(unique[key] for key in sorted(unique))
-        if paths:
-            await self._probe.base()
-        mapping = await self._path_map.ensure(self._gateway, require_all=False) if paths else {}
-        outcome = await observe_locations(
-            self._gateway,
-            self.device,
-            self._path_map,
-            paths,
-            mapping,
-            on_progress=on_progress,
-            progress_interval=self._progress_interval,
-        )
-        snapshot = DeviceSnapshot(
-            device_id=self.device.device_id,
-            taken_at=datetime.now(UTC),
-            entries=tuple(self._snapshot_entry(fact) for fact in outcome.facts),
-            kind=DeviceKind.ANDROID,
-            scope=tuple(str(path) for path in paths),
-            scope_kind=SnapshotScopeKind.LOCATIONS,
-            excluded=(),
-            complete=not outcome.issues,
-        )
-        return SnapshotResult(snapshot=snapshot, issues=outcome.issues)
+        async with self._coordination:
+            unique: dict[str, PurePosixPath] = {}
+            for location in tuple(locations):
+                configured = validate_device_location(self.device, location)
+                unique.setdefault(path_sort_key(configured), configured)
+            paths = tuple(unique[key] for key in sorted(unique))
+            if paths:
+                await self._probe.base()
+            mapping = await self._path_map.ensure(self._gateway, require_all=False) if paths else {}
+            outcome = await observe_locations(
+                self._gateway,
+                self.device,
+                self._path_map,
+                paths,
+                mapping,
+                on_progress=on_progress,
+                progress_interval=self._progress_interval,
+            )
+            snapshot = DeviceSnapshot(
+                device_id=self.device.device_id,
+                taken_at=datetime.now(UTC),
+                entries=tuple(self._snapshot_entry(fact) for fact in outcome.facts),
+                kind=DeviceKind.ANDROID,
+                scope=tuple(str(path) for path in paths),
+                scope_kind=SnapshotScopeKind.LOCATIONS,
+                excluded=(),
+                complete=not outcome.issues,
+            )
+            return SnapshotResult(snapshot=snapshot, issues=outcome.issues)
 
     def _snapshot_entry(self, fact: FileFact) -> TrackSnapshot:
         """Build one snapshot entry from an observed file fact."""

@@ -4,8 +4,8 @@ import dataclasses
 
 import pytest
 
-from factories.tracks import make_track
-from syncope.domain.matching.errors import InvalidMatchEvidenceError
+from factories.tracks import make_tags, make_track
+from syncope.domain.matching.errors import InvalidMatchEvidenceError, InvalidMatchReportError
 from syncope.domain.matching.models import MatchEvidence, MatchReport, MatchRuleKind, TrackMatch
 
 
@@ -46,7 +46,11 @@ class TestTrackMatch:
 
     @staticmethod
     def _match(*evidence: MatchEvidence) -> TrackMatch:
-        return TrackMatch(local=make_track(artist="Local"), remote=make_track(artist="Remote"), evidence=evidence)
+        return TrackMatch(
+            local=make_track(tags=make_tags(artist="Local")),
+            remote=make_track(tags=make_tags(artist="Remote")),
+            evidence=evidence,
+        )
 
     def test_requires_evidence(self) -> None:
         with pytest.raises(InvalidMatchEvidenceError):
@@ -88,8 +92,8 @@ class TestTrackMatch:
         assert match.get_scores() == {MatchRuleKind.TAGS: 1.0, MatchRuleKind.FULL_HASH: 0.0}
 
     def test_sides_are_kept_separately(self) -> None:
-        local = make_track(artist="Local")
-        remote = make_track(artist="Remote")
+        local = make_track(tags=make_tags(artist="Local"))
+        remote = make_track(tags=make_tags(artist="Remote"))
 
         match = TrackMatch(
             local=local,
@@ -105,15 +109,57 @@ class TestMatchReport:
     """The report keeps matches plus tracks unmatched on each side."""
 
     def test_report_collects_pipeline_output(self) -> None:
-        local = make_track(artist="Local")
-        remote = make_track(artist="Remote")
+        local = make_track(tags=make_tags(artist="Local"))
+        remote = make_track(tags=make_tags(artist="Remote"))
+        unmatched_local = make_track(tags=make_tags(artist="Other Local"))
+        unmatched_remote = make_track(tags=make_tags(artist="Other Remote"))
         match = TrackMatch(
             local=local,
             remote=remote,
             evidence=(MatchEvidence(kind=MatchRuleKind.TAGS, score=1.0),),
         )
-        report = MatchReport(matches=(match,), unmatched_local=(local,), unmatched_remote=(remote,))
+        report = MatchReport(
+            matches=(match,),
+            unmatched_local=(unmatched_local,),
+            unmatched_remote=(unmatched_remote,),
+        )
 
         assert report.matches == (match,)
-        assert report.unmatched_local == (local,)
-        assert report.unmatched_remote == (remote,)
+        assert report.unmatched_local == (unmatched_local,)
+        assert report.unmatched_remote == (unmatched_remote,)
+
+    def test_report_normalizes_sequences_to_tuples(self) -> None:
+        local = make_track()
+        remote = make_track()
+        match = TrackMatch(local=local, remote=remote, evidence=[MatchEvidence("tags", 1.0)])  # type: ignore[arg-type]
+        report = MatchReport(matches=[match], unmatched_local=[], unmatched_remote=[])  # type: ignore[arg-type]
+
+        assert isinstance(match.evidence, tuple)
+        assert isinstance(report.matches, tuple)
+        assert isinstance(report.unmatched_local, tuple)
+
+    def test_report_rejects_matched_and_unmatched_intersection(self) -> None:
+        local = make_track()
+        remote = make_track()
+        match = TrackMatch(local=local, remote=remote, evidence=(MatchEvidence("tags", 1.0),))
+
+        with pytest.raises(InvalidMatchReportError):
+            MatchReport(matches=(match,), unmatched_local=(local,), unmatched_remote=())
+
+    def test_report_rejects_duplicate_unmatched_ids(self) -> None:
+        local = make_track()
+
+        with pytest.raises(InvalidMatchReportError):
+            MatchReport(matches=(), unmatched_local=(local, local), unmatched_remote=())
+
+    def test_report_allows_many_to_many_candidates(self) -> None:
+        local, remote = make_track(), make_track()
+        other_remote = make_track()
+        evidence = (MatchEvidence("tags", 1.0),)
+        report = MatchReport(
+            matches=(TrackMatch(local, remote, evidence), TrackMatch(local, other_remote, evidence)),
+            unmatched_local=(),
+            unmatched_remote=(),
+        )
+
+        assert len(report.matches) == 2

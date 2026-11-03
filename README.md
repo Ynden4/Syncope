@@ -5,6 +5,8 @@
 Local async service for cataloging, intelligent deduplication and cross-platform synchronization of a music library between a Windows PC and an Android device (via ADB), with playlist management.
 
 > **Status:** early development. The domain layer with unit tests, architecture documentation, tooling, the Windows filesystem transport and the Android ADB transport are in place; persistence, application services and engines are not implemented yet.
+>
+> **Android completeness:** library scans are deliberately conservative. A sync `DONE` frame does not prove a successful `opendir`/`readdir`, so Android library snapshots stay partial and cannot justify automatic destructive reconciliation. Supported profiles require both `stat_v2` and `ls_v2`; the transport is a safe partial transport, not a confirmed-complete one.
 
 ## Key ideas
 

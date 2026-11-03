@@ -3,11 +3,12 @@
 import dataclasses
 import hashlib
 import json
+from dataclasses import replace
 
 import pytest
 
 from factories.devices import make_device_id
-from factories.tracks import make_duration, make_track
+from factories.tracks import make_duration, make_tags, make_track
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.tracks.errors import InvalidTrackDurationError, TrackNotInListError
 from syncope.domain.tracks.models import (
@@ -17,8 +18,38 @@ from syncope.domain.tracks.models import (
     TrackId,
     TrackList,
     TrackMetaHash,
+    TrackTags,
     _normalize_meta,
 )
+
+
+class TestTrackTags:
+    """`TrackTags` is the immutable single source of editable metadata (ADR-0006)."""
+
+    def test_defaults_to_no_tags(self) -> None:
+        tags = TrackTags()
+
+        assert tags == TrackTags(
+            artist=None,
+            title=None,
+            album=None,
+            album_artist=None,
+            year=None,
+            track_number=None,
+            disc_number=None,
+            bitrate=None,
+            format=None,
+        )
+
+    def test_is_frozen(self) -> None:
+        tags = TrackTags(artist="Artist")
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            tags.artist = "Other"
+
+    def test_compares_by_value(self) -> None:
+        assert TrackTags(artist="Artist", title="Title") == TrackTags(artist="Artist", title="Title")
+        assert TrackTags(artist="Artist") != TrackTags(artist="Other")
 
 
 class TestTrackDuration:
@@ -140,12 +171,50 @@ class TestTrack:
     """`Track` combines metadata with device presence."""
 
     def test_meta_hash_matches_metadata(self) -> None:
-        track = make_track(artist="Artist", title="Title", duration=200)
+        track = make_track(tags=make_tags(artist="Artist", title="Title"), duration=200)
 
         assert track.meta_hash == TrackMetaHash.from_meta("Artist", "Title", TrackDuration(value=200))
 
+    def test_meta_hash_reads_artist_and_title_from_tags(self) -> None:
+        track = make_track(tags=make_tags(artist="Tagged Artist", title="Tagged Title"))
+
+        assert track.meta_hash == TrackMetaHash.from_meta("Tagged Artist", "Tagged Title", track.duration)
+        assert track.tags.artist == "Tagged Artist"
+        assert track.tags.title == "Tagged Title"
+
+    def test_replacing_tags_changes_meta_hash_but_not_track_id(self) -> None:
+        track = make_track()
+        original_id, original_hash = track.track_id, track.meta_hash
+
+        track.tags = replace(track.tags, title="Edited")
+
+        assert track.track_id == original_id
+        assert track.meta_hash != original_hash
+
+    def test_tags_can_be_replaced_wholesale(self) -> None:
+        track = make_track()
+        tags = TrackTags(artist="Other", title="Song", album="Album")
+
+        track.tags = tags
+
+        assert track.tags is tags
+
+    def test_tag_fields_cannot_be_assigned_in_place(self) -> None:
+        track = make_track()
+
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            track.tags.title = "Edited"
+
     def test_locations_default_to_unscanned(self) -> None:
         assert make_track().locations is None
+
+    def test_unscanned_and_empty_presence_are_distinct(self) -> None:
+        unscanned = make_track(locations=None)
+        absent = make_track(locations=frozenset())
+
+        assert unscanned.locations is None
+        assert absent.locations == frozenset()
+        assert unscanned.locations != absent.locations
 
     def test_locations_describe_presence(self) -> None:
         first = DeviceLocation(device_id=make_device_id("pc"), raw_path="C:/Music/a.mp3")

@@ -1,6 +1,6 @@
 # ADR-0022: Filesystem scan contracts, progress and Win32 safety
 
-- **Status:** Accepted (amends 0008 and 0020; defines the implemented `infra/fs` transport)
+- **Status:** Accepted (amends 0008 and 0020; defines the implemented `infra/fs` transport; amended 2026-11-03)
 - **Date:** 2026-10-26
 - **Source:** `docs/базовая концепция.txt` (RU), §1, §4.3; implementation of `WindowsDevice`
 
@@ -55,6 +55,50 @@ so the port could be changed without a compatibility layer or data migration.
   Progress delivery never uses an unbounded cross-thread queue. Cancellation
   sets a cooperative stop event and waits for executor threads to finish; a
   blocking OS call still may not be interruptible immediately.
+
+## Amendment 2026-11-03 (pre-database correctness)
+
+- Cancellation is never swallowed by progress cleanup. `ProgressRelay.close()`
+  waits for its callback task with `shield`, remembers a caller cancellation and
+  raises it after the task finishes; `abort()` suppresses callback errors but
+  restores cancellation. A failed progress callback is re-raised by `close()`.
+- `shutdown_executor()` waits for worker threads through `shield`, records a
+  cancellation that arrives during cleanup and raises it after resources are
+  released. A cleanup error is suppressed when a primary error is already
+  propagating. Workers are still always awaited; cancellation does not prove
+  that an in-flight OS call has stopped. After a cancelled mutation callers must
+  re-observe the target: the adapter cannot know whether the blocking call
+  completed and never rolls back automatically.
+- A targeted scan shares one stop event between the worker and the progress
+  relay. `run_blocking` accepts an explicit stop event for that purpose.
+- Every requested managed root is checked independently, even when a successful
+  parent walk covers its tree. The parent walk is not repeated; the nested root
+  is pinned/verified without a second traversal. A missing nested root is an
+  issue, not silent absence.
+- Outgoing canonical joins must remain owned by the root they joined under. If a
+  deeper root would change the slot or relative path, `InvalidPathError` is
+  raised instead of silently filtering that mirror. Ordinary non-overlapping
+  mirrors are preserved; Windows comparison uses platform case semantics while
+  `CanonicalPath` itself stays case-sensitive.
+- The service namespace (`.syncope-<32 hex>` upload directories,
+  `.syncope-probe-<32 hex>` probe directories and `.syncope-<32 hex>.tmp` local
+  temp files) is reserved. Scans skip exact matches as an explicit system
+  coverage boundary; direct user paths and managed roots that collide are
+  rejected. Unrelated `.syncope-*` names remain user data.
+- Each adapter owns one coordination lock shared by observations, scans and
+  mutations/probes, so a scan cannot observe a partial fallback target and a
+  mutation waits for an observation. The lock does not coordinate separate
+  processes or independent adapters; a device descriptor has one owning adapter
+  until the application lifecycle is introduced.
+- Fallback publication without hard links can expose a partial final target to
+  another process; the adapter lock only serializes its own operations.
+- Adversarial Windows check (2026-11-03): this build allowed renaming a
+  directory while its pinning handle was open. The primitive is reproducible,
+  but it is not claimed as an exploitable vulnerability and no handle-relative
+  containment fix is included here. The adapter therefore does not advertise
+  rename containment; resolving this requires a separate change (for example
+  handle-relative opens) before mutation guarantees are strengthened. The
+  integration test is marked xfail and documents the current limitation.
 
 ## Consequences
 

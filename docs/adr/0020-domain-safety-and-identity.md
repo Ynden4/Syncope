@@ -1,6 +1,6 @@
 # ADR-0020: Domain Identity, Path Safety and Explicit Operation Coverage
 
-- **Status:** Accepted (amends 0006–0011 and clarifies 0018)
+- **Status:** Accepted (amends 0006–0011 and clarifies 0018; amended 2026-11-03)
 - **Date:** 2026-10-22
 
 ## Context
@@ -58,6 +58,40 @@ These contracts must be corrected before persistence and file executors exist.
   future implementation work, not guarantees supplied by these protocols alone.
 - Runtime uses the locked SQLAlchemy 2.1.4 dependency; references to 2.0 describe
   the original API baseline, not the currently installed version.
+
+## Amendment 2026-11-03 (pre-database correctness)
+
+- A `Track` is one file-based version, not a logical recording. Different
+  formats are different entities with different `TrackId` values; matching
+  returns candidates and never merges identities or writes candidates into
+  `locations`. `filename` is the primary version name; a copy's basename lives
+  in its `DeviceLocation`. `locations=None` (not scanned) and an empty
+  frozenset (confirmed absent) are distinct and persistence must preserve the
+  difference. Size and mtime are observations, not content hashes.
+- `TrackInPlaylistFilter` carries a non-empty immutable tuple of `PlaylistId`.
+  Membership is by stable identity, not by name; same-named playlists on
+  different devices are distinct. Several membership filters are ANDed.
+- `DeletionStepRecord.expected` is an immutable observed `FilePrecondition`,
+  mandatory for `DELETE_FILE` and forbidden for other steps. `for_track`
+  requires preconditions for every known location and device descriptors for
+  platform-aware keys; a missing, conflicting or unknown-device condition is a
+  domain error. Windows-equivalent locations are deduplicated by
+  `(DeviceId, path_key)` with a deterministic spelling. A manually restored plan
+  is validated for one leading database mark, step/target types and duplicate
+  targets.
+- `SyncPlan.validate_for_execution` checks source lifetime by platform-normalized
+  keys: a DELETE of a path read by a later COPY is refused; COPY followed by
+  DELETE is allowed only under sequential fail-stop execution. A COPY may not
+  read a path created by another action of the same plan, because preconditions
+  describe the observation before execution. DELETE `action.path` must match its
+  target and COPY `action.path` must match its source; a FLAT target may change
+  the relative path but not the slot.
+- `MatchReport` normalizes its sequences to tuples, rejects duplicate unmatched
+  IDs and an unmatched track that also has a candidate match. Many-to-many
+  candidates remain legal. `TrackMatch.evidence` is normalized to a tuple.
+- Playlist repository updates use the stable `PlaylistId`; `location` is a
+  separate unique physical key, not entity identity. `remove_playlists` accepts
+  IDs, ignores missing IDs and processes repeated IDs once.
 
 ## Consequences
 

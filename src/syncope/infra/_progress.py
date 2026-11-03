@@ -56,6 +56,7 @@ class ProgressRelay:
         self._dirty = False
         self._wake_scheduled = False
         self._closed = False
+        self._flush_on_close = False
         self._last_emit = 0.0
         self._error: BaseException | None = None
         self._task = self._loop.create_task(self._run())
@@ -125,6 +126,23 @@ class ProgressRelay:
         with self._lock:
             return self._closed
 
+    async def _emit_pending(self) -> None:
+        """Deliver the latest counters as one RUNNING event, if anything changed."""
+        with self._lock:
+            if not self._dirty:
+                return
+            self._dirty = False
+            progress = ScanProgress(
+                phase=ScanPhase.RUNNING,
+                directories=self._directories,
+                files=self._files,
+                issues=self._issues,
+                root=self._root,
+                path=self._path,
+            )
+            self._last_emit = time.monotonic()
+        await self._callback(progress)
+
     async def _run(self) -> None:
         """Emit rate-limited progress until the relay is closed or aborted."""
         try:
@@ -132,6 +150,8 @@ class ProgressRelay:
                 await self._wakeup.wait()
                 self._wakeup.clear()
                 if self._closed_now():
+                    if self._flush_on_close:
+                        await self._emit_pending()
                     return
                 with self._lock:
                     self._wake_scheduled = False
@@ -139,44 +159,63 @@ class ProgressRelay:
                 if delay > 0:
                     await asyncio.sleep(delay)
                 if self._closed_now():
+                    if self._flush_on_close:
+                        await self._emit_pending()
                     return
-                with self._lock:
-                    if not self._dirty:
-                        continue
-                    self._dirty = False
-                    progress = ScanProgress(
-                        phase=ScanPhase.RUNNING,
-                        directories=self._directories,
-                        files=self._files,
-                        issues=self._issues,
-                        root=self._root,
-                        path=self._path,
-                    )
-                    self._last_emit = time.monotonic()
-                await self._callback(progress)
+                await self._emit_pending()
         except asyncio.CancelledError:
             raise
         except BaseException as error:
             self._error = error
             self._stop.set()
 
+    async def _drain(self) -> BaseException | None:
+        """Wait for the relay task, deferring cancellation of the calling task.
+
+        Cancelling the caller must not abandon the relay task, and a repeated
+        cancellation during cleanup must still be raised afterwards.
+        """
+        cancelled = False
+        while not self._task.done():
+            try:
+                await asyncio.shield(self._task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except BaseException:
+                break
+        if self._task.cancelled():
+            cancelled = True
+        if cancelled:
+            return asyncio.CancelledError()
+        if self._error is not None:
+            return self._error
+        return self._task.exception()
+
     async def close(self) -> None:
-        """Stop the relay after the final pending callback and surface its error."""
+        """Stop the relay after the final pending callback and surface its error.
+
+        Cancellation of the calling task is never suppressed: the relay task is
+        awaited to completion first, then the cancellation is raised again.
+        """
         with self._lock:
             self._closed = True
+            self._flush_on_close = True
         self._wakeup.set()
-        if not self._task.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._task
-        if self._error is not None:
-            raise self._error
+        outcome = await self._drain()
+        if outcome is not None:
+            raise outcome
 
     async def abort(self) -> None:
-        """Stop the relay immediately, cancelling an in-flight callback."""
+        """Stop the relay immediately, cancelling an in-flight callback.
+
+        Cleanup errors are suppressed, but cancellation of the calling task is
+        restored after the relay task has finished.
+        """
         with self._lock:
             self._closed = True
         self._wakeup.set()
         if not self._task.done():
             self._task.cancel()
-        with contextlib.suppress(BaseException):
-            await self._task
+        outcome = await self._drain()
+        if isinstance(outcome, asyncio.CancelledError):
+            raise outcome

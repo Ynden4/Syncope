@@ -22,6 +22,7 @@ from syncope.domain.devices.scan import (
     ScanProgress,
     ScanProgressCallback,
 )
+from syncope.infra._namespace import is_reserved_service_name
 from syncope.infra._progress import ProgressCounts, ProgressRelay
 from syncope.infra.fs._runtime import run_blocking, shutdown_executor
 from syncope.infra.fs.errors import (
@@ -271,6 +272,8 @@ def _walk(
             for name in sorted(dirnames):
                 if stop.is_set():
                     raise _StopWalkError
+                if is_reserved_service_name(name):
+                    continue
                 child = dirpath / name
                 if _paths.is_excluded(device, child):
                     continue
@@ -286,6 +289,8 @@ def _walk(
             for name in sorted(filenames):
                 if stop.is_set():
                     raise _StopWalkError
+                if is_reserved_service_name(name):
+                    continue
                 file_path = dirpath / name
                 if _paths.is_excluded(device, file_path):
                     continue
@@ -342,6 +347,18 @@ def _observe_file(
         _record_issue(issues, relay, root, path, DeviceNotAFileError(f"not a regular file: {path}"))
         return None
     return FileFact(path=path, size=value.st_size, modified_at=_mtime_from_stat(value))
+
+
+def _check_root(job: ScanJob) -> ScanIssue | None:
+    """Pin a managed root without walking its tree."""
+    chain: list[_win32.Handle] = []
+    try:
+        chain = _paths.pin_device_root(job.root)
+    except (WindowsDeviceError, OSError) as error:
+        return issue_from_error(job.root, error)
+    finally:
+        _win32.close_all_quietly(chain)
+    return None
 
 
 def _merge(outcomes: Sequence[_JobOutcome]) -> ScanOutcome:
@@ -416,7 +433,10 @@ async def observe_locations(
             relay = ProgressRelay(
                 on_progress, stop, progress_interval, normalize_path=lambda path: path_key(DeviceKind.WINDOWS, path)
             )
-        outcome = await run_blocking(lambda stop_event: _observe_locations_worker(device, paths, stop_event, relay))
+        outcome = await run_blocking(
+            lambda stop_event: _observe_locations_worker(device, paths, stop_event, relay),
+            stop=stop,
+        )
         if relay is not None:
             await relay.close()
         if on_progress is not None:
@@ -553,6 +573,18 @@ async def scan_jobs(
                                 collected=collected,
                             )
                         )
+            covered_roots = [
+                job
+                for job, covering in fallbacks
+                if job.is_root and job not in pending and covering in outcomes and not outcomes[covering].issues
+            ]
+            if covered_roots:
+                checks = [asyncio.wrap_future(executor.submit(_check_root, job)) for job in covered_roots]
+                for job, issue in zip(covered_roots, await asyncio.gather(*checks), strict=True):
+                    if issue is not None:
+                        collected.append(_JobOutcome((), (issue,)))
+                        if relay is not None:
+                            relay.record_issue(job.root, job.root)
         if relay is not None:
             await relay.close()
             counts = relay.counts()

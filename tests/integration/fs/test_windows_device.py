@@ -6,7 +6,7 @@ import asyncio
 import itertools
 import subprocess
 import sys
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 
@@ -27,6 +27,7 @@ from syncope.infra.fs.errors import (
     DeviceRootUnavailableError,
     DeviceUnsafePathError,
 )
+from syncope.infra.fs.windows import _paths, _win32
 from syncope.infra.fs.windows_device import WindowsDevice
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows filesystem adapter")
@@ -316,6 +317,53 @@ def test_push_pull_and_remove_with_preconditions(tmp_path: Path) -> None:
     assert not (root / "nested" / "target.bin").exists()
     with pytest.raises(DeviceNotFoundError):
         asyncio.run(adapter.remove(target, expected=remote_expected))
+
+
+def test_scan_skips_reserved_service_temp_files_and_keeps_unrelated_dotfiles(tmp_path: Path) -> None:
+    root = tmp_path / "Music"
+    root.mkdir()
+    (root / "a.mp3").write_bytes(b"a")
+    (root / (".syncope-" + "a" * 32 + ".tmp")).write_bytes(b"temp")
+    (root / (".syncope-" + "b" * 32)).mkdir()
+    (root / ".syncope-unrelated").write_bytes(b"user")
+
+    result = asyncio.run(WindowsDevice(make_device(root)).full_scan())
+
+    assert result.complete is True
+    assert [entry.raw_path for entry in result.entries] == [
+        str(root / ".syncope-unrelated"),
+        str(root / "a.mp3"),
+    ]
+
+
+@pytest.mark.xfail(
+    reason=(
+        "adversarial check: this Windows build allows renaming a pinned directory; "
+        "handle-relative containment is tracked as a separate fix"
+    ),
+    strict=False,
+)
+def test_pinned_directory_cannot_be_replaced_by_a_junction_while_observed(tmp_path: Path) -> None:
+    """Adversarial check for the in-place reparse race; not a claimed exploit.
+
+    The pinning handle is expected to block a rename so a junction cannot take
+    the observed directory name. If this test xfails, the primitive is
+    reproducible and the adapter must not advertise rename containment until
+    the handle-relative fix lands.
+    """
+    root = tmp_path / "Music"
+    artist = root / "Artist"
+    artist.mkdir(parents=True)
+    (artist / "a.mp3").write_bytes(b"a")
+    outside = tmp_path / "Outside"
+    outside.mkdir()
+    handles = _paths.pin_directory(PureWindowsPath(artist))
+    try:
+        with pytest.raises(OSError):
+            artist.rename(root / "Artist-old")
+        assert artist.is_dir()
+    finally:
+        _win32.close_all_quietly(handles)
 
 
 def test_junction_paths_are_rejected_for_direct_operations(tmp_path: Path) -> None:

@@ -106,11 +106,12 @@ def test_scan_uses_configured_namespace_mirrors_and_exclusions() -> None:
 
     result = asyncio.run(adapter.scan(make_canonical()))
 
-    assert result.complete is True
+    assert result.complete is False
     assert [entry.raw_path for entry in result.entries] == [
         CONFIGURED + "/Artist/a.mp3",
         "/storage/emulated/0/Download/Artist/b.mp3",
     ]
+    assert any("completeness" in issue.message for issue in result.issues)
 
 
 def make_canonical() -> object:
@@ -178,10 +179,11 @@ def test_snapshot_records_exclusions_scope_and_zero_mtime() -> None:
 
     result = asyncio.run(adapter.take_snapshot())
 
-    assert result.snapshot.complete is True
+    assert result.snapshot.complete is False
     assert result.snapshot.scope == (CONFIGURED,)
     assert result.snapshot.entries[0].modified_at == EPOCH
     assert result.snapshot.entries[0].size == 1
+    assert any("completeness" in issue.message for issue in result.issues)
 
 
 def test_targeted_snapshot_keeps_absent_paths_and_rejects_directories() -> None:
@@ -257,6 +259,15 @@ def test_missing_stat_v2_fails_closed_instead_of_using_legacy_widths() -> None:
         asyncio.run(adapter.full_scan())
 
 
+def test_stat_v2_without_ls_v2_keeps_direct_operations_but_refuses_library_scan() -> None:
+    gateway, adapter = make_gateway()
+    gateway.features_value = frozenset({"stat_v2", "shell_v2"})
+
+    with pytest.raises(AdbUnsupportedCapabilityError):
+        asyncio.run(adapter.full_scan())
+    assert asyncio.run(adapter.exists(location_for("missing.mp3"))) is False
+
+
 def test_snapshot_keeps_64_bit_sizes_above_four_gibibytes() -> None:
     gateway, adapter = make_gateway()
     node = gateway.put_file(PHYSICAL + "/large.bin", b"x")
@@ -289,8 +300,9 @@ def test_scan_reports_unrepresentable_names_without_aborting() -> None:
 
     assert result.complete is False
     assert [entry.raw_path for entry in result.entries] == [CONFIGURED + "/ok.bin"]
-    assert len(result.issues) == 2
-    assert all(issue.kind.value == "unsupported_object" for issue in result.issues)
+    unsupported = [issue for issue in result.issues if issue.kind.value == "unsupported_object"]
+    assert len(unsupported) == 2
+    assert any("completeness" in issue.message for issue in result.issues)
 
 
 def test_progress_is_monotonic_and_terminal() -> None:
@@ -307,15 +319,54 @@ def test_progress_is_monotonic_and_terminal() -> None:
 
     result = asyncio.run(adapter.full_scan(on_progress=callback))
 
-    assert result.complete is True
+    assert result.complete is False
     assert events[0].phase is ScanPhase.STARTED
     assert events[-1].phase is ScanPhase.COMPLETED
-    assert events[-1].complete is True
+    assert events[-1].complete is False
     assert events[-1].files == len(result.entries)
     for previous, current in itertools.pairwise(events):
         assert current.directories >= previous.directories
         assert current.files >= previous.files
         assert current.issues >= previous.issues
+
+
+def test_missing_nested_root_is_reported_even_when_parent_is_scanned() -> None:
+    gateway = FakeGateway()
+    outer = "/sdcard/Music"
+    inner = "/sdcard/Music/Sub"
+    gateway.add_root(outer, "/storage/emulated/0/Music")
+    gateway.add_root(inner, "/storage/emulated/0/Music/Sub")
+    gateway.put_file("/storage/emulated/0/Music/a.mp3", b"a")
+    device = make_device(
+        roots=(
+            DeviceRoot(raw=outer, slot="music"),
+            DeviceRoot(raw=inner, slot="music"),
+        )
+    )
+    adapter = AndroidDevice(device, serial="SERIAL", gateway=gateway)
+
+    result = asyncio.run(adapter.full_scan())
+
+    assert result.complete is False
+    assert any(issue.path == inner for issue in result.issues)
+
+
+def test_root_disappearing_after_chain_check_is_an_issue_not_absence() -> None:
+    gateway, adapter = make_gateway()
+    removed = False
+
+    def hook(path: str) -> None:
+        nonlocal removed
+        if path == PHYSICAL + "/missing.mp3" and not removed:
+            removed = True
+            gateway.nodes.pop(PHYSICAL, None)
+
+    gateway.stat_hook = hook
+
+    result = asyncio.run(adapter.take_snapshot_for([location_for("missing.mp3")]))
+
+    assert result.snapshot.complete is False
+    assert any(issue.kind.value == "io_error" for issue in result.issues)
 
 
 def test_progress_callback_failure_propagates() -> None:

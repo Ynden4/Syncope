@@ -11,6 +11,7 @@ from syncope.domain.devices.models import Device, DeviceKind, DeviceRoot, device
 from syncope.domain.paths.errors import InvalidPathError
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation
 from syncope.domain.paths.normalize import to_locations
+from syncope.infra._namespace import contains_reserved_component
 from syncope.infra.adb._client import AdbGateway, RemoteStat
 from syncope.infra.adb._shell import (
     ChainEntry,
@@ -64,6 +65,8 @@ def validate_device_location(device: Device, location: DeviceLocation) -> PurePo
     if location.device_id != device.device_id:
         raise AdbBoundaryError("location belongs to another device")
     path = _pure(location.raw_path)
+    if contains_reserved_component(path):
+        raise AdbBoundaryError(f"location uses a reserved service namespace: {location.raw_path}")
     root = matching_root(device, path)
     if root is None:
         raise AdbBoundaryError(f"location is outside managed roots: {location.raw_path}")
@@ -83,6 +86,9 @@ def canonical_paths(device: Device, canonical: CanonicalPath) -> tuple[PurePosix
     except (InvalidPathError, InvalidDeviceRootsError) as error:
         raise AdbBoundaryError(str(error)) from error
     paths = tuple(_pure(location.raw_path) for location in locations)
+    for path in paths:
+        if contains_reserved_component(path):
+            raise AdbBoundaryError(f"canonical path uses a reserved service namespace: {path}")
     allowed = tuple(path for path in paths if not is_excluded(device, path))
     if not allowed:
         raise AdbExcludedPathError(f"canonical path is entirely excluded: {canonical.slot}/{canonical.path.value}")
@@ -91,7 +97,11 @@ def canonical_paths(device: Device, canonical: CanonicalPath) -> tuple[PurePosix
 
 def all_scan_roots(device: Device) -> tuple[PurePosixPath, ...]:
     """Return all managed roots that are not excluded."""
-    roots = tuple(_pure(root.raw) for root in device.roots if not is_excluded(device, _pure(root.raw)))
+    candidates = tuple(_pure(root.raw) for root in device.roots)
+    for root in candidates:
+        if contains_reserved_component(root):
+            raise AdbBoundaryError(f"managed root uses a reserved service namespace: {root}")
+    roots = tuple(root for root in candidates if not is_excluded(device, root))
     if not roots:
         raise AdbExcludedPathError("all device roots are excluded")
     return roots
@@ -135,7 +145,10 @@ class AndroidPathMap:
         async with self._lock:
             resolved: dict[str, PurePosixPath | None] = {}
             for root in self._device.roots:
-                if is_excluded(self._device, _pure(root.raw)):
+                configured_root = _pure(root.raw)
+                if contains_reserved_component(configured_root):
+                    raise AdbBoundaryError(f"managed root uses a reserved service namespace: {configured_root}")
+                if is_excluded(self._device, configured_root):
                     continue
                 physical = await resolve_root(gateway, root.raw)
                 if physical is not None:
@@ -246,6 +259,36 @@ async def ensure_parent_chain(
             if not directory_mode(entry.stat.mode):
                 raise AdbNotADirectoryError(f"not a directory: {entry.path}")
     return entries
+
+
+async def verify_root(
+    gateway: AdbGateway,
+    device: Device,
+    path_map: AndroidPathMap,
+    configured: PurePosixPath,
+    physical_root: PurePosixPath,
+) -> None:
+    """Re-confirm a managed root mapping and that its physical object is a directory.
+
+    Used after a negative leaf observation: a missing, replaced, symlinked or
+    inaccessible root must never be reported as a successfully absent leaf.
+    """
+    mapping = await path_map.ensure(gateway, require_all=False)
+    root = matching_root(device, configured)
+    if root is None:
+        raise AdbBoundaryError(f"path is outside managed roots: {configured}")
+    mapped = mapping.get(root.raw)
+    if mapped is None:
+        raise AdbRootUnavailableError(f"device root is unavailable: {root.raw}")
+    if mapped != physical_root:
+        raise AdbRootMappingChangedError(f"configured root changed its physical mapping: {root.raw}")
+    observed = await gateway.stat(str(physical_root))
+    if observed is None:
+        raise AdbRootUnavailableError(f"device root is unavailable: {root.raw}")
+    if symlink_mode(observed.mode):
+        raise AdbUnsafePathError(f"symlink is not allowed in a managed path: {physical_root}")
+    if not directory_mode(observed.mode):
+        raise AdbNotADirectoryError(f"not a directory: {physical_root}")
 
 
 async def observe_leaf(gateway: AdbGateway, path: PurePosixPath) -> RemoteStat | None:

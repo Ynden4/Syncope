@@ -18,6 +18,7 @@ from syncope.domain.devices.scan import (
     ScanProgress,
     ScanProgressCallback,
 )
+from syncope.infra._namespace import is_reserved_service_name
 from syncope.infra._progress import ProgressCounts, ProgressRelay
 from syncope.infra.adb._client import AdbGateway, RemoteDirEntry
 from syncope.infra.adb._paths import (
@@ -26,6 +27,7 @@ from syncope.infra.adb._paths import (
     is_excluded,
     matching_root,
     path_sort_key,
+    verify_root,
 )
 from syncope.infra.adb._shell import directory_mode, symlink_mode
 from syncope.infra.adb.errors import (
@@ -34,7 +36,6 @@ from syncope.infra.adb.errors import (
     AdbNotADirectoryError,
     AdbNotAFileError,
     AdbNotFoundError,
-    AdbRootUnavailableError,
     AdbTransportError,
     AdbUnsafePathError,
 )
@@ -194,8 +195,8 @@ async def _list_one(
     relay: ProgressRelay | None,
 ) -> _ListResult:
     """List one directory and classify every entry without a second stat."""
-    entries = await gateway.listdir(str(physical_dir))
-    if entries is None:
+    listing = await gateway.listdir(str(physical_dir))
+    if listing is None:
         raise AdbNotFoundError(f"directory disappeared during scan: {configured_dir}")
     if stop.is_set():
         return _ListResult((), (), ())
@@ -204,7 +205,21 @@ async def _list_one(
     children: list[tuple[PurePosixPath, PurePosixPath]] = []
     facts: list[FileFact] = []
     issues: list[ScanIssue] = []
-    for entry in entries:
+    if listing.error is not None:
+        issues.append(issue_from_error(str(configured_dir), listing.error))
+        if relay is not None:
+            relay.record_issue(str(job.root), str(configured_dir))
+    if not listing.complete:
+        issues.append(
+            ScanIssue(
+                path=str(configured_dir),
+                kind=ScanIssueKind.IO_ERROR,
+                message=listing.reason or "directory listing completeness is unconfirmed",
+            )
+        )
+        if relay is not None:
+            relay.record_issue(str(job.root), str(configured_dir))
+    for entry in listing.entries:
         name = entry.name
         if not name or "/" in name or any(ord(char) < 32 or 0xDC80 <= ord(char) <= 0xDCFF for char in name):
             issue = ScanIssue(
@@ -215,6 +230,8 @@ async def _list_one(
             issues.append(issue)
             if relay is not None:
                 relay.record_issue(str(job.root), str(configured_dir))
+            continue
+        if is_reserved_service_name(name):
             continue
         configured_child = configured_dir / name
         if is_excluded(device, configured_child):
@@ -253,6 +270,7 @@ async def _walk_job(
     gateway: AdbGateway,
     job: ScanJob,
     device: Device,
+    path_map: AndroidPathMap,
     *,
     stop: threading.Event,
     relay: ProgressRelay | None,
@@ -264,15 +282,16 @@ async def _walk_job(
     try:
         await ensure_parent_chain(gateway, job.physical_root, job.physical_path, create=False)
         leaf = await gateway.stat(str(job.physical_path))
-    except AdbNotFoundError as error:
-        if job.is_root or isinstance(error, AdbRootUnavailableError):
-            issues.append(
-                ScanIssue(
-                    path=str(job.root),
-                    kind=ScanIssueKind.NOT_FOUND,
-                    message=f"device root is unavailable: {job.root}",
-                )
-            )
+    except AdbNotFoundError:
+        try:
+            await verify_root(gateway, device, path_map, job.path, job.physical_root)
+        except AdbTransportError as error:
+            stop.set()
+            issues.append(issue_from_error(str(job.root), error))
+            return _JobOutcome((), tuple(issues))
+        except AdbDeviceError as error:
+            issues.append(issue_from_error(str(job.root), error))
+            return _JobOutcome((), tuple(issues))
         return _JobOutcome((), tuple(issues))
     except AdbTransportError as error:
         stop.set()
@@ -282,22 +301,15 @@ async def _walk_job(
         issues.append(issue_from_error(str(job.path), error))
         return _JobOutcome((), tuple(issues))
     if leaf is None:
-        root_missing = job.is_root
-        if not root_missing:
-            try:
-                root_missing = await gateway.stat(str(job.physical_root)) is None
-            except AdbTransportError as error:
-                stop.set()
-                issues.append(issue_from_error(str(job.path), error))
-                return _JobOutcome((), tuple(issues))
-        if root_missing:
-            issues.append(
-                ScanIssue(
-                    path=str(job.root),
-                    kind=ScanIssueKind.NOT_FOUND,
-                    message=f"device root is unavailable: {job.root}",
-                )
-            )
+        try:
+            await verify_root(gateway, device, path_map, job.path, job.physical_root)
+        except AdbTransportError as error:
+            stop.set()
+            issues.append(issue_from_error(str(job.root), error))
+            return _JobOutcome((), tuple(issues))
+        except AdbDeviceError as error:
+            issues.append(issue_from_error(str(job.root), error))
+            return _JobOutcome((), tuple(issues))
         return _JobOutcome((), tuple(issues))
     if symlink_mode(leaf.mode):
         issues.append(issue_from_error(str(job.path), AdbUnsafePathError(f"symlink is not allowed: {job.path}")))
@@ -375,9 +387,24 @@ async def _abort_relay(relay: ProgressRelay | None) -> None:
             await relay.abort()
 
 
+async def _check_root_job(
+    gateway: AdbGateway,
+    device: Device,
+    path_map: AndroidPathMap,
+    job: ScanJob,
+) -> ScanIssue | None:
+    """Verify a requested managed root that a successful parent walk covered."""
+    try:
+        await verify_root(gateway, device, path_map, job.path, job.physical_root)
+    except AdbDeviceError as error:
+        return issue_from_error(str(job.root), error)
+    return None
+
+
 async def scan_jobs(
     gateway: AdbGateway,
     device: Device,
+    path_map: AndroidPathMap,
     jobs: Sequence[ScanJob],
     *,
     on_progress: ScanProgressCallback | None,
@@ -404,7 +431,15 @@ async def scan_jobs(
             tasks = {}
             for job in primary:
                 task = group.create_task(
-                    _walk_job(gateway, job, device, stop=stop, relay=relay, scan_workers=scan_workers)
+                    _walk_job(
+                        gateway,
+                        job,
+                        device,
+                        path_map,
+                        stop=stop,
+                        relay=relay,
+                        scan_workers=scan_workers,
+                    )
                 )
                 tasks[path_key(_ANDROID_KIND, str(job.path))] = task
         for key, task in tasks.items():
@@ -419,12 +454,31 @@ async def scan_jobs(
                 async with asyncio.TaskGroup() as group:
                     tasks = {
                         path_key(_ANDROID_KIND, str(job.path)): group.create_task(
-                            _walk_job(gateway, job, device, stop=stop, relay=relay, scan_workers=scan_workers)
+                            _walk_job(
+                                gateway,
+                                job,
+                                device,
+                                path_map,
+                                stop=stop,
+                                relay=relay,
+                                scan_workers=scan_workers,
+                            )
                         )
                         for job in pending
                     }
                 for task in tasks.values():
                     outcomes.append(task.result())
+            covered_roots = [
+                job
+                for job, covering in fallbacks
+                if job.is_root and job not in pending and covering in completed and not completed[covering].issues
+            ]
+            for job in covered_roots:
+                issue = await _check_root_job(gateway, device, path_map, job)
+                if issue is not None:
+                    outcomes.append(_JobOutcome((), (issue,)))
+                    if relay is not None:
+                        relay.record_issue(str(job.root), str(job.root))
         if relay is not None:
             await relay.close()
             counts = relay.counts()
@@ -528,8 +582,16 @@ async def observe_locations(
                 if relay is not None:
                     relay.record_issue(str(path), str(path))
                 continue
-            except AdbNotFoundError as error:
-                if isinstance(error, AdbRootUnavailableError):
+            except AdbNotFoundError:
+                try:
+                    await verify_root(gateway, device, path_map, path, physical_root)
+                except AdbTransportError as error:
+                    issues.append(issue_from_error(str(path), error))
+                    if relay is not None:
+                        relay.record_issue(str(path), str(path))
+                    stop.set()
+                    break
+                except AdbDeviceError as error:
                     issues.append(issue_from_error(str(path), error))
                     if relay is not None:
                         relay.record_issue(str(path), str(path))
@@ -546,6 +608,18 @@ async def observe_locations(
                     relay.record_issue(str(path), str(path))
                 continue
             if leaf is None:
+                try:
+                    await verify_root(gateway, device, path_map, path, physical_root)
+                except AdbTransportError as error:
+                    issues.append(issue_from_error(str(path), error))
+                    if relay is not None:
+                        relay.record_issue(str(path), str(path))
+                    stop.set()
+                    break
+                except AdbDeviceError as error:
+                    issues.append(issue_from_error(str(path), error))
+                    if relay is not None:
+                        relay.record_issue(str(path), str(path))
                 continue
             if symlink_mode(leaf.mode):
                 issues.append(issue_from_error(str(path), AdbUnsafePathError(f"symlink is not allowed: {path}")))

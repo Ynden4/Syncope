@@ -13,6 +13,7 @@ from factories.devices import (
     make_windows_device,
 )
 from factories.paths import make_canonical, make_location
+from syncope.domain.paths.errors import InvalidPathError
 from syncope.domain.paths.models import CanonicalPath, RelativePath
 from syncope.domain.paths.normalize import to_canonical, to_locations, to_target
 
@@ -117,6 +118,46 @@ class TestToLocations:
         assert to_locations(make_canonical("music", "Artist/song.flac"), device) == (
             make_location("phone", f"{ANDROID_ROOT}/Artist/song.flac"),
         )
+
+
+class TestNestedRootAmbiguity:
+    """An outgoing join must not be redirected by a deeper root."""
+
+    def test_nested_root_with_another_slot_makes_the_mirror_ambiguous(self) -> None:
+        music = make_root(WINDOWS_ROOT, "music")
+        live = make_root(r"C:\Music\Live", "live")
+        device = make_windows_device(roots=(music, live), target_root=music)
+
+        with pytest.raises(InvalidPathError):
+            to_locations(make_canonical("music", "Live/song.mp3"), device)
+        with pytest.raises(InvalidPathError):
+            to_target(make_canonical("music", "Live/song.mp3"), device)
+
+    def test_nested_root_of_the_same_slot_is_ambiguous(self) -> None:
+        outer = make_root(WINDOWS_ROOT, "music")
+        inner = make_root(r"C:\Music\Sub", "music")
+        device = make_windows_device(roots=(outer, inner), target_root=outer)
+
+        with pytest.raises(InvalidPathError):
+            to_locations(make_canonical("music", "Sub/song.mp3"), device)
+
+    def test_paths_outside_the_nested_root_still_resolve(self) -> None:
+        outer = make_root(WINDOWS_ROOT, "music")
+        inner = make_root(r"C:\Music\Sub", "music")
+        device = make_windows_device(roots=(outer, inner), target_root=outer)
+
+        assert to_locations(make_canonical("music", "Artist/song.mp3"), device) == (
+            make_location("pc", str(PureWindowsPath(WINDOWS_ROOT, "Artist", "song.mp3"))),
+            make_location("pc", str(PureWindowsPath(r"C:\Music\Sub", "Artist", "song.mp3"))),
+        )
+
+    def test_windows_case_and_separator_spelling_round_trip(self) -> None:
+        device = make_windows_device()
+
+        canonical = to_canonical(make_location("pc", r"c:/MUSIC/Artist/song.mp3"), device)
+
+        assert canonical == make_canonical("music", "Artist/song.mp3")
+        assert to_locations(canonical, device)[0].raw_path == str(PureWindowsPath(WINDOWS_ROOT, "Artist", "song.mp3"))
 
 
 class TestToTarget:

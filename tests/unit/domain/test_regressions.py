@@ -9,7 +9,7 @@ import pytest
 from factories.devices import make_android_device, make_root, make_windows_device
 from factories.paths import make_canonical, make_location
 from factories.snapshots import DEFAULT_TAKEN_AT, make_snapshot, make_track_snapshot
-from factories.tracks import make_duration, make_track
+from factories.tracks import make_duration, make_tags, make_track
 from syncope.domain.deletion.models import DeletionPlan, DeletionStep
 from syncope.domain.devices.errors import InvalidDeviceRootsError
 from syncope.domain.devices.models import DeviceId, DeviceKind
@@ -103,11 +103,14 @@ def test_excluded_parent_of_target_is_rejected() -> None:
 
 
 def test_track_identity_is_stable_and_not_a_metadata_hash() -> None:
-    first, second = make_track(artist=None, title=None), make_track(artist=None, title=None)
+    first, second = (
+        make_track(tags=make_tags(artist=None, title=None)),
+        make_track(tags=make_tags(artist=None, title=None)),
+    )
     assert first.track_id != second.track_id
     assert first.meta_hash == second.meta_hash
     identity, meta_hash = first.track_id, first.meta_hash
-    first.title = "Edited"
+    first.tags = replace(first.tags, title="Edited")
     first.locations = frozenset()
     assert first.track_id == identity
     assert first.meta_hash != meta_hash
@@ -146,15 +149,23 @@ def test_collection_extend_does_not_compare_each_pair() -> None:
 
 @pytest.mark.parametrize("locations", [frozenset(), frozenset({make_location()})])
 def test_omni_delete_purges_devices_without_audio_files(locations: frozenset[DeviceLocation]) -> None:
+    from syncope.domain.devices.scan import FilePrecondition
+
     track = make_track(locations=locations)
-    plan = DeletionPlan.for_track(track, playlist_devices=[DeviceId("phone"), DeviceId("pc"), DeviceId("phone")])
+    preconditions = {location: FilePrecondition(1, DEFAULT_TAKEN_AT) for location in locations}
+    plan = DeletionPlan.for_track(
+        track,
+        playlist_devices=[DeviceId("phone"), DeviceId("pc"), DeviceId("phone")],
+        preconditions=preconditions,
+        devices=(make_windows_device(), make_android_device()),
+    )
     assert [step.target for step in plan.steps if step.step is DeletionStep.PURGE_PLAYLISTS] == [
         DeviceId("pc"),
         DeviceId("phone"),
     ]
     old_steps = tuple((step.step, step.target) for step in plan.steps)
     track.locations = None
-    track.title = "Changed after planning"
+    track.tags = replace(track.tags, title="Changed after planning")
     assert plan.track_id == track.track_id
     assert tuple((step.step, step.target) for step in plan.steps) == old_steps
     with pytest.raises(AttributeError):
@@ -266,14 +277,17 @@ def test_destructive_action_requires_valid_observed_file_preconditions(kwargs: d
         SyncAction(SyncActionKind.DELETE, make_canonical(), make_location(), **kwargs)
 
 
-def test_query_copies_membership_names_and_does_not_retain_mutable_tracks() -> None:
-    names = ["Rock"]
-    membership = TrackInPlaylistFilter(names)
-    names.clear()
-    assert membership.playlist_names == ("Rock",)
+def test_query_copies_membership_ids_and_does_not_retain_mutable_tracks() -> None:
+    from syncope.domain.playlists.models import PlaylistId
+
+    playlist_id = PlaylistId("one")
+    ids = [playlist_id]
+    membership = TrackInPlaylistFilter(ids)
+    ids.clear()
+    assert membership.playlist_ids == (playlist_id,)
     track = make_track()
     containing = PlaylistsContainingTrackFilter(track.track_id)
-    track.title = "Edited"
+    track.tags = replace(track.tags, title="Edited")
     assert containing.track_id == track.track_id
     assert hash(containing)
 

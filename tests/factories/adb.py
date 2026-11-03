@@ -9,9 +9,9 @@ from collections.abc import AsyncIterable, AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
-from syncope.infra.adb._client import RemoteDirEntry, RemoteStat, ShellResult
+from syncope.infra.adb._client import DirectoryListing, RemoteDirEntry, RemoteStat, ShellResult
 from syncope.infra.adb._time import epoch_to_datetime
-from syncope.infra.adb.errors import AdbAlreadyExistsError, AdbIOError
+from syncope.infra.adb.errors import AdbAlreadyExistsError, AdbDeviceError, AdbIOError
 
 
 @dataclass
@@ -46,13 +46,19 @@ class FakeGateway:
         self.roots: dict[str, str] = {}
         self.nodes: dict[str, FakeNode] = {}
         self.connections = 0
-        self.features_value = frozenset({"stat_v2", "shell_v2"})
+        self.features_value = frozenset({"stat_v2", "ls_v2", "shell_v2"})
         self.shell_calls: list[str] = []
         self.fail_transport = False
         self.recv_hook: Callable[[], None] | None = None
         self.fail_listing: set[str] = set()
+        self.listing_errors: dict[str, AdbDeviceError] = {}
+        self.stat_errors: dict[str, AdbDeviceError] = {}
+        self.stat_hook: Callable[[str], None] | None = None
         self.hardlink_supported = True
         self.exclusive_failure_code: int | None = None
+        self.publish_failure_code: int | None = None
+        self.publish_replace_hook: Callable[[str], None] | None = None
+        self.touch_noop = False
         self._next_ino = 1
         self.nodes["/"] = FakeNode(stat.S_IFDIR | 0o755, ino=self._ino())
 
@@ -133,10 +139,15 @@ class FakeGateway:
         return self.features_value
 
     async def stat(self, path: str) -> RemoteStat | None:
+        if self.stat_hook is not None:
+            self.stat_hook(str(PurePosixPath(path)))
+        error = self.stat_errors.get(str(PurePosixPath(path)))
+        if error is not None:
+            raise error
         node = self.node(path)
         return None if node is None else node.stat
 
-    async def listdir(self, path: str) -> tuple[RemoteDirEntry, ...] | None:
+    async def listdir(self, path: str) -> DirectoryListing | None:
         if str(PurePosixPath(path)) in self.fail_listing:
             from syncope.infra.adb.errors import AdbAccessError
 
@@ -147,7 +158,12 @@ class FakeGateway:
         entries: list[RemoteDirEntry] = []
         for name, child in sorted(node.children.items()):
             entries.append(RemoteDirEntry(name=name, stat=child.stat))
-        return tuple(entries)
+        return DirectoryListing(
+            entries=tuple(entries),
+            complete=False,
+            reason="test listing completeness is unconfirmed",
+            error=self.listing_errors.get(str(PurePosixPath(path))),
+        )
 
     async def recv(self, path: str) -> AsyncIterator[bytes]:
         node = self.node(path)
@@ -195,7 +211,7 @@ class FakeGateway:
                 physical = configured
             if physical is None or self.node(physical) is None:
                 return ShellResult(b"", 1)
-            return ShellResult(physical.encode(), 0)
+            return ShellResult(physical.encode() + b"\n", 0)
         if command.startswith("i=0; p=") and "printf 'S" in command:
             paths = self._assigned_paths(command)
             lines = []
@@ -258,6 +274,18 @@ class FakeGateway:
                 return ShellResult(b"", 1)
             self._detach(path)
             return ShellResult(b"", 0)
+        if command.startswith("ln -s "):
+            source, target = shlex.split(command)[2:4]
+            if self.node(target) is not None:
+                return ShellResult(b"File exists", 1)
+            pure = PurePosixPath(target)
+            parent = self.node(str(pure.parent))
+            if parent is None:
+                return ShellResult(b"No such file", 1)
+            linked = FakeNode(stat.S_IFLNK | 0o777, data=source.encode(), ino=self._ino())
+            self.nodes[str(pure)] = linked
+            parent.children[pure.name] = linked
+            return ShellResult(b"", 0)
         if command.startswith("ln "):
             if not self.hardlink_supported:
                 return ShellResult(b"Operation not supported", 1)
@@ -277,6 +305,8 @@ class FakeGateway:
             return ShellResult(b"", 0)
         if command.startswith("p=") and "SYNCOPE_REMOVE" in command:
             return self._remove_checked(command)
+        if "exec 3> " in command and "SYNCOPE_PUBLISH:OPENED" in command:
+            return self._exclusive_publish_fd(command)
         if command.startswith("if ( set -C; : >"):
             return self._exclusive_publish(command)
         if command.startswith("( set -C; if exec 3>"):
@@ -342,6 +372,41 @@ class FakeGateway:
             return ShellResult(b"SYNCOPE_REMOVE:3", 0)
         self._detach(path)
         return ShellResult(b"SYNCOPE_REMOVE:0", 0)
+
+    def _exclusive_publish_fd(self, command: str) -> ShellResult:
+        """Emulate the single-descriptor exclusive publication procedure."""
+        target = shlex.split(command.split("exec 3> ", 1)[1].split(" ||", 1)[0])[0]
+        in_probe = any(part.startswith(".syncope-probe-") for part in PurePosixPath(target).parts)
+        failure = self.exclusive_failure_code if in_probe else self.publish_failure_code
+        if failure == 6:
+            return ShellResult(b"", 1)
+        if self.node(target) is not None:
+            return ShellResult(b"", 1)
+        staging = shlex.split(command.split("cat ", 1)[1].split(" >&3", 1)[0])[0]
+        node = self.node(staging)
+        if node is None:
+            return ShellResult(b"SYNCOPE_PUBLISH:OPENED\n", 2)
+        size = int(re.search(r'\[ "\$4" = "(\d+)" \]', command).group(1))
+        mtime = int(re.search(r'\[ "\$5" = "(\d+)" \]', command).group(1))
+        target_mtime = node.mtime if self.touch_noop else mtime
+        created = self.put_file(target, node.data, mtime=target_mtime)
+        original_ino = created.ino
+        if not in_probe and self.publish_replace_hook is not None:
+            self.publish_replace_hook(target)
+            created = self.node(target)
+        if failure == 2:
+            return ShellResult(b"SYNCOPE_PUBLISH:OPENED\n", 2)
+        if failure == 3:
+            return ShellResult(b"SYNCOPE_PUBLISH:OPENED\n", 3)
+        if (
+            failure == 4
+            or created is None
+            or created.ino != original_ino
+            or created.stat.size != size
+            or created.stat.mtime != mtime
+        ):
+            return ShellResult(b"SYNCOPE_PUBLISH:OPENED\n", 4)
+        return ShellResult(b"SYNCOPE_PUBLISH:OPENED\nSYNCOPE_PUBLISH:0\n", 0)
 
     def _exclusive_publish(self, command: str) -> ShellResult:
         if ": > " in command:

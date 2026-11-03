@@ -4,6 +4,7 @@ import dataclasses
 
 import pytest
 
+from factories.devices import make_android_device, make_windows_device
 from factories.paths import make_canonical, make_location
 from factories.snapshots import DEFAULT_TAKEN_AT
 from syncope.domain.devices.models import DeviceId
@@ -151,3 +152,109 @@ class TestSyncConflictAndPlan:
 def _device(value: str) -> DeviceId:
     """Device id shortcut for sync actions."""
     return DeviceId(value=value)
+
+
+class TestSyncPlanExecutionValidation:
+    """Source lifetime, created paths and canonical consistency are checked."""
+
+    @staticmethod
+    def _copy(
+        source: str = "C:/Music/Artist/song.mp3",
+        target: str = "/storage/emulated/0/Music/song.mp3",
+    ) -> SyncAction:
+        return SyncAction(
+            kind=SyncActionKind.COPY,
+            path=make_canonical("music", "Artist/song.mp3"),
+            target=make_location("phone", target),
+            source=make_location("pc", source),
+            expected_size=100,
+            expected_modified_at=DEFAULT_TAKEN_AT,
+        )
+
+    @staticmethod
+    def _delete(target: str = "C:/Music/Artist/song.mp3") -> SyncAction:
+        return SyncAction(
+            kind=SyncActionKind.DELETE,
+            path=make_canonical("music", "Artist/song.mp3"),
+            target=make_location("pc", target),
+            expected_size=100,
+            expected_modified_at=DEFAULT_TAKEN_AT,
+        )
+
+    def test_delete_before_later_copy_is_rejected(self) -> None:
+        plan = SyncPlan(SyncTopology.MASTER_PC, actions=[self._delete(), self._copy()])
+
+        with pytest.raises(InvalidSyncActionError):
+            plan.validate_for_execution([make_windows_device(), make_android_device()])
+
+    def test_copy_then_delete_is_allowed_under_fail_stop(self) -> None:
+        plan = SyncPlan(SyncTopology.MASTER_PC, actions=[self._copy(), self._delete()])
+
+        plan.validate_for_execution([make_windows_device(), make_android_device()])
+
+    def test_windows_case_alias_does_not_bypass_source_lifetime(self) -> None:
+        plan = SyncPlan(
+            SyncTopology.MASTER_PC,
+            actions=[self._delete(r"c:\music\ARTIST\SONG.MP3"), self._copy()],
+        )
+
+        with pytest.raises(InvalidSyncActionError):
+            plan.validate_for_execution([make_windows_device(), make_android_device()])
+
+    def test_flat_target_with_a_different_relative_path_is_valid(self) -> None:
+        action = self._copy(target="/storage/emulated/0/Music/renamed.mp3")
+        plan = SyncPlan(SyncTopology.MASTER_PC, actions=[action])
+
+        plan.validate_for_execution([make_windows_device(), make_android_device()])
+
+    def test_copy_source_created_by_another_action_is_rejected(self) -> None:
+        first = self._copy(
+            source="C:/Music/Artist/song.mp3",
+            target="/storage/emulated/0/Music/Artist/song.mp3",
+        )
+        second = SyncAction(
+            kind=SyncActionKind.COPY,
+            path=make_canonical("music", "Artist/song.mp3"),
+            target=make_location("pc", "C:/Music/other.mp3"),
+            source=make_location("phone", "/storage/emulated/0/Music/Artist/song.mp3"),
+            expected_size=100,
+            expected_modified_at=DEFAULT_TAKEN_AT,
+        )
+        plan = SyncPlan(SyncTopology.MASTER_PC, actions=[first, second])
+
+        with pytest.raises(InvalidSyncActionError):
+            plan.validate_for_execution([make_windows_device(), make_android_device()])
+
+    def test_delete_canonical_path_must_match_its_target(self) -> None:
+        action = dataclasses.replace(self._delete(), path=make_canonical("music", "Other/song.mp3"))
+        plan = SyncPlan(SyncTopology.MASTER_PC, actions=[action])
+
+        with pytest.raises(InvalidSyncActionError):
+            plan.validate_for_execution([make_windows_device()])
+
+    def test_copy_canonical_path_must_match_its_source(self) -> None:
+        action = dataclasses.replace(self._copy(), path=make_canonical("music", "Other/song.mp3"))
+        plan = SyncPlan(SyncTopology.MASTER_PC, actions=[action])
+
+        with pytest.raises(InvalidSyncActionError):
+            plan.validate_for_execution([make_windows_device(), make_android_device()])
+
+    def test_copy_target_must_keep_the_action_slot(self) -> None:
+        from factories.devices import ANDROID_ROOT, make_root
+
+        phone = make_android_device(
+            roots=(make_root(ANDROID_ROOT, "music"), make_root("/storage/emulated/0/Other", "other")),
+            target_root=make_root(ANDROID_ROOT, "music"),
+        )
+        action = SyncAction(
+            SyncActionKind.COPY,
+            make_canonical("music", "Artist/song.mp3"),
+            make_location("phone", "/storage/emulated/0/Other/song.mp3"),
+            make_location("pc"),
+            100,
+            DEFAULT_TAKEN_AT,
+        )
+        plan = SyncPlan(SyncTopology.MASTER_PC, actions=[action])
+
+        with pytest.raises(InvalidSyncActionError):
+            plan.validate_for_execution([make_windows_device(), phone])

@@ -38,12 +38,14 @@ from syncope.infra.adb.errors import (
     AdbTimeoutError,
     AdbTransportError,
     AdbTransportUnavailableError,
+    AdbUnsupportedCapabilityError,
 )
 
 _SYNC_DATA_MAX = 64 * 1024
 _FAIL_MISSING = ("no such file", "not found", "does not exist")
 _STATUS_MARKER = b"\x1eSYNCOPE_STATUS:"
 _V2_STAT = "stat_v2"
+_V2_LIST = "ls_v2"
 MAX_SYNC_PATH = 1024
 _MAX_EPOCH_SECONDS = 253_402_300_799
 _V2_STAT_STRUCT = struct.Struct("<IQQIIIIQqqq")
@@ -92,6 +94,21 @@ class RemoteDirEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class DirectoryListing:
+    """Directory entries plus an explicit coverage statement.
+
+    ``DONE`` terminates the sync response but does not prove that ``opendir``
+    and every ``readdir`` call succeeded. A listing is therefore never promoted
+    to complete by the transport alone.
+    """
+
+    entries: tuple[RemoteDirEntry, ...]
+    complete: bool = False
+    reason: str | None = None
+    error: AdbDeviceError | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ShellResult:
     """Raw shell bytes and a separately verified exit status."""
 
@@ -108,7 +125,7 @@ class AdbGateway(Protocol):
     async def stat(self, path: str) -> RemoteStat | None:
         """Observe one path; ``None`` means confirmed absence."""
 
-    async def listdir(self, path: str) -> tuple[RemoteDirEntry, ...] | None:
+    async def listdir(self, path: str) -> DirectoryListing | None:
         """List a directory; ``None`` means confirmed absence."""
 
     def recv(self, path: str) -> AsyncIterator[bytes]:
@@ -384,9 +401,13 @@ class AsyncAdbGateway:
                 self._features = frozenset(part.strip() for part in text.split(",") if part.strip())
             return self._features
 
-    async def _uses_v2(self) -> bool:
-        """Whether the device advertises 64-bit sync stat/list support."""
+    async def _uses_v2_stat(self) -> bool:
+        """Whether the device advertises 64-bit sync stat support."""
         return _V2_STAT in await self.features()
+
+    async def _uses_v2_list(self) -> bool:
+        """Whether the device advertises 64-bit sync directory listings."""
+        return _V2_LIST in await self.features()
 
     @staticmethod
     def _sync_request(command: bytes, path: str) -> bytes:
@@ -403,20 +424,17 @@ class AsyncAdbGateway:
         return (await self._read_exact(connection, size)).decode("utf-8", "replace")
 
     async def stat(self, path: str) -> RemoteStat | None:
-        """Observe one path with 64-bit numeric facts when available."""
-        v2 = await self._uses_v2()
+        """Observe one path with mandatory 64-bit numeric facts."""
+        if not await self._uses_v2_stat():
+            raise AdbUnsupportedCapabilityError("device lacks 64-bit sync stat support (stat_v2)")
         async with self._session("sync:") as connection:
-            command = b"LST2" if v2 else b"STAT"
-            await self._send_bytes(connection, self._sync_request(command, path))
+            await self._send_bytes(connection, self._sync_request(b"LST2", path))
             tag = await self._read_exact(connection, 4)
             if tag == b"FAIL":
                 message = await self._read_fail(connection)
                 if any(marker in message.casefold() for marker in _FAIL_MISSING):
                     return None
                 raise _remote_failure(message, path)
-            if tag == b"STAT":
-                mode, size, mtime = struct.unpack("<III", await self._read_exact(connection, 12))
-                return RemoteStat(mode=mode, size=size, mtime=mtime)
             if tag not in (b"LST2", b"STA2"):
                 raise AdbProtocolError(f"unexpected sync stat response: {tag!r}")
             error, dev, ino, mode, _nlink, _uid, _gid, size, _atime, mtime, _ctime = _V2_STAT_STRUCT.unpack(
@@ -428,49 +446,60 @@ class AsyncAdbGateway:
                 raise _errno_failure(error, path)
             return RemoteStat(mode=mode, size=size, mtime=mtime, dev=dev, ino=ino)
 
-    async def listdir(self, path: str) -> tuple[RemoteDirEntry, ...] | None:
-        """List one directory using binary sync entries."""
-        v2 = await self._uses_v2()
+    async def listdir(self, path: str) -> DirectoryListing | None:
+        """List one directory using the 64-bit sync listing profile.
+
+        The response is explicitly marked incomplete: a ``DONE`` frame proves
+        only that the daemon finished writing, not that ``opendir`` and every
+        ``readdir`` succeeded. Entry-level errors are preserved as partial
+        results instead of discarding the entries that were observed.
+        """
+        if not await self._uses_v2_list():
+            raise AdbUnsupportedCapabilityError("device lacks 64-bit sync directory listing support (ls_v2)")
         async with self._session("sync:") as connection:
-            command = b"LIS2" if v2 else b"LIST"
-            await self._send_bytes(connection, self._sync_request(command, path))
+            await self._send_bytes(connection, self._sync_request(b"LIS2", path))
             entries: list[RemoteDirEntry] = []
+            first_error: AdbDeviceError | None = None
             while True:
                 tag = await self._read_exact(connection, 4)
                 if tag == b"DONE":
-                    return tuple(sorted(entries, key=lambda entry: entry.name))
+                    return DirectoryListing(
+                        entries=tuple(sorted(entries, key=lambda entry: entry.name)),
+                        complete=False,
+                        reason=(
+                            "sync directory listing ended with DONE, which does not confirm "
+                            "a successful opendir/readdir"
+                        ),
+                        error=first_error,
+                    )
                 if tag == b"FAIL":
                     message = await self._read_fail(connection)
                     if any(marker in message.casefold() for marker in _FAIL_MISSING):
                         return None
                     raise _remote_failure(message, path)
-                if v2:
-                    if tag != b"DNT2":
-                        raise AdbProtocolError(f"unexpected sync list response: {tag!r}")
-                    (
-                        error,
-                        dev,
-                        ino,
-                        mode,
-                        _nlink,
-                        _uid,
-                        _gid,
-                        size,
-                        _atime,
-                        mtime,
-                        _ctime,
-                        name_length,
-                    ) = _V2_DENT_STRUCT.unpack(await self._read_exact(connection, _V2_DENT_STRUCT.size))
-                    if error:
-                        raise _errno_failure(error, path)
-                else:
-                    if tag != b"DENT":
-                        raise AdbProtocolError(f"unexpected sync list response: {tag!r}")
-                    mode, size, mtime, name_length = struct.unpack("<IIII", await self._read_exact(connection, 16))
-                    dev, ino = None, None
+                if tag != b"DNT2":
+                    raise AdbProtocolError(f"unexpected sync list response: {tag!r}")
+                (
+                    error,
+                    dev,
+                    ino,
+                    mode,
+                    _nlink,
+                    _uid,
+                    _gid,
+                    size,
+                    _atime,
+                    mtime,
+                    _ctime,
+                    name_length,
+                ) = _V2_DENT_STRUCT.unpack(await self._read_exact(connection, _V2_DENT_STRUCT.size))
                 if name_length > 4096:
                     raise AdbProtocolError("sync directory entry name is too long")
                 name = (await self._read_exact(connection, name_length)).decode("utf-8", "surrogateescape")
+                if error:
+                    if first_error is None:
+                        first_error = _errno_failure(error, path)
+                    continue
                 if name in (".", ".."):
                     continue
                 if "/" in name or "\x00" in name:

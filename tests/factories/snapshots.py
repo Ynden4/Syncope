@@ -33,6 +33,7 @@ def make_snapshot(
     device_id: str = "pc",
     entries: tuple[TrackSnapshot, ...] = (),
     taken_at: datetime = DEFAULT_TAKEN_AT,
+    complete: bool = True,
 ) -> DeviceSnapshot:
     """Build a device snapshot."""
     return DeviceSnapshot(
@@ -41,5 +42,5 @@ def make_snapshot(
         entries=entries,
         kind=DeviceKind.WINDOWS,
         scope=("C:/Music",),
-        complete=True,
+        complete=complete,
     )

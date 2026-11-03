@@ -11,9 +11,55 @@ from factories.adb import FakeGateway
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot
 from syncope.domain.paths.errors import InvalidPathError
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation, RelativePath
-from syncope.infra.adb._shell import quote
+from syncope.infra.adb._shell import parse_readlink_output, quote, stat_chain
 from syncope.infra.adb.android_device import AndroidDevice
-from syncope.infra.adb.errors import AdbUnsafePathError
+from syncope.infra.adb.errors import AdbAccessError, AdbProtocolError, AdbUnsafePathError
+
+
+def test_readlink_output_removes_only_one_separator_and_keeps_spaces() -> None:
+    assert parse_readlink_output(b"/storage/emulated/0/Music\n") == "/storage/emulated/0/Music"
+    assert parse_readlink_output(b"/storage/emulated/0/Music \n") == "/storage/emulated/0/Music "
+    assert parse_readlink_output(b"/storage/emulated/0/Music") == "/storage/emulated/0/Music"
+    with pytest.raises(AdbProtocolError):
+        parse_readlink_output(b"")
+
+
+def test_readlink_output_rejects_malformed_responses() -> None:
+    with pytest.raises(AdbProtocolError):
+        parse_readlink_output(b"relative/path\n")
+    with pytest.raises(AdbProtocolError):
+        parse_readlink_output(b"/one\n/two\n")
+    with pytest.raises(AdbProtocolError):
+        parse_readlink_output(b"/bad\x00path\n")
+
+
+def test_stat_chain_keeps_missing_prefixes_as_absence() -> None:
+    gateway = FakeGateway()
+    gateway.add_root("/sdcard/Music", "/storage/emulated/0/Music")
+
+    entries = asyncio.run(
+        stat_chain(
+            gateway,
+            ["/storage/emulated/0/Music", "/storage/emulated/0/Music/Missing"],
+        )
+    )
+
+    assert entries[0].stat is not None
+    assert entries[1].stat is None
+
+
+def test_stat_chain_propagates_access_error_for_a_prefix() -> None:
+    gateway = FakeGateway()
+    gateway.add_root("/sdcard/Music", "/storage/emulated/0/Music")
+    gateway.stat_errors["/storage/emulated/0/Music/Denied"] = AdbAccessError("denied")
+
+    with pytest.raises(AdbAccessError):
+        asyncio.run(
+            stat_chain(
+                gateway,
+                ["/storage/emulated/0/Music", "/storage/emulated/0/Music/Denied"],
+            )
+        )
 
 
 def make_device(roots: tuple[DeviceRoot, ...]) -> Device:
@@ -51,7 +97,7 @@ def test_scan_preserves_special_names_and_configured_paths() -> None:
 
     result = asyncio.run(adapter.full_scan())
 
-    assert result.complete is True
+    assert result.complete is False
     assert {entry.raw_path for entry in result.entries} == {configured + "/" + name for name in names}
     special = DeviceLocation(DeviceId("phone"), configured + "/" + names[0])
     assert asyncio.run(adapter.exists(special)) is True
@@ -96,7 +142,7 @@ def test_physically_equal_roots_in_different_slots_keep_both_logical_results() -
 
     result = asyncio.run(adapter.full_scan())
 
-    assert result.complete is True
+    assert result.complete is False
     assert [entry.raw_path for entry in result.entries] == [first + "/a.mp3", second + "/a.mp3"]
 
 
@@ -118,7 +164,7 @@ def test_nested_root_with_a_different_physical_mapping_is_scanned() -> None:
 
     result = asyncio.run(adapter.full_scan())
 
-    assert result.complete is True
+    assert result.complete is False
     assert {entry.raw_path for entry in result.entries} == {outer + "/outer.mp3", inner + "/inner.mp3"}
 
 

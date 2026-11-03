@@ -6,7 +6,7 @@ import asyncio
 import os
 import sys
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -15,6 +15,7 @@ from factories.fake_local import FakeLocalBackend
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
+from syncope.infra.adb._operations import _create_staging_directory
 from syncope.infra.adb.android_device import AndroidDevice
 from syncope.infra.adb.errors import (
     AdbAlreadyExistsError,
@@ -23,6 +24,7 @@ from syncope.infra.adb.errors import (
     AdbNotFoundError,
     AdbPreconditionError,
     AdbUncertainMutationError,
+    AdbUnsupportedCapabilityError,
 )
 
 CONFIGURED = "/sdcard/Music"
@@ -251,7 +253,7 @@ def test_push_uses_verified_exclusive_fallback_when_hardlinks_are_unsupported(tm
 def test_push_reports_uncertain_after_exclusive_partial_side_effect(tmp_path: Path) -> None:
     gateway = make_gateway()
     gateway.hardlink_supported = False
-    gateway.exclusive_failure_code = 3
+    gateway.publish_failure_code = 3
     local = FakeLocalBackend()
     adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway, local_backend=local)
     source = tmp_path / "source.bin"
@@ -263,10 +265,33 @@ def test_push_reports_uncertain_after_exclusive_partial_side_effect(tmp_path: Pa
     assert caught.value.side_effect_possible is True
 
 
+def test_push_detects_replacement_after_open_and_keeps_foreign_file(tmp_path: Path) -> None:
+    gateway = make_gateway()
+    gateway.hardlink_supported = False
+
+    def replace(target: str) -> None:
+        gateway.put_file(target, b"foreign", mtime=123)
+
+    gateway.publish_replace_hook = replace
+    local = FakeLocalBackend()
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway, local_backend=local)
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"payload")
+
+    with pytest.raises(AdbUncertainMutationError) as caught:
+        asyncio.run(adapter.push(source, location("fallback.bin"), expected=make_precondition(source)))
+
+    assert caught.value.stage == "exclusive-publish"
+    node = gateway.node(PHYSICAL + "/fallback.bin")
+    assert node is not None
+    assert node.data == b"foreign"
+    assert node.mtime == 123
+
+
 def test_push_reports_clean_failure_when_exclusive_create_was_denied(tmp_path: Path) -> None:
     gateway = make_gateway()
     gateway.hardlink_supported = False
-    gateway.exclusive_failure_code = 6
+    gateway.publish_failure_code = 6
     local = FakeLocalBackend()
     adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway, local_backend=local)
     source = tmp_path / "source.bin"
@@ -275,3 +300,89 @@ def test_push_reports_clean_failure_when_exclusive_create_was_denied(tmp_path: P
     with pytest.raises(AdbIOError):
         asyncio.run(adapter.push(source, location("fallback.bin"), expected=make_precondition(source)))
     assert gateway.node(PHYSICAL + "/fallback.bin") is None
+
+
+def test_short_fallback_copy_is_uncertain_and_leaves_a_partial_target(tmp_path: Path) -> None:
+    gateway = make_gateway()
+    gateway.hardlink_supported = False
+    gateway.publish_failure_code = 2
+    local = FakeLocalBackend()
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway, local_backend=local)
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"partial")
+
+    with pytest.raises(AdbUncertainMutationError) as caught:
+        asyncio.run(adapter.push(source, location("fallback.bin"), expected=make_precondition(source)))
+
+    assert caught.value.stage == "exclusive-publish"
+    assert gateway.node(PHYSICAL + "/fallback.bin") is not None
+
+
+def test_partial_fallback_target_is_visible_to_a_targeted_snapshot(tmp_path: Path) -> None:
+    gateway = make_gateway()
+    gateway.hardlink_supported = False
+    gateway.publish_failure_code = 3
+    local = FakeLocalBackend()
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway, local_backend=local)
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"partial")
+
+    with pytest.raises(AdbUncertainMutationError):
+        asyncio.run(adapter.push(source, location("fallback.bin"), expected=make_precondition(source)))
+
+    observed = asyncio.run(adapter.take_snapshot_for([location("fallback.bin")]))
+    assert observed.snapshot.complete is True
+    assert [entry.location.raw_path for entry in observed.snapshot.entries] == [CONFIGURED + "/fallback.bin"]
+
+
+def test_capability_probe_rejects_a_noop_descriptor_timestamp(tmp_path: Path) -> None:
+    gateway = make_gateway()
+    gateway.hardlink_supported = False
+    gateway.touch_noop = True
+    local = FakeLocalBackend()
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway, local_backend=local)
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"fallback")
+
+    with pytest.raises(AdbUnsupportedCapabilityError):
+        asyncio.run(adapter.push(source, location("fallback.bin"), expected=make_precondition(source)))
+    assert gateway.node(PHYSICAL + "/fallback.bin") is None
+
+
+def test_capability_probe_blocks_fallback_before_creating_the_final_target(tmp_path: Path) -> None:
+    gateway = make_gateway()
+    gateway.hardlink_supported = False
+    gateway.exclusive_failure_code = 4
+    local = FakeLocalBackend()
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway, local_backend=local)
+    source = tmp_path / "source.bin"
+    source.write_bytes(b"fallback")
+
+    with pytest.raises(AdbUnsupportedCapabilityError):
+        asyncio.run(adapter.push(source, location("fallback.bin"), expected=make_precondition(source)))
+    assert gateway.node(PHYSICAL + "/fallback.bin") is None
+
+
+class CancelStagingGateway(FakeGateway):
+    """Create the staging directory, then deliver cancellation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancelled = False
+
+    async def shell(self, command, *, timeout=None, expect_status=True):
+        if command.startswith("mkdir ") and ".syncope-" in command and not self.cancelled:
+            self.cancelled = True
+            await super().shell(command, timeout=timeout, expect_status=expect_status)
+            raise asyncio.CancelledError
+        return await super().shell(command, timeout=timeout, expect_status=expect_status)
+
+
+def test_cancelled_staging_creation_removes_its_own_directory() -> None:
+    gateway = CancelStagingGateway()
+    gateway.add_root(CONFIGURED, PHYSICAL)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(_create_staging_directory(gateway, PurePosixPath(PHYSICAL)))
+
+    assert not any(".syncope-" in path for path in gateway.nodes)

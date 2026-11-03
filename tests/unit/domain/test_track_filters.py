@@ -5,6 +5,7 @@ import dataclasses
 import pytest
 
 from factories.paths import make_canonical, make_location, make_relative
+from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.sorting import SortOrder
 from syncope.domain.tracks.errors import InvalidTrackFilterError
 from syncope.domain.tracks.filters import (
@@ -136,10 +137,26 @@ class TestLocationAndFormatFilters:
     def test_filename_filter_keeps_name(self) -> None:
         assert FilenameTrackFilter(name="song.mp3").name == "song.mp3"
 
-    def test_playlist_membership_filter_keeps_names(self) -> None:
-        membership = TrackInPlaylistFilter(playlist_names=["Rock", "Jazz"])
+    def test_playlist_membership_filter_keeps_identity_tuple(self) -> None:
+        first, second = PlaylistId("one"), PlaylistId("two")
 
-        assert list(membership.playlist_names) == ["Rock", "Jazz"]
+        membership = TrackInPlaylistFilter(playlist_ids=[first, second])
+
+        assert membership.playlist_ids == (first, second)
+        assert isinstance(membership.playlist_ids, tuple)
+
+    def test_playlist_membership_requires_stable_ids(self) -> None:
+        with pytest.raises(InvalidTrackFilterError):
+            TrackInPlaylistFilter(playlist_ids=())
+        with pytest.raises(InvalidTrackFilterError):
+            TrackInPlaylistFilter(playlist_ids=("Rock",))  # type: ignore[arg-type]
+        with pytest.raises(InvalidTrackFilterError):
+            TrackInPlaylistFilter(playlist_ids=(PlaylistId("one"), PlaylistId("one")))
+
+    def test_same_name_playlists_are_not_merged_by_identity(self) -> None:
+        first, second = PlaylistId("one"), PlaylistId("two")
+
+        assert TrackInPlaylistFilter(playlist_ids=(first,)) != TrackInPlaylistFilter(playlist_ids=(second,))
 
 
 class TestFilterContract:
@@ -158,7 +175,7 @@ class TestFilterContract:
             LimitTrackFilter(limit=10),
             FormatTrackFilter(format=TrackFormat.MP3),
             RegexTrackFilter(pattern="song", target=RegexTarget.FILENAME),
-            TrackInPlaylistFilter(playlist_names=["Rock"]),
+            TrackInPlaylistFilter(playlist_ids=(PlaylistId("one"),)),
             SortTracksFilter(field=TrackSortField.FILENAME),
         ],
     )
