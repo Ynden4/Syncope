@@ -29,5 +29,6 @@ The records are derived from [`../базовая концепция.txt`](../%D0
 | [0021](0021-android-transport-async-adbutils.md) | Android transport: `async_adbutils` replaces `pure-python-adb-reborn` | Accepted (amends 0008, 0017; supersedes the motivation of 0016; amended by 0023) |
 | [0022](0022-filesystem-scan-contracts.md) | Filesystem scan contracts, progress and Win32 safety | Accepted (amends 0008, 0020; amended by 0023; amended 2026-11-03) |
 | [0023](0023-android-transport-implementation.md) | Android transport implementation, setup boundary and local backend | Accepted (amends 0008, 0020, 0021, 0022; amended 2026-11-03) |
+| [0024](0024-database-schema-and-query-semantics.md) | Database schema and query semantics | Accepted (implements 0004, 0018, 0020) |
 
 Record format — the classic ADR: **Status / Context / Decision / Consequences**.

@@ -1,0 +1,71 @@
+"""Errors of the persistence layer (ADR-0018, ADR-0020)."""
+
+from syncope.exceptions import SyncopeBaseError
+
+
+class DatabaseError(SyncopeBaseError):
+    """Root error for the persistence layer."""
+
+
+class DatabaseConfigurationError(DatabaseError):
+    """Raised when the database configuration is invalid."""
+
+
+class DatabaseOperationError(DatabaseError):
+    """Raised when a storage operation fails for an unexpected reason."""
+
+
+class DatabaseTransactionError(DatabaseError):
+    """Raised when a transaction cannot be committed or rolled back."""
+
+
+class DatabaseMappingError(DatabaseError):
+    """Raised when a persisted row cannot be represented as a domain object."""
+
+
+class DataIntegrityError(DatabaseError):
+    """Raised when a storage constraint rejects a write."""
+
+
+class DuplicateTrackError(DataIntegrityError):
+    """Raised when a track identity already exists."""
+
+
+class TrackNotFoundError(DataIntegrityError):
+    """Raised when a track to update does not exist."""
+
+
+class DuplicateLocationError(DataIntegrityError):
+    """Raised when one track contains two platform-equivalent locations."""
+
+
+class DuplicatePlaylistError(DataIntegrityError):
+    """Raised when a playlist identity already exists."""
+
+
+class PlaylistNotFoundError(DataIntegrityError):
+    """Raised when a playlist to update does not exist."""
+
+
+class PlaylistLocationConflictError(DataIntegrityError):
+    """Raised when a playlist location is already owned by another playlist."""
+
+
+class MissingTrackReferenceError(DataIntegrityError):
+    """Raised when a playlist references a track that is not catalogued."""
+
+
+class UnsupportedTrackFilterError(DatabaseError):
+    """Raised when a track filter cannot be translated by this adapter."""
+
+
+class RegexExecutionTimeoutError(DatabaseError):
+    """Raised when regex evaluation exceeds its deadline."""
+
+
+class RegexWorkerError(DatabaseError):
+    """Raised when the isolated regex worker fails."""
+
+
+class UnitOfWorkStateError(DatabaseError):
+    """Raised when a UnitOfWork operation is used outside its active context."""

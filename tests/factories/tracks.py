@@ -1,7 +1,7 @@
 """Factories for track domain objects (`syncope.domain.tracks`)."""
 
 from syncope.domain.paths.models import DeviceLocation
-from syncope.domain.tracks.models import Track, TrackDuration, TrackFormat, TrackList, TrackTags
+from syncope.domain.tracks.models import Track, TrackDuration, TrackFormat, TrackId, TrackList, TrackTags
 
 
 def make_duration(seconds: int = 180) -> TrackDuration:
@@ -41,6 +41,8 @@ def make_track(
     duration: int = 180,
     tags: TrackTags | None = None,
     locations: frozenset[DeviceLocation] | None = None,
+    track_id: TrackId | None = None,
+    is_deleted: bool = False,
 ) -> Track:
     """Build a track; `locations=None` means "not scanned yet"."""
     return Track(
@@ -48,6 +50,8 @@ def make_track(
         duration=make_duration(duration),
         tags=make_tags() if tags is None else tags,
         locations=locations,
+        track_id=TrackId() if track_id is None else track_id,
+        is_deleted=is_deleted,
     )
 
 

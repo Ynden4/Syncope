@@ -14,6 +14,10 @@ PACKAGES = [
     "syncope.domain.deletion",
     "syncope.domain.matching",
     "syncope.domain.snapshots",
+    "syncope.db",
+    "syncope.db.models",
+    "syncope.db.mappers",
+    "syncope.db.repositories",
     "syncope.infra.fs",
     "syncope.infra.adb",
 ]
