@@ -16,6 +16,7 @@ dependencies = [
     "matplotlib>=3.11.2",
     "openpyxl>=3.1.5",
     "ruamel-yaml>=0.19.1",
+    "python-dotenv>=1.0",
     "async-adbutils==0.1.1",
 ]
 

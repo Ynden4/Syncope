@@ -52,6 +52,27 @@ def test_non_positive_regex_timeout_is_rejected(tmp_path: Path) -> None:
         Database(URL.create("sqlite+aiosqlite", database=str(tmp_path / "timeout.sqlite3")), regex_timeout=0)
 
 
+def test_non_positive_busy_timeout_is_rejected(tmp_path: Path) -> None:
+    with pytest.raises(DatabaseConfigurationError):
+        Database(URL.create("sqlite+aiosqlite", database=str(tmp_path / "busy.sqlite3")), busy_timeout=0)
+
+
+async def test_engine_echo_option_is_applied(tmp_path: Path) -> None:
+    database = Database(URL.create("sqlite+aiosqlite", database=str(tmp_path / "echo.sqlite3")), echo=True)
+    try:
+        assert database.engine.echo is True
+    finally:
+        await database.close()
+
+
+async def test_default_engine_options(tmp_path: Path) -> None:
+    database = Database(URL.create("sqlite+aiosqlite", database=str(tmp_path / "defaults.sqlite3")))
+    try:
+        assert database.engine.echo is False
+    finally:
+        await database.close()
+
+
 def test_invalid_url_is_rejected() -> None:
     with pytest.raises(DatabaseConfigurationError):
         Database("not a database url")

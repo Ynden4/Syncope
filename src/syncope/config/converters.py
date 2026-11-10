@@ -1,0 +1,306 @@
+"""Conversions from configuration models to domain and runtime values (ADR-0025)."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy.engine import make_url
+
+from syncope.config import defaults
+from syncope.config.errors import ConfigValidationError
+from syncope.config.loader import validate_model
+from syncope.config.models import AppConfig, MatchRuleConfig
+from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig
+from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, device_path, path_key
+from syncope.domain.sync.models import SyncTopology
+from syncope.exceptions import DomainError
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimePaths:
+    """Absolute application paths resolved against the project base directory."""
+
+    data: Path
+    cache: Path
+    tmp: Path
+    logs: Path
+    reports: Path
+
+
+@dataclass(frozen=True, slots=True)
+class ConfigFiles:
+    """Absolute paths of the standalone pair files."""
+
+    directory_pairs: Path
+    playlist_pairs: Path
+
+
+@dataclass(frozen=True, slots=True)
+class DatabaseOptions:
+    """Database options with a resolved SQLite URL."""
+
+    url: str
+    regex_timeout: float
+    busy_timeout: float
+    echo: bool
+
+
+@dataclass(frozen=True, slots=True)
+class HashingPolicy:
+    """Hashing sizes converted from kilobytes to bytes."""
+
+    fast_hash_bytes: int | None
+    full_hash_enabled: bool
+    concurrent_cache_workers: int
+    cache_slice_bytes: int
+    read_chunk_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class AdbOptions:
+    """ADB gateway options."""
+
+    host: str
+    port: int
+    connect_timeout: float
+    read_timeout: float
+    write_timeout: float
+    max_connections: int
+
+
+def _resolve_path(raw: str, base_dir: Path) -> Path:
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    return path.resolve(strict=False)
+
+
+def runtime_paths(config: AppConfig, base_dir: Path) -> RuntimePaths:
+    """Resolve every `paths.*` value against `base_dir`."""
+    return RuntimePaths(
+        data=_resolve_path(config.paths.data, base_dir),
+        cache=_resolve_path(config.paths.cache, base_dir),
+        tmp=_resolve_path(config.paths.tmp, base_dir),
+        logs=_resolve_path(config.paths.logs, base_dir),
+        reports=_resolve_path(config.paths.reports, base_dir),
+    )
+
+
+def config_files(config: AppConfig, base_dir: Path) -> ConfigFiles:
+    """Resolve `files.directory_pairs` and `files.playlist_pairs` against `base_dir`."""
+    return ConfigFiles(
+        directory_pairs=_resolve_path(config.files.directory_pairs, base_dir),
+        playlist_pairs=_resolve_path(config.files.playlist_pairs, base_dir),
+    )
+
+
+def resolved_database_url(config: AppConfig, base_dir: Path) -> str:
+    """Resolve a relative SQLite database path; leave other URLs untouched."""
+    url = make_url(config.database.url)
+    if not url.drivername.startswith("sqlite"):
+        return config.database.url
+    database = url.database
+    if not database or database == ":memory:" or database.startswith("file:"):
+        return config.database.url
+    path = Path(database).expanduser()
+    if not path.is_absolute():
+        path = base_dir / path
+    return url.set(database=str(path.resolve(strict=False))).render_as_string(hide_password=False)
+
+
+def database_options(config: AppConfig, base_dir: Path) -> DatabaseOptions:
+    """Build database options with a resolved URL."""
+    return DatabaseOptions(
+        url=resolved_database_url(config, base_dir),
+        regex_timeout=config.database.regex_timeout_seconds,
+        busy_timeout=config.database.busy_timeout_seconds,
+        echo=config.database.echo,
+    )
+
+
+def hashing_policy(config: AppConfig) -> HashingPolicy:
+    """Convert kilobyte sizes to bytes; `null` stays `None` (whole file)."""
+    hashing = config.hashing
+    return HashingPolicy(
+        fast_hash_bytes=hashing.fast_hash_size_kb * 1024 if hashing.fast_hash_size_kb is not None else None,
+        full_hash_enabled=hashing.full_hash_enabled,
+        concurrent_cache_workers=hashing.concurrent_cache_workers,
+        cache_slice_bytes=hashing.cache_slice_size_kb * 1024,
+        read_chunk_bytes=hashing.read_chunk_size_kb * 1024,
+    )
+
+
+def adb_options(config: AppConfig) -> AdbOptions:
+    """Build ADB gateway options."""
+    adb = config.adb
+    return AdbOptions(
+        host=adb.host,
+        port=adb.port,
+        connect_timeout=adb.connect_timeout_seconds,
+        read_timeout=adb.read_timeout_seconds,
+        write_timeout=adb.write_timeout_seconds,
+        max_connections=adb.max_connections,
+    )
+
+
+def _containing_root(
+    kind: DeviceKind,
+    raw: str,
+    roots: list[tuple[str, str]],
+) -> tuple[str, str] | None:
+    path = device_path(kind, raw)
+    matches = [(slot, root) for slot, root in roots if path.is_relative_to(device_path(kind, root))]
+    if not matches:
+        return None
+    return max(matches, key=lambda item: len(device_path(kind, item[1]).parts))
+
+
+def domain_devices(config: AppConfig, directory_pairs: DirectoryPairsConfig) -> tuple[Device, ...]:
+    """Build enabled domain devices from descriptors and directory pairs.
+
+    Roots, targets and exclusions are keyed by device id in
+    `directory_pairs.yaml`; a disabled device is skipped and does not require a
+    target. Domain and cross-file violations are reported as
+    `ConfigValidationError`.
+    """
+    by_id = {device.id: device for device in config.devices.items}
+    referenced: set[str] = set(directory_pairs.targets.root)
+    for pair in directory_pairs.pairs:
+        referenced.update(pair.paths)
+        referenced.update(pair.excluded.root)
+    unknown = referenced - by_id.keys()
+    if unknown:
+        raise ConfigValidationError(f"directory_pairs references unknown device ids: {', '.join(sorted(unknown))}")
+
+    devices: list[Device] = []
+    try:
+        for descriptor in config.devices.items:
+            if not descriptor.enabled:
+                continue
+            kind = DeviceKind(descriptor.kind)
+            roots = [
+                (pair.slot, pair.paths[descriptor.id]) for pair in directory_pairs.pairs if descriptor.id in pair.paths
+            ]
+            if not roots:
+                raise ConfigValidationError(
+                    f"enabled {kind.value} device {descriptor.id!r} has no roots in directory_pairs"
+                )
+            target = directory_pairs.targets.root.get(descriptor.id)
+            if target is None:
+                raise ConfigValidationError(
+                    f"enabled {kind.value} device {descriptor.id!r} requires a directory target"
+                )
+            target_key = path_key(kind, target)
+            target_root = next(
+                ((slot, raw) for slot, raw in roots if path_key(kind, raw) == target_key),
+                None,
+            )
+            if target_root is None:
+                raise ConfigValidationError(
+                    f"{kind.value} directory target {target!r} must be one of the configured roots"
+                )
+
+            excluded: list[DeviceRoot] = []
+            for pair in directory_pairs.pairs:
+                for raw in pair.excluded.root.get(descriptor.id, ()):
+                    containing = _containing_root(kind, raw, roots)
+                    if containing is None:
+                        raise ConfigValidationError(
+                            f"excluded {kind.value} path {raw!r} is not inside any configured root"
+                        )
+                    excluded.append(DeviceRoot(raw=raw, slot=containing[0]))
+
+            devices.append(
+                Device(
+                    device_id=DeviceId(descriptor.id),
+                    kind=kind,
+                    roots=tuple(DeviceRoot(raw=raw, slot=slot) for slot, raw in roots),
+                    target_root=DeviceRoot(raw=target_root[1], slot=target_root[0]),
+                    excluded=tuple(excluded),
+                    name=descriptor.name,
+                )
+            )
+    except DomainError as exc:
+        raise ConfigValidationError(f"invalid device layout: {exc}") from exc
+    return tuple(devices)
+
+
+def validate_playlist_pairs(config: AppConfig, playlist_pairs: PlaylistPairsConfig) -> None:
+    """Check that playlist references use configured devices and platform paths."""
+    by_id = {device.id: device for device in config.devices.items}
+    for pair in playlist_pairs.pairs:
+        unknown = set(pair.refs) - by_id.keys()
+        if unknown:
+            raise ConfigValidationError(
+                f"playlist pair {pair.id!r} references unknown device ids: {', '.join(sorted(unknown))}"
+            )
+        for device_id, ref in pair.refs.items():
+            descriptor = by_id[device_id]
+            kind = DeviceKind(descriptor.kind)
+            try:
+                device_path(kind, ref.path)
+            except DomainError as exc:
+                raise ConfigValidationError(
+                    f"playlist pair {pair.id!r}: path {ref.path!r} is not valid for device {device_id!r}"
+                ) from exc
+
+
+def sync_topology(config: AppConfig) -> SyncTopology:
+    """Map the configured master device to the domain topology (ADR-0010)."""
+    if config.devices.master == defaults.MASTER_BIDIRECTIONAL:
+        return SyncTopology.BIDIRECTIONAL
+    selected = next(device for device in config.devices.items if device.id == config.devices.master)
+    return SyncTopology.MASTER_PC if selected.kind == "windows" else SyncTopology.MASTER_ANDROID
+
+
+def enabled_matching_rules(config: AppConfig) -> tuple[MatchRuleConfig, ...]:
+    """Return enabled matching rules ordered by ascending priority."""
+    return tuple(sorted((rule for rule in config.matching.rules if rule.enabled), key=lambda rule: rule.priority))
+
+
+def _env_value(env: Mapping[str, str], name: str) -> str | None:
+    value = env.get(name)
+    if value is None or not value.strip():
+        return None
+    return value.strip()
+
+
+def apply_env_overrides(config: AppConfig, env: Mapping[str, str]) -> AppConfig:
+    """Return a copy of `config` with operational environment overrides applied."""
+    data: dict[str, Any] = config.model_dump(mode="python")
+
+    database_url = _env_value(env, defaults.ENV_DATABASE_URL)
+    if database_url is not None:
+        data["database"]["url"] = database_url
+
+    android_serial = _env_value(env, defaults.ENV_ANDROID_SERIAL)
+    if android_serial is not None:
+        android_devices = [
+            item for item in data["devices"]["items"] if item.get("kind") == "android" and item.get("enabled", True)
+        ]
+        if len(android_devices) != 1:
+            raise ConfigValidationError(f"{defaults.ENV_ANDROID_SERIAL} requires exactly one enabled android device")
+        android_devices[0]["serial"] = android_serial
+
+    return validate_model(data, AppConfig, "environment overrides")
+
+
+__all__ = [
+    "AdbOptions",
+    "ConfigFiles",
+    "DatabaseOptions",
+    "HashingPolicy",
+    "RuntimePaths",
+    "adb_options",
+    "apply_env_overrides",
+    "config_files",
+    "database_options",
+    "domain_devices",
+    "enabled_matching_rules",
+    "hashing_policy",
+    "resolved_database_url",
+    "runtime_paths",
+    "sync_topology",
+    "validate_playlist_pairs",
+]

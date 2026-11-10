@@ -1,0 +1,29 @@
+# Syncope directory_pairs.yaml - schema version 1.
+# Maps library roots between devices by device id. One side may be omitted.
+
+schema_version: 1
+
+targets:
+  pc: 'C:\Music'                          # must be one of the pc roots
+  phone: /storage/emulated/0/Music         # must be one of the phone roots
+
+pairs:
+  - id: music
+    slot: music
+    paths:
+      pc: 'C:\Music'
+      phone: /storage/emulated/0/Music
+    excluded:
+      pc:
+        - 'C:\Music\Temp'
+      phone:
+        - /storage/emulated/0/Music/Temp
+
+  - id: playlists
+    slot: playlists
+    paths:
+      pc: 'C:\Music\Playlists'
+      phone: /storage/emulated/0/Music/Playlists
+    excluded:
+      pc: []
+      phone: []

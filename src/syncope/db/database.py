@@ -55,9 +55,13 @@ class Database:
         location_resolver: LocationResolverProtocol | None = None,
         regex_timeout: float = 2.0,
         regex_executor: RegexExecutorProtocol | None = None,
+        busy_timeout: float = 30.0,
+        echo: bool = False,
     ) -> None:
         if regex_timeout <= 0:
             raise DatabaseConfigurationError("regex timeout must be positive")
+        if busy_timeout <= 0:
+            raise DatabaseConfigurationError("busy timeout must be positive")
         parsed = _as_url(url)
         try:
             ensure_database_directory(parsed)
@@ -68,7 +72,8 @@ class Database:
         try:
             self._engine = create_async_engine(
                 parsed,
-                connect_args={"timeout": 30} if self._is_sqlite else {},
+                echo=echo,
+                connect_args={"timeout": busy_timeout} if self._is_sqlite else {},
             )
         except Exception as exc:
             raise DatabaseConfigurationError(f"cannot create the database engine: {exc}") from exc

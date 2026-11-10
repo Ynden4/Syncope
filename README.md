@@ -4,7 +4,7 @@
 
 Local async service for cataloging, intelligent deduplication and cross-platform synchronization of a music library between a Windows PC and an Android device (via ADB), with playlist management.
 
-> **Status:** early development. The domain layer with unit tests, architecture documentation, tooling, the Windows filesystem transport and the Android ADB transport are in place; persistence, application services and engines are not implemented yet.
+> **Status:** early development. The domain layer with unit tests, architecture documentation, tooling, the Windows filesystem transport, the Android ADB transport, persistence and the configuration layer are in place; application services and engines are not implemented yet.
 >
 > **Android completeness:** library scans are deliberately conservative. A sync `DONE` frame does not prove a successful `opendir`/`readdir`, so Android library snapshots stay partial and cannot justify automatic destructive reconciliation. Supported profiles require both `stat_v2` and `ls_v2`; the transport is a safe partial transport, not a confirmed-complete one.
 
@@ -37,6 +37,24 @@ src/syncope/
 tests/             # unit / integration / e2e + factories & fixtures
 docs/adr/          # architectural decision records (EN)
 ```
+
+## Configuration
+
+`config/config.yaml` is the single source of truth for general settings. It is validated by strict pydantic schemas and can be edited both by hand and by the bot; programmatic changes atomically replace only the affected branch and preserve comments outside it. `devices.items` is a list of descriptors discriminated by `kind`, so any number of Windows and Android devices is supported; `devices.master` is a device id or `bidirectional`. Two settings live in separate files because they are machine-specific or auto-generated:
+
+- `config/directory_pairs.yaml` — library roots mapped between devices by device id (`targets`, `paths`, `excluded`). This file is maintained manually.
+- `config/playlist_pairs.yaml` — playlist pairs with an optional `master` device. It is populated automatically during the first playlist matching; new auto pairs start with `master: null`, and manual edits (`source: manual`) are preserved by later auto-merges.
+
+Bootstrap the working files from the shipped examples:
+
+```bash
+cp config/config.example.yaml config/config.yaml
+cp config/directory_pairs.example.yaml config/directory_pairs.yaml
+cp config/playlist_pairs.example.yaml config/playlist_pairs.yaml
+cp .env.example .env
+```
+
+The working files are gitignored; only the examples are committed. Secrets (the Telegram token and future plugin tokens) belong in `.env`, never in YAML. Relative paths are resolved from the project root, not from the process working directory. Non-standard locations can be selected with `SYNCOPE_CONFIG`, `SYNCOPE_DIRECTORY_PAIRS` and `SYNCOPE_PLAYLIST_PAIRS`; `SYNCOPE_DATABASE_URL` and `SYNCOPE_ANDROID_SERIAL` override the database URL and the serial of the single enabled Android device at runtime without changing the file.
 
 ## Android setup
 

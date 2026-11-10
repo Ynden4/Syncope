@@ -1,0 +1,22 @@
+# Syncope playlist_pairs.yaml - schema version 1.
+# Initially auto-populated. Manual edits set source: manual and are preserved.
+
+schema_version: 1
+
+pairs:
+  - id: road-trip
+    name: Road Trip
+    source: auto              # auto | manual
+    confidence: 0.97          # required for auto, null for manual
+    matched_by: name          # name | content | manual
+    master: null              # device id | null (null = not chosen yet)
+    enabled: true
+    refs:
+      pc:
+        playlist_id: null     # filled after cataloging (PlaylistId)
+        path: 'C:\Music\Playlists\Road Trip.m3u8'
+        name: Road Trip
+      phone:
+        playlist_id: null
+        path: /storage/emulated/0/Music/Playlists/Road Trip.m3u8
+        name: Road Trip

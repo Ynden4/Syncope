@@ -30,5 +30,6 @@ The records are derived from [`../базовая концепция.txt`](../%D0
 | [0022](0022-filesystem-scan-contracts.md) | Filesystem scan contracts, progress and Win32 safety | Accepted (amends 0008, 0020; amended by 0023; amended 2026-11-03) |
 | [0023](0023-android-transport-implementation.md) | Android transport implementation, setup boundary and local backend | Accepted (amends 0008, 0020, 0021, 0022; amended 2026-11-03) |
 | [0024](0024-database-schema-and-query-semantics.md) | Database schema and query semantics | Accepted (implements 0004, 0018, 0020) |
+| [0025](0025-config-schema-and-atomic-updates.md) | Configuration schema, pair files and atomic updates | Accepted (implements 0005; clarifies 0009, 0010) |
 
 Record format — the classic ADR: **Status / Context / Decision / Consequences**.

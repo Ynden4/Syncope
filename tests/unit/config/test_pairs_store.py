@@ -1,0 +1,243 @@
+"""Auto-merge semantics of `PlaylistPairStore`."""
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from syncope.config.errors import ConfigValidationError
+from syncope.config.pairs import PlaylistPairConfig, PlaylistPairSource
+from syncope.config.pairs_store import PlaylistPairStore
+from unit.config.helpers import write_text
+
+
+def detected(
+    pair_id: str,
+    pc_path: str | None,
+    phone_path: str | None,
+    *,
+    name: str = "Road Trip",
+    confidence: float = 0.9,
+) -> PlaylistPairConfig:
+    refs: dict[str, Any] = {}
+    if pc_path is not None:
+        refs["pc"] = {"path": pc_path, "name": name}
+    if phone_path is not None:
+        refs["phone"] = {"path": phone_path, "name": name}
+    return PlaylistPairConfig.model_validate(
+        {
+            "id": pair_id,
+            "name": name,
+            "source": "auto",
+            "confidence": confidence,
+            "matched_by": "name",
+            "master": None,
+            "refs": refs,
+        }
+    )
+
+
+def manual_pair(pair_id: str, pc_path: str, phone_path: str) -> dict[str, Any]:
+    return {
+        "id": pair_id,
+        "name": "Manual",
+        "source": "manual",
+        "confidence": None,
+        "matched_by": "manual",
+        "master": "pc",
+        "enabled": True,
+        "refs": {
+            "pc": {"playlist_id": None, "path": pc_path, "name": "Manual"},
+            "phone": {"playlist_id": None, "path": phone_path, "name": "Manual"},
+        },
+    }
+
+
+def write_pairs(path: Path, pairs: list[dict[str, Any]]) -> None:
+    write_text(path, json.dumps({"schema_version": 1, "pairs": pairs}))
+
+
+def make_store(tmp_path: Path) -> PlaylistPairStore:
+    return PlaylistPairStore(tmp_path / "config" / "playlist_pairs.yaml", base_dir=tmp_path)
+
+
+async def test_load_or_empty_does_not_create_the_file(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    config = await store.load_or_empty()
+
+    assert config.pairs == ()
+    assert not store.path.exists()
+
+
+async def test_merge_auto_creates_an_empty_file(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+
+    merged = await store.merge_auto([])
+
+    assert store.path.exists()
+    assert merged.pairs == ()
+    assert "schema_version: 1" in store.path.read_text(encoding="utf-8")
+
+
+async def test_merge_auto_creates_the_file_with_null_master(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+
+    merged = await store.merge_auto(
+        [
+            detected(
+                "auto-1", "C:\\Music\\Playlists\\Road Trip.m3u8", "/storage/emulated/0/Music/Playlists/Road Trip.m3u8"
+            )
+        ]
+    )
+
+    assert store.path.exists()
+    assert len(merged.pairs) == 1
+    assert merged.pairs[0].master is None
+    assert merged.pairs[0].source is PlaylistPairSource.AUTO
+
+
+async def test_manual_pairs_are_preserved_and_win_intersections(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    write_pairs(
+        store.path,
+        [
+            manual_pair(
+                "manual-1",
+                "C:\\Music\\Playlists\\Road Trip.m3u8",
+                "/storage/emulated/0/Music/Playlists/Road Trip.m3u8",
+            )
+        ],
+    )
+    await store.load()
+
+    merged = await store.merge_auto(
+        [
+            detected(
+                "auto-1",
+                "C:\\Music\\Playlists\\Road Trip.m3u8",
+                "/storage/emulated/0/Music/Playlists/Road Trip.m3u8",
+            ),
+            detected("auto-2", "C:\\Music\\Playlists\\Other.m3u8", "/storage/emulated/0/Music/Playlists/Other.m3u8"),
+        ]
+    )
+
+    assert [pair.id for pair in merged.pairs] == ["manual-1", "auto-2"]
+    assert merged.pairs[0].source is PlaylistPairSource.MANUAL
+    assert merged.pairs[1].master is None
+
+
+async def test_auto_pairs_are_updated_and_stale_autos_removed(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    write_pairs(
+        store.path,
+        [
+            {
+                "id": "auto-1",
+                "name": "Old",
+                "source": "auto",
+                "confidence": 0.5,
+                "matched_by": "name",
+                "master": None,
+                "enabled": True,
+                "refs": {
+                    "pc": {"path": "C:\\Music\\Playlists\\One.m3u8", "name": "Old"},
+                    "phone": {"path": "/storage/emulated/0/Music/Playlists/One.m3u8", "name": "Old"},
+                },
+            },
+            {
+                "id": "auto-stale",
+                "name": "Stale",
+                "source": "auto",
+                "confidence": 0.4,
+                "matched_by": "content",
+                "master": None,
+                "enabled": True,
+                "refs": {
+                    "pc": {"path": "C:\\Music\\Playlists\\Stale.m3u8", "name": "Stale"},
+                    "phone": {"path": "/storage/emulated/0/Music/Playlists/Stale.m3u8", "name": "Stale"},
+                },
+            },
+        ],
+    )
+    await store.load()
+
+    merged = await store.merge_auto(
+        [
+            detected(
+                "auto-1",
+                "C:\\Music\\Playlists\\One.m3u8",
+                "/storage/emulated/0/Music/Playlists/One.m3u8",
+                name="New",
+                confidence=0.99,
+            )
+        ]
+    )
+
+    assert [pair.id for pair in merged.pairs] == ["auto-1"]
+    assert merged.pairs[0].name == "New"
+    assert merged.pairs[0].confidence == pytest.approx(0.99)
+
+
+async def test_partial_merge_keeps_stale_auto_pairs(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+    await store.merge_auto(
+        [
+            detected("auto-1", "C:\\Music\\Playlists\\One.m3u8", "/storage/emulated/0/Music/Playlists/One.m3u8"),
+            detected("auto-2", "C:\\Music\\Playlists\\Two.m3u8", "/storage/emulated/0/Music/Playlists/Two.m3u8"),
+        ]
+    )
+
+    merged = await store.merge_auto(
+        [detected("auto-1", "C:\\Music\\Playlists\\One.m3u8", "/storage/emulated/0/Music/Playlists/One.m3u8")],
+        complete=False,
+    )
+
+    assert [pair.id for pair in merged.pairs] == ["auto-1", "auto-2"]
+
+
+async def test_set_master_marks_the_pair_as_manual(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+    await store.merge_auto(
+        [detected("auto-1", "C:\\Music\\Playlists\\One.m3u8", "/storage/emulated/0/Music/Playlists/One.m3u8")]
+    )
+
+    updated = await store.set_master("auto-1", "pc")
+
+    pair = updated.pairs[0]
+    assert pair.master == "pc"
+    assert pair.source is PlaylistPairSource.MANUAL
+    assert pair.matched_by.value == "manual"
+    assert pair.confidence is None
+
+
+async def test_set_master_requires_the_device_reference(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+    await store.merge_auto([detected("auto-1", "C:\\Music\\Playlists\\One.m3u8", None)])
+
+    with pytest.raises(ConfigValidationError):
+        await store.set_master("auto-1", "phone")
+
+
+async def test_unknown_pair_id_is_rejected(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+    with pytest.raises(ConfigValidationError):
+        await store.set_master("missing", None)
+
+
+async def test_detected_manual_pairs_are_rejected(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+    manual = PlaylistPairConfig.model_validate(
+        manual_pair("m", "C:\\Music\\A.m3u8", "/storage/emulated/0/Music/A.m3u8")
+    )
+    with pytest.raises(ConfigValidationError):
+        await store.merge_auto([manual])

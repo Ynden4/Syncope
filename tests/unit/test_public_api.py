@@ -5,6 +5,7 @@ import importlib
 import pytest
 
 PACKAGES = [
+    "syncope.config",
     "syncope.domain",
     "syncope.domain.tracks",
     "syncope.domain.playlists",
