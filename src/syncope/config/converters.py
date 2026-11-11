@@ -1,5 +1,6 @@
 """Conversions from configuration models to domain and runtime values (ADR-0025)."""
 
+import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,6 +68,26 @@ class AdbOptions:
     read_timeout: float
     write_timeout: float
     max_connections: int
+
+
+@dataclass(frozen=True, slots=True)
+class LoggingOptions:
+    """Logging runtime options with a resolved optional file path."""
+
+    level: int
+    file: Path | None
+    max_bytes: int
+    backup_count: int
+    console: bool
+
+
+_LOG_LEVELS: dict[str, int] = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
 
 
 def _resolve_path(raw: str, base_dir: Path) -> Path:
@@ -141,6 +162,26 @@ def adb_options(config: AppConfig) -> AdbOptions:
         read_timeout=adb.read_timeout_seconds,
         write_timeout=adb.write_timeout_seconds,
         max_connections=adb.max_connections,
+    )
+
+
+def logging_options(config: AppConfig, base_dir: Path) -> LoggingOptions:
+    """Build logging options; `logging.file` is resolved against an absolute `base_dir`."""
+    base = Path(base_dir).expanduser()
+    if not base.is_absolute():
+        raise ConfigValidationError("logging base_dir must be absolute")
+    base = base.resolve(strict=False)
+    logging_config = config.logging
+    level = _LOG_LEVELS.get(logging_config.level.value)
+    if level is None:
+        raise ConfigValidationError(f"unsupported logging level {logging_config.level.value!r}")
+    file = None if logging_config.file is None else _resolve_path(logging_config.file, base)
+    return LoggingOptions(
+        level=level,
+        file=file,
+        max_bytes=logging_config.max_bytes,
+        backup_count=logging_config.backup_count,
+        console=logging_config.console,
     )
 
 
@@ -291,6 +332,7 @@ __all__ = [
     "ConfigFiles",
     "DatabaseOptions",
     "HashingPolicy",
+    "LoggingOptions",
     "RuntimePaths",
     "adb_options",
     "apply_env_overrides",
@@ -299,6 +341,7 @@ __all__ = [
     "domain_devices",
     "enabled_matching_rules",
     "hashing_policy",
+    "logging_options",
     "resolved_database_url",
     "runtime_paths",
     "sync_topology",
