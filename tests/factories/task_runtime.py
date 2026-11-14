@@ -30,12 +30,15 @@ def write_config(directory: Path, *, enabled: bool = True, roots: tuple[Path, ..
     directory.mkdir(parents=True, exist_ok=True)
     roots = roots or (directory / "Music",)
     kind = infer_device_kind(str(roots[0])).value
+    device: dict[str, object] = {"id": "pc", "kind": kind, "name": "PC", "enabled": enabled}
+    if kind == "android":
+        device["serial"] = "test-serial"
     config = {
         "schema_version": 1,
         "database": {"url": "sqlite+aiosqlite:///journal.sqlite3"},
         "logging": {"file": None, "console": False},
         "files": {"directory_pairs": "directory_pairs.yaml", "playlist_pairs": "absent-playlists.yaml"},
-        "devices": {"master": "pc", "items": [{"id": "pc", "kind": kind, "name": "PC", "enabled": enabled}]},
+        "devices": {"master": "pc", "items": [device]},
     }
     path = directory / "config.yaml"
     path.write_text(json.dumps(config), encoding="utf-8")
