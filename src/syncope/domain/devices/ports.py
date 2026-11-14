@@ -21,7 +21,7 @@ class BaseDevice(ABC):
     declares whole UTC seconds for both observations and writes. No-overwrite
     is mandatory on every platform. The Android sync transport accepts remote
     paths up to 1024 bytes; longer direct operations are rejected before any
-    mutation. A failed or cancelled remote mutation may
+    mutation. A failed or canceled remote mutation may
     still have produced a side effect; callers re-observe targeted paths instead
     of assuming that the file is absent or unchanged.
     """

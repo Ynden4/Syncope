@@ -8,6 +8,7 @@ from alembic.config import Config
 
 ROOT = Path(__file__).resolve().parents[3]
 CATALOG_TABLES = {"tracks", "track_locations", "playlists", "playlist_entries"}
+TASK_TABLES = {"task_journal", "task_journal_events"}
 
 
 def _config(database: Path) -> Config:
@@ -69,3 +70,51 @@ def test_alembic_database_url_environment(tmp_path: Path, monkeypatch) -> None:
     command.upgrade(config, "head")
 
     assert _tables(database) >= CATALOG_TABLES
+
+
+def test_task_slice_upgrade_downgrade_preserves_catalog(tmp_path: Path) -> None:
+    from factories.task_runtime import migrate
+
+    database = tmp_path / "upgrade.sqlite3"
+    config = migrate(database, "0001")
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO tracks (track_id, filename, filename_fold, duration, meta_hash) VALUES (?, ?, ?, ?, ?)",
+            ("original-track", "song.mp3", "song.mp3", 120, "original-hash"),
+        )
+        connection.execute(
+            "INSERT INTO playlists (playlist_id, name, name_fold, filename, relative_path, "
+            "device_id, raw_path, location_key, format) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "original-playlist",
+                "Original",
+                "original",
+                "original.m3u8",
+                "original.m3u8",
+                "pc",
+                r"C:\Music\original.m3u8",
+                "original-key",
+                "m3u8",
+            ),
+        )
+        connection.execute(
+            "INSERT INTO playlist_entries (playlist_id, position, track_id) VALUES (1, 0, ?)", ("original-track",)
+        )
+    command.upgrade(config, "head")
+    assert _tables(database) >= CATALOG_TABLES | TASK_TABLES
+    command.check(config)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT track_id, meta_hash FROM tracks").fetchall() == [
+            ("original-track", "original-hash")
+        ]
+        assert connection.execute("SELECT playlist_id, name FROM playlists").fetchall() == [
+            ("original-playlist", "Original")
+        ]
+        assert connection.execute("SELECT track_id FROM playlist_entries").fetchall() == [("original-track",)]
+    command.downgrade(config, "0001")
+    assert not (_tables(database) & TASK_TABLES)
+    assert _tables(database) >= CATALOG_TABLES
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT track_id FROM tracks").fetchall() == [("original-track",)]
+        assert connection.execute("SELECT playlist_id FROM playlists").fetchall() == [("original-playlist",)]
+        assert connection.execute("SELECT track_id FROM playlist_entries").fetchall() == [("original-track",)]

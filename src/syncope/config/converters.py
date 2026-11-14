@@ -11,7 +11,7 @@ from sqlalchemy.engine import make_url
 from syncope.config import defaults
 from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import validate_model
-from syncope.config.models import AppConfig, MatchRuleConfig
+from syncope.config.models import AppConfig, DeviceConfig, MatchRuleConfig
 from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, device_path, path_key
 from syncope.domain.sync.models import SyncTopology
@@ -197,6 +197,48 @@ def _containing_root(
     return max(matches, key=lambda item: len(device_path(kind, item[1]).parts))
 
 
+def build_domain_device(descriptor: DeviceConfig, directory_pairs: DirectoryPairsConfig) -> Device:
+    """Build one enabled domain device from its descriptor and the pair file.
+
+    Used both by `domain_devices` and by the read-only registry, which reports
+    a per-device configuration error instead of hiding every other device.
+    """
+    kind = DeviceKind(descriptor.kind)
+    roots = [(pair.slot, pair.paths[descriptor.id]) for pair in directory_pairs.pairs if descriptor.id in pair.paths]
+    if not roots:
+        raise ConfigValidationError(f"enabled {kind.value} device {descriptor.id!r} has no roots in directory_pairs")
+    target = directory_pairs.targets.root.get(descriptor.id)
+    if target is None:
+        raise ConfigValidationError(f"enabled {kind.value} device {descriptor.id!r} requires a directory target")
+    target_key = path_key(kind, target)
+    target_root = next(
+        ((slot, raw) for slot, raw in roots if path_key(kind, raw) == target_key),
+        None,
+    )
+    if target_root is None:
+        raise ConfigValidationError(f"{kind.value} directory target {target!r} must be one of the configured roots")
+
+    excluded: list[DeviceRoot] = []
+    for pair in directory_pairs.pairs:
+        for raw in pair.excluded.root.get(descriptor.id, ()):
+            containing = _containing_root(kind, raw, roots)
+            if containing is None:
+                raise ConfigValidationError(f"excluded {kind.value} path {raw!r} is not inside any configured root")
+            excluded.append(DeviceRoot(raw=raw, slot=containing[0]))
+
+    try:
+        return Device(
+            device_id=DeviceId(descriptor.id),
+            kind=kind,
+            roots=tuple(DeviceRoot(raw=raw, slot=slot) for slot, raw in roots),
+            target_root=DeviceRoot(raw=target_root[1], slot=target_root[0]),
+            excluded=tuple(excluded),
+            name=descriptor.name,
+        )
+    except DomainError as exc:
+        raise ConfigValidationError(f"invalid device layout: {exc}") from exc
+
+
 def domain_devices(config: AppConfig, directory_pairs: DirectoryPairsConfig) -> tuple[Device, ...]:
     """Build enabled domain devices from descriptors and directory pairs.
 
@@ -214,57 +256,9 @@ def domain_devices(config: AppConfig, directory_pairs: DirectoryPairsConfig) -> 
     if unknown:
         raise ConfigValidationError(f"directory_pairs references unknown device ids: {', '.join(sorted(unknown))}")
 
-    devices: list[Device] = []
-    try:
-        for descriptor in config.devices.items:
-            if not descriptor.enabled:
-                continue
-            kind = DeviceKind(descriptor.kind)
-            roots = [
-                (pair.slot, pair.paths[descriptor.id]) for pair in directory_pairs.pairs if descriptor.id in pair.paths
-            ]
-            if not roots:
-                raise ConfigValidationError(
-                    f"enabled {kind.value} device {descriptor.id!r} has no roots in directory_pairs"
-                )
-            target = directory_pairs.targets.root.get(descriptor.id)
-            if target is None:
-                raise ConfigValidationError(
-                    f"enabled {kind.value} device {descriptor.id!r} requires a directory target"
-                )
-            target_key = path_key(kind, target)
-            target_root = next(
-                ((slot, raw) for slot, raw in roots if path_key(kind, raw) == target_key),
-                None,
-            )
-            if target_root is None:
-                raise ConfigValidationError(
-                    f"{kind.value} directory target {target!r} must be one of the configured roots"
-                )
-
-            excluded: list[DeviceRoot] = []
-            for pair in directory_pairs.pairs:
-                for raw in pair.excluded.root.get(descriptor.id, ()):
-                    containing = _containing_root(kind, raw, roots)
-                    if containing is None:
-                        raise ConfigValidationError(
-                            f"excluded {kind.value} path {raw!r} is not inside any configured root"
-                        )
-                    excluded.append(DeviceRoot(raw=raw, slot=containing[0]))
-
-            devices.append(
-                Device(
-                    device_id=DeviceId(descriptor.id),
-                    kind=kind,
-                    roots=tuple(DeviceRoot(raw=raw, slot=slot) for slot, raw in roots),
-                    target_root=DeviceRoot(raw=target_root[1], slot=target_root[0]),
-                    excluded=tuple(excluded),
-                    name=descriptor.name,
-                )
-            )
-    except DomainError as exc:
-        raise ConfigValidationError(f"invalid device layout: {exc}") from exc
-    return tuple(devices)
+    return tuple(
+        build_domain_device(descriptor, directory_pairs) for descriptor in config.devices.items if descriptor.enabled
+    )
 
 
 def validate_playlist_pairs(config: AppConfig, playlist_pairs: PlaylistPairsConfig) -> None:
@@ -336,6 +330,7 @@ __all__ = [
     "RuntimePaths",
     "adb_options",
     "apply_env_overrides",
+    "build_domain_device",
     "config_files",
     "database_options",
     "domain_devices",

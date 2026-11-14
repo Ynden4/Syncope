@@ -1,6 +1,6 @@
 # ADR-0024: Database Schema and Query Semantics
 
-- **Status:** Accepted (implements [ADR-0004](0004-sqlite-aiosqlite-sqlalchemy2.md), [ADR-0018](0018-db-top-level-layer.md), [ADR-0020](0020-domain-safety-and-identity.md))
+- **Status:** Accepted (implements [ADR-0004](0004-sqlite-aiosqlite-sqlalchemy2.md), [ADR-0018](0018-db-top-level-layer.md), [ADR-0020](0020-domain-safety-and-identity.md)); amended by [ADR-0026](0026-application-tasks-device-slice.md) (task journal, application-owned ports and schema lifecycle)
 - **Date:** 2026-11-04
 - **Source:** persistence-layer implementation plan; domain contracts of ADR-0020
 
@@ -102,7 +102,10 @@ failure rolls back and raises `DatabaseTransactionError`. Exiting without a
 commit, with an exception, or with cancellation rolls back. Cleanup errors do
 not suppress the original error or cancellation. `find` uses
 `populate_existing=True` and explicit `selectinload`, so returned domain objects
-are detached and safe to use after the session closes.
+are detached and safe to use after the session closes. ADR-0026 adds `tasks` to
+the same UoW alongside tracks/playlists through application-owned journal ports;
+application does not import the SQL implementation. Task state and its event
+commit atomically in short transactions, never spanning transport I/O.
 
 ### SQLite and migrations
 
@@ -114,6 +117,10 @@ are detached and safe to use after the session closes.
   `SYNCOPE_DATABASE_URL` > `alembic.ini`.
 - Constraint names come from a shared `MetaData` naming convention so batch
   migrations remain stable.
+- ADR-0026 adds revision `0002` after `0001` for `task_journal` and
+  `task_journal_events`. Startup checks the shipped head but never creates or
+  migrates schema automatically. Explicit downgrade to `0001` removes journal
+  history only; existing track/playlist tables are unchanged.
 
 ### Dependencies and typing
 
@@ -145,8 +152,8 @@ instead. Protocol compatibility is checked statically in `db/_contracts.py`.
 - SQLite remains single-writer. WAL and busy timeout reduce, but do not remove,
   `database is locked` and `SQLITE_BUSY_SNAPSHOT`; UnitOfWork scopes should stay
   short.
-- The task journal is intentionally not part of this stage. The UnitOfWork is
-  the transaction boundary to which `application/tasks` will add atomic intent
-  records later. Links between identical tracks (`canonical_track_id` /
-  duplicate groups) are also deferred to matching/application with a separate
-  domain contract.
+- The task journal was deferred in the initial DB stage and is now added by
+  ADR-0026 for read-only device scans. It stores bounded summaries, not scan
+  entries, and supplies neither automatic retries nor mutation resumption.
+  Links between identical tracks (`canonical_track_id` / duplicate groups)
+  remain deferred to matching/application with a separate domain contract.

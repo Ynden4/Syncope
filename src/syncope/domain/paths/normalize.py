@@ -14,7 +14,7 @@ from syncope.domain.paths.models import CanonicalPath, DeviceLocation, RelativeP
 
 
 def _pure(kind: DeviceKind, raw: str) -> PurePath:
-    """Build a path of the flavour matching the device kind (Windows paths are case-insensitive)."""
+    """Build a path of the flavor matching the device kind (Windows paths are case-insensitive)."""
     return device_path(kind, raw)
 
 

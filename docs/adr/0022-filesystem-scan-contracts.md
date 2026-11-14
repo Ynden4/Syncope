@@ -1,6 +1,6 @@
 # ADR-0022: Filesystem scan contracts, progress and Win32 safety
 
-- **Status:** Accepted (amends 0008 and 0020; defines the implemented `infra/fs` transport; amended 2026-11-03)
+- **Status:** Accepted (amends 0008 and 0020; defines the implemented `infra/fs` transport; amended 2026-11-03); application lifecycle clarified by [ADR-0026](0026-application-tasks-device-slice.md)
 - **Date:** 2026-10-26
 - **Source:** `docs/базовая концепция.txt` (RU), §1, §4.3; implementation of `WindowsDevice`
 
@@ -89,7 +89,9 @@ so the port could be changed without a compatibility layer or data migration.
   mutations/probes, so a scan cannot observe a partial fallback target and a
   mutation waits for an observation. The lock does not coordinate separate
   processes or independent adapters; a device descriptor has one owning adapter
-  until the application lifecycle is introduced.
+  per active scan lease under ADR-0026. That slice also prevents overlapping
+  scans of one device in a manager and takes executor ownership per database;
+  neither mechanism coordinates independent applications using other databases.
 - Fallback publication without hard links can expose a partial final target to
   another process; the adapter lock only serializes its own operations.
 - Adversarial Windows check (2026-11-03): this build allowed renaming a
@@ -101,6 +103,12 @@ so the port could be changed without a compatibility layer or data migration.
   integration test is marked xfail and documents the current limitation.
 
 ## Consequences
+
+ADR-0026 consumes `full_scan` without music filtering or catalog writes. The
+application's lightweight progress callback only updates a latest-value buffer;
+presenter failures are isolated outside the transport callback. Task success is
+decided after `ScanResult` returns, independently of completeness and callback
+phase. No Windows containment/mutation guarantee is strengthened by this use case.
 
 **Benefits:**
 

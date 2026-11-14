@@ -1,0 +1,146 @@
+"""Composition root and lifecycle for the CLI (ADR-0026).
+
+Order: load frozen config/options → logging → Database + schema check → for
+execution only: OS lock + recovery → registry/factories/manager → command →
+shutdown workers → release the lock → close Database and logging.
+
+Read-only commands never acquire the executor lock and never run recovery, so
+they can observe a live task owned by another process.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from syncope.application.devices.ports import (
+    DeviceRegistryProtocol,
+    DeviceTransportProviderProtocol,
+    TransportLeaseProtocol,
+)
+from syncope.application.devices.service import DeviceCatalogService
+from syncope.application.dto.devices import DeviceEntry
+from syncope.application.errors import DeviceNotRunnableError, ExecutorBusyError, UnknownDeviceError
+from syncope.application.tasks.manager import TaskManager
+from syncope.bootstrap.registry import YamlDeviceRegistry
+from syncope.bootstrap.transports import ConfigTransportProvider
+from syncope.config import (
+    ConfigStore,
+    DatabaseOptions,
+    database_options,
+    default_config_path,
+    load_directory_pairs,
+    logging_options,
+)
+from syncope.config.errors import ConfigValidationError
+from syncope.config.loader import infer_base_dir
+from syncope.db import Database, verify_schema
+from syncope.domain.devices.models import DeviceId
+from syncope.infra.proc.ownership import FileExecutorOwnership, InProcessExecutorOwnership, lock_path_for_url
+from syncope.logging import LoggingRuntime, start_logging
+
+
+class _EmptyRegistry(DeviceRegistryProtocol):
+    """Registry placeholder for history commands that do not need YAML devices."""
+
+    def list(self) -> tuple[DeviceEntry, ...]:
+        return ()
+
+    def get(self, device_id: DeviceId) -> DeviceEntry:
+        raise UnknownDeviceError(f"unknown device id: {device_id.value!r}")
+
+
+class _NoTransports(DeviceTransportProviderProtocol):
+    """Transport placeholder for history commands."""
+
+    def unavailable_reason(self, entry: DeviceEntry) -> str | None:
+        return "transports are unavailable for read-only history commands"
+
+    async def acquire(self, entry: DeviceEntry) -> TransportLeaseProtocol:
+        raise DeviceNotRunnableError("transports are unavailable for read-only history commands")
+
+
+@dataclass(slots=True)
+class CliRuntime:
+    """Everything a CLI command needs, with an explicit shutdown order."""
+
+    manager: TaskManager
+    catalog: DeviceCatalogService
+    database: Database
+    base_dir: Path
+    config_path: Path
+
+
+@asynccontextmanager
+async def open_runtime(
+    *,
+    execute: bool = False,
+    with_devices: bool = True,
+    config_path: str | None = None,
+    env: Mapping[str, str] | None = None,
+    transports: DeviceTransportProviderProtocol | None = None,
+) -> AsyncIterator[CliRuntime]:
+    """Open the runtime; `execute=True` acquires the lock and runs recovery."""
+    source_root = Path(__file__).resolve().parents[3]
+    path = Path(config_path) if config_path is not None else default_config_path(env, base_dir=source_root)
+    store = ConfigStore(path, env=env)
+    await store.load()
+    runtime_config = store.runtime
+    # `infer_base_dir` keeps relative paths independent of an arbitrary CWD.
+    base_dir = infer_base_dir(store.path)
+    db_options: DatabaseOptions = database_options(runtime_config, base_dir)
+
+    logging_runtime: LoggingRuntime = await start_logging(logging_options(runtime_config, base_dir))
+    ownership: FileExecutorOwnership | InProcessExecutorOwnership | None = None
+    database: Database | None = None
+    manager: TaskManager | None = None
+    try:
+        database = Database(
+            db_options.url,
+            regex_timeout=db_options.regex_timeout,
+            busy_timeout=db_options.busy_timeout,
+            echo=db_options.echo,
+        )
+        await verify_schema(database)
+        if with_devices:
+            files = store.config_files()
+            pairs = load_directory_pairs(files.directory_pairs, base_dir=base_dir)
+            registry: DeviceRegistryProtocol = YamlDeviceRegistry(runtime_config, pairs)
+            provider = transports if transports is not None else ConfigTransportProvider()
+        else:
+            registry = _EmptyRegistry()
+            provider = transports if transports is not None else _NoTransports()
+        manager = TaskManager(database.unit_of_work, registry, provider)
+        if execute:
+            lock_path = lock_path_for_url(db_options.url)
+            if lock_path is None:
+                raise ConfigValidationError("scan execution requires an ordinary file-backed SQLite database URL")
+            ownership = FileExecutorOwnership(lock_path) if lock_path is not None else InProcessExecutorOwnership()
+            try:
+                ownership.acquire()
+                await manager.recover()
+            except ExecutorBusyError:
+                ownership.release()
+                raise
+            except BaseException:
+                ownership.release()
+                raise
+        catalog = DeviceCatalogService(registry, provider, database.unit_of_work)
+        yield CliRuntime(
+            manager=manager,
+            catalog=catalog,
+            database=database,
+            base_dir=base_dir,
+            config_path=store.path,
+        )
+    finally:
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(logging_runtime.aclose)
+            if database is not None:
+                cleanup.push_async_callback(database.close)
+            if ownership is not None:
+                cleanup.callback(ownership.release)
+            if manager is not None:
+                cleanup.push_async_callback(manager.shutdown)

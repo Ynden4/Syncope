@@ -1,0 +1,108 @@
+"""Journal ports consumed by the task manager (ADR-0026).
+
+The SQL implementation lives in `syncope.db` and depends on these contracts,
+not the other way round. No ORM or application types are added to the domain
+for the sake of the pre-existing track/playlist unit of work.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime
+from typing import Protocol, Self
+
+from syncope.application.dto.tasks import (
+    TaskCursor,
+    TaskEvent,
+    TaskEventDraft,
+    TaskId,
+    TaskPage,
+    TaskProgress,
+    TaskRecord,
+    TaskState,
+)
+from syncope.domain.devices.models import DeviceId
+
+
+class TaskJournalProtocol(Protocol):
+    """Durable task journal. Repositories never commit; the unit of work does."""
+
+    async def create(self, record: TaskRecord, event: TaskEventDraft) -> None:
+        """Insert a `pending` record and its creation event in one transaction."""
+        ...
+
+    async def get(self, task_id: TaskId) -> TaskRecord:
+        """Read one record; raises `TaskNotFoundError`."""
+        ...
+
+    async def list_page(
+        self,
+        *,
+        state: TaskState | None,
+        limit: int,
+        cursor: TaskCursor | None,
+        device_id: DeviceId | None = None,
+    ) -> TaskPage:
+        """Newest-first deterministic pagination with a task-id tie-break."""
+        ...
+
+    async def transition(
+        self,
+        record: TaskRecord,
+        *,
+        expected_state: TaskState,
+        expected_version: int,
+        event: TaskEventDraft,
+    ) -> None:
+        """Conditionally replace a record and append its event atomically.
+
+        Raises `TaskVersionConflictError` when state/version no longer match.
+        The record carries the final progress, so the terminal flush is part
+        of the same transaction as the state change.
+        """
+        ...
+
+    async def write_progress(self, task_id: TaskId, progress: TaskProgress, now: datetime) -> bool:
+        """Store intermediate progress only while the task is running."""
+        ...
+
+    async def append_event(self, task_id: TaskId, event: TaskEventDraft) -> bool:
+        """Append a standalone event (e.g. a cancellation request)."""
+        ...
+
+    async def list_unfinished(self) -> tuple[TaskRecord, ...]:
+        """All `pending`/`running` records, oldest first."""
+        ...
+
+    async def list_events(
+        self,
+        task_id: TaskId,
+        *,
+        limit: int,
+        after_sequence: int = 0,
+    ) -> tuple[TaskEvent, ...]:
+        """Ordered durable events of one task."""
+        ...
+
+    async def latest_for_device(self, device_id: DeviceId) -> TaskRecord | None:
+        """Newest scan task of a device, or `None`. No link to the current registry."""
+        ...
+
+
+class TaskUnitOfWorkProtocol(Protocol):
+    """One short transaction; external I/O never happens inside it."""
+
+    tasks: TaskJournalProtocol
+
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(self, exc_type: object, exc: object, traceback: object) -> None: ...
+
+    async def commit(self) -> None: ...
+
+    async def rollback(self) -> None: ...
+
+
+type TaskUnitOfWorkFactory = Callable[[], TaskUnitOfWorkProtocol]
+type Clock = Callable[[], datetime]
+type TaskIdFactory = Callable[[], TaskId]

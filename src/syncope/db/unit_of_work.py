@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -11,16 +11,21 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from syncope.db.errors import DatabaseTransactionError, UnitOfWorkStateError
 from syncope.db.repositories.playlists import SqlPlaylistRepository
 from syncope.db.repositories.protocols import LocationResolverProtocol, RegexExecutorProtocol
+from syncope.db.repositories.tasks import SqlTaskJournalRepository
 from syncope.db.repositories.tracks import SqlTrackRepository
 from syncope.domain.playlists.protocols import PlaylistRepositoryProtocol
 from syncope.domain.tracks.protocols import TrackRepositoryProtocol
 
+if TYPE_CHECKING:
+    from syncope.application.tasks.ports import TaskJournalProtocol
+
 
 class SqlUnitOfWork:
-    """One transaction shared by both repositories; commit is always explicit."""
+    """One transaction shared by all repositories; commit is always explicit."""
 
     tracks: TrackRepositoryProtocol
     playlists: PlaylistRepositoryProtocol
+    tasks: TaskJournalProtocol
 
     def __init__(
         self,
@@ -48,6 +53,7 @@ class SqlUnitOfWork:
                 regex_executor=self._regex_executor,
             )
             self.playlists = SqlPlaylistRepository(session, regex_executor=self._regex_executor)
+            self.tasks = SqlTaskJournalRepository(session)
         except BaseException:
             self._session = None
             with contextlib.suppress(BaseException):

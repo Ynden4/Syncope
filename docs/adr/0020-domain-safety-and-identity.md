@@ -1,6 +1,6 @@
 # ADR-0020: Domain Identity, Path Safety and Explicit Operation Coverage
 
-- **Status:** Accepted (amends 0006–0011 and clarifies 0018; amended 2026-11-03)
+- **Status:** Accepted (amends 0006–0011 and clarifies 0018; amended 2026-11-03); implementation boundaries clarified by [ADR-0026](0026-application-tasks-device-slice.md)
 - **Date:** 2026-10-22
 
 ## Context
@@ -29,7 +29,9 @@ These contracts must be corrected before persistence and file executors exist.
   Nested roots remain legal; longest-root resolution applies.
 - Lexical validation is not a filesystem security boundary. File adapters must
   enforce resolved containment, reject symlinks/junctions and guard against
-  replacement races at execution. No current adapter implements physical I/O.
+  replacement races at execution. Physical transports are implemented under
+  ADR-0022/0023, with their documented platform/race limitations; the read-only
+  ADR-0026 slice does not strengthen their mutation guarantees.
 - Snapshots record platform, explicit roots/requested locations, exclusions and
   completeness (false by default). Comparison requires complete, equal coverage.
   Missing requested files remain in LOCATIONS scope. Duplicate platform-equivalent
@@ -54,8 +56,10 @@ These contracts must be corrected before persistence and file executors exist.
   in an isolated worker. Syntax validation alone does not prevent ReDoS.
 - Repository mutations share a caller-owned UnitOfWork and never commit alone.
   Track removal is idempotent soft deletion. Persist task intent atomically before
-  external I/O. Concrete repositories, transaction handling and task journal are
-  future implementation work, not guarantees supplied by these protocols alone.
+  external I/O. Concrete persistence/UoW is implemented under ADR-0024; ADR-0026
+  adds scan task intent/state/events before transport I/O. Mutation journaling
+  and resumable execution remain future work, not guarantees of these protocols
+  or of the read-only task journal.
 - Runtime uses the locked SQLAlchemy 2.1.4 dependency; references to 2.0 describe
   the original API baseline, not the currently installed version.
 
@@ -95,8 +99,8 @@ These contracts must be corrected before persistence and file executors exist.
 
 ## Consequences
 
-These intentionally breaking domain API changes need no database migration yet:
-there are no implemented persistence models. Callers must pass playlist scope,
+At the original domain change these breaking APIs needed no database migration;
+persistence now exists under ADR-0024/0026. Callers must pass playlist scope,
 snapshot coverage and file preconditions explicitly. Tests cover regressions and
 CI runs lint/format/type/test checks on Windows and Linux. Hardware, filesystem
 race protection, regex deadlines and transaction atomicity require integration

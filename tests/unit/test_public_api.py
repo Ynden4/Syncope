@@ -5,6 +5,11 @@ import importlib
 import pytest
 
 PACKAGES = [
+    "syncope.application.dto",
+    "syncope.application.tasks",
+    "syncope.application.devices",
+    "syncope.bootstrap",
+    "syncope.infra.proc",
     "syncope.config",
     "syncope.logging",
     "syncope.domain",

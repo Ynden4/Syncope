@@ -1,6 +1,6 @@
 # ADR-0025: Configuration Schema, Pair Files and Atomic Updates
 
-- **Status:** Accepted (implements [ADR-0005](0005-yaml-config-source-of-truth.md); clarifies [ADR-0009](0009-configurable-match-pipeline.md), [ADR-0010](0010-sync-topology-file-structure.md))
+- **Status:** Accepted (implements [ADR-0005](0005-yaml-config-source-of-truth.md); clarifies [ADR-0009](0009-configurable-match-pipeline.md), [ADR-0010](0010-sync-topology-file-structure.md)); clarified by [ADR-0026](0026-application-tasks-device-slice.md) (frozen read-only registry and command-specific loading)
 - **Date:** 2026-11-08
 - **Source:** configuration-layer implementation plan; `docs/блокнот идей.txt` §1–2, §8
 
@@ -79,6 +79,11 @@ pairs:
 - `domain_devices(config, directory_pairs)` builds enabled domain `Device`
   objects: roots from all pair paths, `target_root` from `targets`,
   `excluded` from `excluded`, then runs the domain `Device` invariants.
+- ADR-0026 reuses the per-device `build_domain_device` conversion for a frozen
+  read-only registry, retaining disabled descriptors and per-device layout
+  errors for display. Registry browsing does not create transports; scan
+  validates the selected descriptor before task creation. YAML remains the
+  source of truth, not a new device table in SQLite.
 
 `config/playlist_pairs.yaml` is auto-populated by `application/playlists`:
 
@@ -163,6 +168,13 @@ write; their exceptions are logged and do not roll back the file, while
 `asyncio.CancelledError` propagates. There is no file watcher: manual edits are
 picked up by `reload()` or a restart.
 
+The ADR-0026 CLI takes one frozen runtime snapshot at startup and does not call
+`reload()` during a scan. History skips directory/playlist pair files and
+transport construction, while registry/scan commands use directory pairs only.
+Command independence from unrelated main-config/secret validation remains an
+acceptance item recorded in ADR-0026; config-store write/subscriber APIs do not
+imply CLI CRUD or hot reload.
+
 ### Secrets and environment
 
 Secrets live only in `.env` and the process environment (environment wins).
@@ -215,12 +227,13 @@ working files. `.env.example` lists secret names without values.
   a device-id master maps to its platform's topology, so per-device topologies
   remain a future domain change.
 - Directory pairs are manual; automatic directory pairing is not planned.
-- Plugin sections, reports, the task journal and file-structure templates are
-  added later; `extra="forbid"` intentionally rejects them until then.
+- Plugin/report configuration and file-structure templates remain deferred;
+  `extra="forbid"` rejects unsupported sections. The task journal now lives in
+  SQLite under ADR-0026 and does not add a YAML configuration section.
 - `merge_auto` removes stale auto pairs only for a complete detected set;
   partial scans must pass `complete=False`, otherwise temporarily missing
   playlists could look removed.
-- The SQLite path and relative-path rules assume a stable project base
-  directory; launching from another directory without `base_dir` changes
-  resolution.
+- SQLite and relative paths use the configured/inferred stable base directory,
+  not arbitrary process cwd. ADR-0026 bootstrap reuses these rules; SQLite
+  `file:` URI executor ownership remains a separate limitation of that slice.
 - `python-dotenv` is a new runtime dependency.

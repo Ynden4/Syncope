@@ -5,8 +5,10 @@ from syncope.db.repositories import (
     DeviceLocationResolver,
     LocationResolverProtocol,
     SqlPlaylistRepository,
+    SqlTaskJournalRepository,
     SqlTrackRepository,
 )
+from syncope.db.schema import SchemaMismatchError, verify_schema
 from syncope.db.unit_of_work import SqlUnitOfWork
 
 __all__ = [
@@ -14,7 +16,10 @@ __all__ = [
     "Database",
     "DeviceLocationResolver",
     "LocationResolverProtocol",
+    "SchemaMismatchError",
     "SqlPlaylistRepository",
+    "SqlTaskJournalRepository",
     "SqlTrackRepository",
     "SqlUnitOfWork",
+    "verify_schema",
 ]

@@ -1,6 +1,6 @@
 # ADR-0005: config.yaml — Single Source of Truth (YAML Engine)
 
-- **Status:** Accepted
+- **Status:** Accepted; implemented by [ADR-0025](0025-config-schema-and-atomic-updates.md), clarified by [ADR-0026](0026-application-tasks-device-slice.md) (frozen device registry)
 - **Date:** 2026-10-10
 - **Source:** `docs/базовая концепция.txt` (RU), §3 (configuration subsystem)
 
@@ -18,7 +18,12 @@ The key paradigm of the project is hyper-configurability: the behavior of every 
   - **hashing** — chunk size for hashing (in KB or the whole file), `concurrent_cache_workers`;
   - **matching** — a dynamic list of rules with priorities, weights and `enabled: true/false`;
   - **file_structure** — target placement mode: `flat` / `preserve_tree` (later: tag-based templates);
-  - **devices** — master device (`windows` / `android`), local folder paths, phone mount points.
+  - **devices** — arbitrary descriptors in `devices.items`; master is a device ID or `bidirectional`. Manual directory roots/mappings live in `directory_pairs.yaml` (ADR-0025).
+
+The current CLI slice (ADR-0026) builds a read-only registry from one frozen
+runtime snapshot, including disabled devices. No CRUD, settings UI or hot reload
+is delivered by this slice. SQLite stores task context/history, never a second
+authoritative device registry; YAML edits affect the next launch.
 
 ## Consequences
 

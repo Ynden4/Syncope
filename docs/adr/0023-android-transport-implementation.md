@@ -1,6 +1,6 @@
 # ADR-0023: Android device transport implementation and setup boundary
 
-- **Status:** Accepted (amends [0008](0008-basedevice-adb-cache-pool.md), [0020](0020-domain-safety-and-identity.md), [0021](0021-android-transport-async-adbutils.md) and [0022](0022-filesystem-scan-contracts.md); amended 2026-11-03)
+- **Status:** Accepted (amends [0008](0008-basedevice-adb-cache-pool.md), [0020](0020-domain-safety-and-identity.md), [0021](0021-android-transport-async-adbutils.md) and [0022](0022-filesystem-scan-contracts.md); amended 2026-11-03); application lifecycle clarified by [ADR-0026](0026-application-tasks-device-slice.md)
 - **Date:** 2026-10-29
 - **Source:** implementation of `infra/adb` and the reusable Windows local backend
 
@@ -129,6 +129,13 @@ connectivity setup path.
   scans, targeted observations, mutations and probes.
 
 ## Consequences
+
+ADR-0026 lazily constructs one Android transport lease for an allowed read-only
+scan using frozen device/ADB options. Registry/history commands do no ADB I/O
+and make no online/offline claim. A returned incomplete library scan is recorded
+as `succeeded` with `complete=false` (CLI partial exit code), not failed or proof
+of deletion. This does not remove the incomplete-listing or TOCTOU restrictions,
+invoke setup automatically, or add music ingestion/file mutations.
 
 **Benefits:**
 

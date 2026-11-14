@@ -1,6 +1,6 @@
 # ADR-0001: Headless Core with an Isolated Telegram UI
 
-- **Status:** Accepted
+- **Status:** Accepted; clarified by [ADR-0026](0026-application-tasks-device-slice.md) (foreground CLI first, Telegram deferred)
 - **Date:** 2026-10-10
 - **Source:** `docs/базовая концепция.txt` (RU), §1 (key paradigms), §6 (user interface)
 
@@ -18,6 +18,14 @@ Syncope is a local service, and controlling it from a phone is convenient. At th
   - **Settings UI:** visual editing of `config.yaml` parameters without manual file editing.
   - **Task Progress:** indication of background processes (scanning, caching over ADB, sync progress).
 - UI layer: `ui/telegram/{dialogs,keyboards,middlewares,presenters}` + DTOs for presentation.
+
+### Current delivery boundary (ADR-0026)
+
+The first implemented interface is a thin foreground CLI for device registry,
+read-only scans and durable task history. Application services remain independent
+of both CLI and Telegram. The bot, settings UI and background service control
+remain future interfaces: durable history does not mean execution survives CLI
+exit. Cancellation is Ctrl+C or the owner application's API, not remote IPC.
 
 ## Consequences
 

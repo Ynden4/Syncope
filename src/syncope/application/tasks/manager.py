@@ -1,0 +1,626 @@
+"""Foreground-friendly task manager: submit, progress, cancellation, recovery (ADR-0026).
+
+The manager owns asyncio workers but no global single-task variable and no OS
+lock: ownership is acquired by the composition root and execution limits are
+replaceable. Terminal state is decided by the application after the transport
+returns or raises, never by a terminal `ScanProgress` callback.
+
+Every journal write of one task is serialized by a per-task lock, so a state
+change and its event always land in one short transaction with a monotonic
+event sequence. External transport I/O never runs inside a database
+transaction, and no `AsyncSession` is shared between concurrent tasks.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import time
+import uuid
+from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from typing import Any
+
+from syncope.application.devices.ports import (
+    DeviceRegistryProtocol,
+    DeviceTransportProviderProtocol,
+    TransportLeaseProtocol,
+)
+from syncope.application.dto.devices import DeviceEntry
+from syncope.application.dto.tasks import (
+    TaskContext,
+    TaskCursor,
+    TaskError,
+    TaskEvent,
+    TaskEventDraft,
+    TaskEventType,
+    TaskId,
+    TaskKind,
+    TaskPage,
+    TaskProgress,
+    TaskRecord,
+    TaskState,
+    bounded_text,
+)
+from syncope.application.errors import (
+    DeviceBusyError,
+    DeviceDisabledError,
+    DeviceNotRunnableError,
+    ExecutorStateError,
+    TaskJournalError,
+)
+from syncope.application.tasks.diagnostics import (
+    build_summary,
+    journal_error,
+    scan_error,
+    transport_error,
+)
+from syncope.application.tasks.ports import (
+    Clock,
+    TaskIdFactory,
+    TaskJournalProtocol,
+    TaskUnitOfWorkFactory,
+)
+from syncope.application.tasks.recovery import recover_unfinished
+from syncope.domain.devices.models import DeviceId
+from syncope.domain.devices.scan import ScanProgress, ScanResult
+
+logger = logging.getLogger(__name__)
+
+type ProgressPresenter = Callable[[TaskProgress], Awaitable[None]]
+
+
+class _TransportAcquisitionError(Exception):
+    """Internal marker separating connection failures from scan failures."""
+
+    def __init__(self, original: Exception) -> None:
+        super().__init__(str(original))
+        self.original = original
+
+
+@dataclass(frozen=True, slots=True)
+class TaskOutcome:
+    """Result of one task.
+
+    `result` carries the full entry list and is available only to the caller
+    that awaited the execution in this process; it is never journaled.
+    """
+
+    record: TaskRecord
+    result: ScanResult | None = None
+
+
+@dataclass(slots=True)
+class _Execution:
+    """Runtime state of one submitted task."""
+
+    entry: DeviceEntry
+    record: TaskRecord
+    done: asyncio.Future[TaskOutcome]
+    write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    journal_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+    presenter_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+    task: asyncio.Task[None] | None = None
+    latest: TaskProgress = field(default_factory=TaskProgress)
+    presenter: ProgressPresenter | None = None
+    cancel_requested: bool = False
+    finalizing: bool = False
+    journal_failure: TaskJournalError | None = None
+
+    def stopping(self) -> bool:
+        """Read the stop flag again after an asynchronous write or wait."""
+        return self.finalizing
+
+
+class TaskManager:
+    """Application service for device scans and the durable task journal."""
+
+    def __init__(
+        self,
+        uow_factory: TaskUnitOfWorkFactory,
+        registry: DeviceRegistryProtocol,
+        transports: DeviceTransportProviderProtocol,
+        *,
+        clock: Clock = lambda: datetime.now(UTC),
+        id_factory: TaskIdFactory | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
+        progress_interval: float = 1.0,
+        cleanup_timeout: float = 10.0,
+        max_concurrent: int | None = None,
+    ) -> None:
+        if progress_interval <= 0:
+            raise ValueError("progress_interval must be positive")
+        if cleanup_timeout <= 0:
+            raise ValueError("cleanup_timeout must be positive")
+        if max_concurrent is not None and (type(max_concurrent) is not int or max_concurrent <= 0):
+            raise ValueError("max_concurrent must be a positive integer")
+        self._uow_factory = uow_factory
+        self._registry = registry
+        self._transports = transports
+        self._clock = clock
+        self._monotonic = monotonic
+        self._progress_interval = progress_interval
+        self._cleanup_timeout = cleanup_timeout
+        self._id_factory = id_factory or (lambda: TaskId(uuid.uuid4().hex))
+        self._limiter = asyncio.Semaphore(max_concurrent) if max_concurrent is not None else None
+        self._executions: dict[TaskId, _Execution] = {}
+        self._submission_lock = asyncio.Lock()
+        self._closing = False
+
+    # ------------------------------------------------------------------ reads
+
+    async def recover(self) -> tuple[TaskRecord, ...]:
+        """Interrupt leftover unfinished tasks once, after ownership was acquired."""
+        return await recover_unfinished(self._uow_factory, self._clock)
+
+    async def get(self, task_id: TaskId) -> TaskRecord:
+        """Current durable state; works for tasks owned by other processes too."""
+        async with self._uow_factory() as uow:
+            return await uow.tasks.get(task_id)
+
+    async def list_tasks(
+        self,
+        *,
+        state: TaskState | None = None,
+        limit: int = 50,
+        cursor: TaskCursor | None = None,
+        device_id: DeviceId | None = None,
+    ) -> TaskPage:
+        """Newest-first history with deterministic pagination."""
+        async with self._uow_factory() as uow:
+            return await uow.tasks.list_page(state=state, limit=limit, cursor=cursor, device_id=device_id)
+
+    async def journal(self, task_id: TaskId, *, limit: int = 100, after_sequence: int = 0) -> tuple[TaskEvent, ...]:
+        """Ordered durable events of one task."""
+        async with self._uow_factory() as uow:
+            return await uow.tasks.list_events(task_id, limit=limit, after_sequence=after_sequence)
+
+    async def latest_scan(self, device_id: DeviceId) -> TaskRecord | None:
+        """Newest recorded scan of a device, even if it was removed from YAML."""
+        async with self._uow_factory() as uow:
+            return await uow.tasks.latest_for_device(device_id)
+
+    # ----------------------------------------------------------------- submit
+
+    def validate_scan(self, device_id: DeviceId) -> DeviceEntry:
+        """Reject invalid requests before any task is created."""
+        if self._closing:
+            raise ExecutorStateError("the task manager is shutting down")
+        entry = self._registry.get(device_id)
+        if not entry.enabled:
+            raise DeviceDisabledError(f"device {device_id.value!r} is disabled")
+        if entry.config_error is not None:
+            raise DeviceNotRunnableError(f"device {device_id.value!r} is misconfigured: {entry.config_error}")
+        if entry.device is None:
+            raise DeviceNotRunnableError(f"device {device_id.value!r} has no usable descriptor")
+        reason = self._transports.unavailable_reason(entry)
+        if reason is not None:
+            raise DeviceNotRunnableError(f"device {device_id.value!r} cannot be scanned: {reason}")
+        for execution in self._executions.values():
+            if execution.entry.device_id == device_id and execution.task is not None and not execution.task.done():
+                raise DeviceBusyError(f"a scan of device {device_id.value!r} is already running")
+        return entry
+
+    async def submit_scan(
+        self,
+        device_id: DeviceId,
+        *,
+        on_progress: ProgressPresenter | None = None,
+    ) -> TaskRecord:
+        """Serialize validation and durable submission to prevent duplicate active devices."""
+        async with self._submission_lock:
+            return await self._submit_scan(device_id, on_progress=on_progress)
+
+    async def _submit_scan(
+        self,
+        device_id: DeviceId,
+        *,
+        on_progress: ProgressPresenter | None = None,
+    ) -> TaskRecord:
+        """Persist a `pending` task, then start its worker.
+
+        A failed initial commit means no task is started and no transport is
+        touched. The id is returned immediately; use `await_result` to wait.
+        """
+        entry = self.validate_scan(device_id)
+        now = self._clock()
+        task_id = self._id_factory()
+        assert entry.device is not None
+        context = TaskContext(
+            device_id=entry.device_id,
+            device_name=entry.name,
+            device_kind=entry.kind,
+            roots=tuple((root.slot, root.raw) for root in entry.roots),
+            excluded=tuple((root.slot, root.raw) for root in entry.excluded),
+            options=entry.options,
+            fingerprint=entry.fingerprint,
+        )
+        record = TaskRecord(
+            task_id=task_id,
+            kind=TaskKind.DEVICE_SCAN,
+            device_id=entry.device_id,
+            state=TaskState.PENDING,
+            version=1,
+            created_at=now,
+            updated_at=now,
+            context=context,
+        )
+        try:
+            async with self._uow_factory() as uow:
+                await uow.tasks.create(
+                    record,
+                    TaskEventDraft(
+                        event_type=TaskEventType.CREATED,
+                        timestamp=now,
+                        payload={"device_id": entry.device_id.value, "kind": TaskKind.DEVICE_SCAN.value},
+                    ),
+                )
+                await uow.commit()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise TaskJournalError(f"cannot create the task journal entry ({type(exc).__name__})") from exc
+        execution = _Execution(
+            entry=entry,
+            record=record,
+            done=asyncio.get_running_loop().create_future(),
+            presenter=on_progress,
+        )
+        self._executions[task_id] = execution
+        execution.task = asyncio.create_task(self._run(execution), name=f"syncope-scan-{task_id.value}")
+        return record
+
+    # ------------------------------------------------------------- cancellation
+
+    async def request_cancellation(self, task_id: TaskId) -> TaskRecord:
+        """Idempotently cancel a task and wait for transport cleanup.
+
+        A finished task is returned unchanged. Tasks owned by another executor
+        cannot be cancelled here; only a running worker of this manager can.
+        """
+        execution = self._executions.get(task_id)
+        if execution is None:
+            record = await self.get(task_id)
+            if record.state.terminal:
+                return record
+            raise ExecutorStateError(f"task {task_id.value} is not owned by this executor; cancellation is unavailable")
+        if execution.record.state.terminal:
+            return execution.record
+        if not execution.cancel_requested:
+            execution.cancel_requested = True
+            now = self._clock()
+            try:
+                await self._write(
+                    execution,
+                    lambda journal: journal.append_event(
+                        task_id,
+                        TaskEventDraft(event_type=TaskEventType.CANCEL_REQUESTED, timestamp=now, payload={}),
+                    ),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                execution.journal_failure = TaskJournalError("cannot persist the cancellation request")
+                logger.error("cannot record cancellation for %s: %s", task_id.value, type(exc).__name__)
+        if execution.finalizing:
+            await asyncio.shield(execution.done)
+            return execution.record
+        worker = execution.task
+        if worker is not None and not worker.done():
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+        await self._ensure_finished(execution)
+        return execution.record
+
+    async def await_result(self, task_id: TaskId) -> TaskOutcome:
+        """Wait for the terminal state and return the full result to this caller."""
+        execution = self._executions.get(task_id)
+        if execution is None:
+            return TaskOutcome(record=await self.get(task_id))
+        outcome = await asyncio.shield(execution.done)
+        if execution.journal_failure is not None:
+            raise execution.journal_failure
+        return outcome
+
+    # ---------------------------------------------------------------- shutdown
+
+    async def shutdown(self) -> None:
+        """Cancel active workers, wait for their cleanup and release references."""
+        self._closing = True
+        for execution in self._executions.values():
+            worker = execution.task
+            if worker is not None and not worker.done() and not execution.finalizing:
+                worker.cancel()
+        workers = [
+            execution.task
+            for execution in self._executions.values()
+            if execution.task is not None and not execution.task.done()
+        ]
+        if workers:
+            await asyncio.gather(*workers, return_exceptions=True)
+        for execution in self._executions.values():
+            await self._ensure_finished(execution)
+        self._executions.clear()
+
+    # ------------------------------------------------------------------ worker
+
+    async def _run(self, execution: _Execution) -> None:
+        result: ScanResult | None = None
+        failure: TaskError | None = None
+        succeeded = False
+        started = False
+        cancelled = False
+        try:
+            if self._limiter is not None:
+                await self._limiter.acquire()
+            try:
+                await self._mark_running(execution)
+                started = True
+                journal_pump = asyncio.create_task(self._journal_pump(execution))
+                presenter_pump = (
+                    asyncio.create_task(self._presenter_pump(execution)) if execution.presenter is not None else None
+                )
+                lease: TransportLeaseProtocol | None = None
+                try:
+                    try:
+                        lease = await self._transports.acquire(execution.entry)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        raise _TransportAcquisitionError(exc) from exc
+                    try:
+                        result = await lease.device.full_scan(on_progress=self._progress_callback(execution))
+                        succeeded = True
+                        # No await between the transport return and this flag:
+                        # a later cancellation request cannot undo the result.
+                        execution.finalizing = True
+                    finally:
+                        try:
+                            await self._protected(lease.aclose())
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            logger.exception("cannot close the transport for %s", execution.record.task_id.value)
+                finally:
+                    execution.finalizing = True
+                    execution.journal_wakeup.set()
+                    # Drain a short database write instead of cancelling its
+                    # driver call, which can strand a SQLite write transaction.
+                    if presenter_pump is not None:
+                        presenter_pump.cancel()
+                    await asyncio.gather(
+                        journal_pump,
+                        *([presenter_pump] if presenter_pump is not None else []),
+                        return_exceptions=True,
+                    )
+            finally:
+                if self._limiter is not None:
+                    self._limiter.release()
+        except asyncio.CancelledError:
+            cancelled = True
+            if execution.journal_failure is not None:
+                failure = journal_error(execution.journal_failure)
+        except _TransportAcquisitionError as exc:
+            failure = transport_error(exc.original)
+        except Exception as exc:
+            failure = scan_error(exc)
+        execution.finalizing = True
+        if execution.journal_failure is not None:
+            succeeded = False
+            failure = journal_error(execution.journal_failure)
+        await self._finish(
+            execution,
+            succeeded=succeeded,
+            started=started,
+            cancelled=cancelled,
+            result=result,
+            failure=failure,
+        )
+
+    async def _mark_running(self, execution: _Execution) -> None:
+        record = execution.record
+        started = record.start(self._clock())
+        await self._write(
+            execution,
+            lambda journal: journal.transition(
+                started,
+                expected_state=record.state,
+                expected_version=record.version,
+                event=TaskEventDraft(event_type=TaskEventType.STARTED, timestamp=started.updated_at, payload={}),
+            ),
+        )
+        execution.record = started
+
+    def _progress_callback(self, execution: _Execution) -> Callable[[ScanProgress], Awaitable[None]]:
+        async def on_progress(progress: ScanProgress) -> None:
+            # No awaits: a slow presenter or database never blocks the transport.
+            mapped = TaskProgress(
+                directories=progress.directories,
+                files=progress.files,
+                issues=progress.issues,
+                root=None if progress.root is None else bounded_text(progress.root, 500),
+                path=None if progress.path is None else bounded_text(progress.path, 500),
+            )
+            execution.latest = execution.latest.merged(mapped)
+            execution.journal_wakeup.set()
+            execution.presenter_wakeup.set()
+
+        return on_progress
+
+    async def _journal_pump(self, execution: _Execution) -> None:
+        last_write = self._monotonic() - self._progress_interval
+        while True:
+            await execution.journal_wakeup.wait()
+            execution.journal_wakeup.clear()
+            if execution.stopping():
+                return
+            if execution.record.state is not TaskState.RUNNING:
+                continue
+            delay = self._progress_interval - (self._monotonic() - last_write)
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if execution.finalizing:
+                return
+            await self._write_progress(execution)
+            last_write = self._monotonic()
+
+    async def _write_progress(self, execution: _Execution) -> None:
+        now = self._clock()
+        progress = execution.latest
+        try:
+            await self._write(
+                execution, lambda journal: journal.write_progress(execution.record.task_id, progress, now)
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            execution.journal_failure = TaskJournalError(f"cannot persist scan progress ({type(exc).__name__})")
+            if execution.task is not None and not execution.finalizing:
+                execution.task.cancel()
+
+    async def _presenter_pump(self, execution: _Execution) -> None:
+        presenter = execution.presenter
+        if presenter is None:
+            return
+        while True:
+            await execution.presenter_wakeup.wait()
+            execution.presenter_wakeup.clear()
+            try:
+                await presenter(execution.latest)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("progress presenter failed; disabling it for %s", execution.record.task_id.value)
+                return
+
+    async def _finish(
+        self,
+        execution: _Execution,
+        *,
+        succeeded: bool,
+        started: bool,
+        cancelled: bool,
+        result: ScanResult | None,
+        failure: TaskError | None,
+    ) -> None:
+        outcome: TaskOutcome | None = None
+        if not started and not cancelled:
+            # The running-state commit failed: leave the record for recovery.
+            execution.journal_failure = execution.journal_failure or TaskJournalError(
+                "cannot persist the running state; the task was left unfinished for recovery"
+            )
+        else:
+            try:
+                outcome = await self._protected(
+                    self._finalize(execution, succeeded=succeeded, result=result, failure=failure)
+                )
+            except TaskJournalError as exc:
+                execution.journal_failure = exc
+        if outcome is None:
+            outcome = TaskOutcome(record=execution.record, result=None)
+        if not execution.done.done():
+            execution.done.set_result(outcome)
+
+    async def _ensure_finished(self, execution: _Execution) -> None:
+        """Finish a worker that was cancelled before its body ever ran."""
+        if execution.done.done():
+            return
+        try:
+            outcome = await self._protected(self._finalize(execution, succeeded=False, result=None, failure=None))
+        except TaskJournalError as exc:
+            execution.journal_failure = exc
+            outcome = TaskOutcome(record=execution.record, result=None)
+        if not execution.done.done():
+            execution.done.set_result(outcome)
+
+    async def _finalize(
+        self,
+        execution: _Execution,
+        *,
+        succeeded: bool,
+        result: ScanResult | None,
+        failure: TaskError | None,
+    ) -> TaskOutcome:
+        now = self._clock()
+
+        async def operation(journal: TaskJournalProtocol) -> TaskOutcome:
+            # Re-read inside the write transaction: a cancellation delivered
+            # right after the running-state commit must not cause a conflict.
+            current = await journal.get(execution.record.task_id)
+            if current.state.terminal:
+                return TaskOutcome(record=current, result=None)
+            outcome_result: ScanResult | None = None
+            if succeeded and result is not None:
+                started_at = current.started_at or current.created_at
+                summary = build_summary(result, execution.latest, (now - started_at).total_seconds())
+                final_progress = execution.latest.merged(
+                    TaskProgress(files=len(result.entries), issues=len(result.issues))
+                )
+                updated = replace(current.succeed(now, summary), progress=final_progress)
+                event_type = TaskEventType.SUCCEEDED
+                payload: dict[str, Any] = {
+                    "files": summary.files,
+                    "issues": summary.issues,
+                    "complete": summary.complete,
+                }
+                outcome_result = result
+            elif failure is not None and current.state is TaskState.RUNNING:
+                updated = replace(current.fail(now, failure), progress=execution.latest)
+                event_type = TaskEventType.FAILED
+                payload = {"code": failure.code, "message": failure.message}
+            else:
+                updated = replace(current.cancel(now), progress=execution.latest)
+                event_type = TaskEventType.CANCELLED
+                payload = {"reason": "requested" if execution.cancel_requested else "shutdown"}
+            await journal.transition(
+                updated,
+                expected_state=current.state,
+                expected_version=current.version,
+                event=TaskEventDraft(event_type=event_type, timestamp=now, payload=payload),
+            )
+            return TaskOutcome(record=updated, result=outcome_result)
+
+        try:
+            outcome = await self._write(execution, operation)
+            execution.record = outcome.record
+            return outcome
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise TaskJournalError(
+                f"cannot persist the terminal state of task {execution.record.task_id.value}; "
+                f"the unfinished record is left for recovery ({type(exc).__name__})"
+            ) from exc
+
+    async def _protected[T](self, operation: Coroutine[Any, Any, T]) -> T:
+        """Run terminal cleanup shielded from cancellation, with a hard deadline."""
+        task = asyncio.create_task(operation)
+        deadline = asyncio.get_running_loop().time() + self._cleanup_timeout
+        while True:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+                raise TaskJournalError("timed out while writing the terminal task state")
+            try:
+                return await asyncio.wait_for(asyncio.shield(task), remaining)
+            except TimeoutError:
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+                raise TaskJournalError("timed out while writing the terminal task state") from None
+            except asyncio.CancelledError:
+                if task.done():
+                    return task.result()
+                # The worker is already being cancelled; the write must finish.
+                continue
+
+    async def _write[T](self, execution: _Execution, operation: Callable[[TaskJournalProtocol], Awaitable[T]]) -> T:
+        async with execution.write_lock, self._uow_factory() as uow:
+            result = await operation(uow.tasks)
+            await uow.commit()
+            return result

@@ -6,11 +6,11 @@ The records are derived from [`../базовая концепция.txt`](../%D0
 
 | # | Decision | Status |
 |---|----------|--------|
-| [0001](0001-headless-core-telegram-ui.md) | Headless core with an isolated Telegram UI | Accepted |
-| [0002](0002-async-first-runtime.md) | Async-first runtime model (originally Python 3.11+) | Accepted (amended by 0016; ADB transport bullet superseded by 0021) |
+| [0001](0001-headless-core-telegram-ui.md) | Headless core with an isolated Telegram UI | Accepted (clarified by 0026: foreground CLI first) |
+| [0002](0002-async-first-runtime.md) | Async-first runtime model (originally Python 3.11+) | Accepted (amended by 0016; ADB transport bullet superseded by 0021; lifecycle clarified by 0026) |
 | [0003](0003-ddd-layering-base-contracts.md) | DDD layering and `Base*` contracts | Accepted |
 | [0004](0004-sqlite-aiosqlite-sqlalchemy2.md) | Persistence: SQLite + SQLAlchemy 2.0 + Alembic | Accepted |
-| [0005](0005-yaml-config-source-of-truth.md) | `config.yaml` — single source of truth (YAML Engine) | Accepted |
+| [0005](0005-yaml-config-source-of-truth.md) | `config.yaml` — single source of truth (YAML Engine) | Accepted (implemented by 0025; frozen registry clarified by 0026) |
 | [0006](0006-basetrack-metadata-hashing.md) | BaseTrack: metadata via mutagen and triple identification | Accepted (amended by 0020) |
 | [0007](0007-baseplaylist-m3u8-paths.md) | BasePlaylist: `.m3u8` and path normalization | Accepted (amended by 0020) |
 | [0008](0008-basedevice-adb-cache-pool.md) | BaseDevice: WindowsDevice and AndroidDevice (ADB-only) | Accepted (amended by 0017, 0020, 0021, 0022, 0023) |
@@ -18,18 +18,25 @@ The records are derived from [`../базовая концепция.txt`](../%D0
 | [0010](0010-sync-topology-file-structure.md) | Synchronization topology and file layout | Accepted (amended by 0020) |
 | [0011](0011-omni-delete.md) | Omni-Delete: cross-cutting track deletion | Accepted (amended by 0020) |
 | [0012](0012-plugin-extension-points.md) | Extension modules: BaseSource / BaseDownloader | Accepted (contract) |
-| [0013](0013-i18n-fluent.md) | Localization via Fluent (core port / infra adapter) | Accepted |
+| [0013](0013-i18n-fluent.md) | Localization via Fluent (core port / infra adapter) | Accepted (technical English CLI exception clarified by 0026) |
 | [0014](0014-reporting-stack-matplotlib-openpyxl.md) | Reporting stack: matplotlib + openpyxl instead of pandas | Accepted (stack change) |
 | [0015](0015-dev-tooling-quality.md) | Development tooling and quality profile | Accepted |
 | [0016](0016-python312-runtime.md) | Runtime baseline: Python 3.12+ (`pure-python-adb-reborn`) | Accepted (amends 0002; baseline kept, motivation superseded by 0021) |
 | [0017](0017-android-transport-ppadb.md) | Android transport: abandoning the `adb` CLI for `pure-python-adb-reborn` | Accepted (amends 0008; client library superseded by 0021) |
-| [0018](0018-db-top-level-layer.md) | Persistence as a dedicated top-level layer (`syncope/db/`) | Accepted (clarifies 0003, 0004; clarified by 0020) |
+| [0018](0018-db-top-level-layer.md) | Persistence as a dedicated top-level layer (`syncope/db/`) | Accepted (clarifies 0003, 0004; clarified by 0020; application-owned ports amended by 0026) |
 | [0019](0019-naming-entities-vs-contracts.md) | Naming: plain entity names, `Base*` reserved for contracts | Accepted (clarifies 0003) |
-| [0020](0020-domain-safety-and-identity.md) | Domain identity, path safety and explicit operation coverage | Accepted (amends 0006–0011, clarifies 0018; amended by 0022, 0023; amended 2026-11-03) |
+| [0020](0020-domain-safety-and-identity.md) | Domain identity, path safety and explicit operation coverage | Accepted (amends 0006–0011, clarifies 0018; amended by 0022, 0023; amended 2026-11-03; implementation boundaries clarified by 0026) |
 | [0021](0021-android-transport-async-adbutils.md) | Android transport: `async_adbutils` replaces `pure-python-adb-reborn` | Accepted (amends 0008, 0017; supersedes the motivation of 0016; amended by 0023) |
-| [0022](0022-filesystem-scan-contracts.md) | Filesystem scan contracts, progress and Win32 safety | Accepted (amends 0008, 0020; amended by 0023; amended 2026-11-03) |
-| [0023](0023-android-transport-implementation.md) | Android transport implementation, setup boundary and local backend | Accepted (amends 0008, 0020, 0021, 0022; amended 2026-11-03) |
-| [0024](0024-database-schema-and-query-semantics.md) | Database schema and query semantics | Accepted (implements 0004, 0018, 0020) |
-| [0025](0025-config-schema-and-atomic-updates.md) | Configuration schema, pair files and atomic updates | Accepted (implements 0005; clarifies 0009, 0010) |
+| [0022](0022-filesystem-scan-contracts.md) | Filesystem scan contracts, progress and Win32 safety | Accepted (amends 0008, 0020; amended by 0023; amended 2026-11-03; lifecycle clarified by 0026) |
+| [0023](0023-android-transport-implementation.md) | Android transport implementation, setup boundary and local backend | Accepted (amends 0008, 0020, 0021, 0022; amended 2026-11-03; lifecycle clarified by 0026) |
+| [0024](0024-database-schema-and-query-semantics.md) | Database schema and query semantics | Accepted (implements 0004, 0018, 0020; journal/schema lifecycle amended by 0026) |
+| [0025](0025-config-schema-and-atomic-updates.md) | Configuration schema, pair files and atomic updates | Accepted (implements 0005; clarifies 0009, 0010; registry/loading clarified by 0026) |
+| [0026](0026-application-tasks-device-slice.md) | Application tasks, durable journal and read-only device slice | Accepted (amends 0018, 0024; clarifies 0001, 0002, 0005, 0013, 0020, 0022, 0023, 0025; final acceptance pending) |
 
 Record format — the classic ADR: **Status / Context / Decision / Consequences**.
+
+Accepted decisions are not final verification reports. ADR-0026 distinguishes
+the current implementation from outstanding acceptance checks and known gaps.
+Relevant records may be revised when justified by the current agreed design;
+keep their status, cross-references and this index aligned rather than preserving
+obsolete assertions as implementation requirements.
