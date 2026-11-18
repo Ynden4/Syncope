@@ -3,12 +3,13 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
+from syncope.domain.devices.models import DeviceId
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation, RelativePath
 from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.query import validate_pattern
 from syncope.domain.sorting import SortOrder
 from syncope.domain.tracks.errors import InvalidTrackFilterError
-from syncope.domain.tracks.models import TrackFormat
+from syncope.domain.tracks.models import TrackFormat, TrackId
 
 
 class TrackFilter:
@@ -105,6 +106,56 @@ class FormatTrackFilter(TrackFilter):
     format: TrackFormat
 
 
+@dataclass(frozen=True, slots=True)
+class TrackIdFilter(TrackFilter):
+    """Match exactly one stable track identity, including deleted tracks."""
+
+    track_id: TrackId
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.track_id, TrackId):
+            raise InvalidTrackFilterError("track id filter requires a TrackId")
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceTrackFilter(TrackFilter):
+    """Match tracks with at least one known location on a device."""
+
+    device_id: DeviceId
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.device_id, DeviceId):
+            raise InvalidTrackFilterError("device filter requires a DeviceId")
+
+
+@dataclass(frozen=True, slots=True)
+class TextTrackFilter(TrackFilter):
+    """Literal case-insensitive substring over artist/title/album/filename.
+
+    The value is never interpreted as a regular expression; it is OR-ed across
+    the four fields and AND-ed with every other criterion.
+    """
+
+    text: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise InvalidTrackFilterError("text filter must not be empty")
+        if len(self.text) > 500:
+            raise InvalidTrackFilterError("text filter is too long")
+
+
+@dataclass(frozen=True, slots=True)
+class AfterTrackIdFilter(TrackFilter):
+    """Keyset pagination position: strictly after the given stable identity."""
+
+    track_id: TrackId
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.track_id, TrackId):
+            raise InvalidTrackFilterError("cursor filter requires a TrackId")
+
+
 class RegexTarget(StrEnum):
     """Part of a track record a regex filter applies to.
 
@@ -195,6 +246,10 @@ class TrackQuery:
             RegexTrackFilter,
             TrackInPlaylistFilter,
             SortTracksFilter,
+            TrackIdFilter,
+            DeviceTrackFilter,
+            TextTrackFilter,
+            AfterTrackIdFilter,
         )
         if any(type(item) not in supported for item in self.filters):
             raise InvalidTrackFilterError("unsupported track filter")

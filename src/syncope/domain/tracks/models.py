@@ -4,12 +4,18 @@ import hashlib
 import json
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from typing import Self
 from uuid import uuid4
 
 from syncope.domain.paths.models import DeviceLocation
-from syncope.domain.tracks.errors import InvalidTrackDurationError, InvalidTrackIdError, TrackNotInListError
+from syncope.domain.tracks.errors import (
+    InvalidTrackDurationError,
+    InvalidTrackIdError,
+    InvalidTrackObservationError,
+    TrackNotInListError,
+)
 
 
 class TrackFormat(StrEnum):
@@ -99,6 +105,72 @@ class TrackDuration:
         return f"{minutes}:{seconds:02d}"
 
 
+HASH_ALGORITHM_VERSION = 1
+
+
+@dataclass(frozen=True, slots=True)
+class FileHash:
+    """One deterministic content digest with the exact amount of data it covers.
+
+    The configured prefix and the actually hashed byte count are stored next to
+    the digest: results produced under different hashing policies are never
+    silently comparable (ADR-0027).
+    """
+
+    digest: str
+    hashed_bytes: int
+    prefix_bytes: int | None = None
+    algorithm: str = "sha256"
+    version: int = HASH_ALGORITHM_VERSION
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.algorithm, str) or not self.algorithm.strip():
+            raise InvalidTrackObservationError("hash algorithm must not be empty")
+        if type(self.version) is not int or self.version < 1:
+            raise InvalidTrackObservationError("hash version must be a positive integer")
+        if not isinstance(self.digest, str) or not self.digest or any(char.isspace() for char in self.digest):
+            raise InvalidTrackObservationError("hash digest must be a non-empty string without whitespace")
+        if type(self.hashed_bytes) is not int or self.hashed_bytes < 0:
+            raise InvalidTrackObservationError("hashed byte count must be a non-negative integer")
+        if self.prefix_bytes is not None:
+            if type(self.prefix_bytes) is not int or self.prefix_bytes < 0:
+                raise InvalidTrackObservationError("prefix byte count must be a non-negative integer or None")
+            if self.hashed_bytes > self.prefix_bytes:
+                raise InvalidTrackObservationError("hashed bytes cannot exceed the configured prefix")
+
+
+@dataclass(frozen=True, slots=True)
+class TrackLocationObservation:
+    """Last successful file observation of one physical location.
+
+    Size, modification time and hashes belong to the location, not to the
+    track: copies of the same content on different devices may differ. The
+    timestamp is the observation time, not a promise that the file is online.
+    """
+
+    location: DeviceLocation
+    size: int
+    modified_at: datetime
+    last_observed_at: datetime
+    source_task_id: str
+    fast_hash: FileHash | None = None
+    full_hash: FileHash | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.location, DeviceLocation):
+            raise InvalidTrackObservationError("location observation requires a DeviceLocation")
+        if type(self.size) is not int or self.size < 0:
+            raise InvalidTrackObservationError("observed size must be a non-negative integer")
+        for name, value in (("modified_at", self.modified_at), ("last_observed_at", self.last_observed_at)):
+            if not isinstance(value, datetime) or value.utcoffset() is None:
+                raise InvalidTrackObservationError(f"{name} must be a timezone-aware datetime")
+        if not isinstance(self.source_task_id, str) or not self.source_task_id.strip():
+            raise InvalidTrackObservationError("source task id must be a non-empty string")
+        for name, hash_value in (("fast_hash", self.fast_hash), ("full_hash", self.full_hash)):
+            if hash_value is not None and not isinstance(hash_value, FileHash):
+                raise InvalidTrackObservationError(f"{name} must be a FileHash or None")
+
+
 @dataclass(slots=True, eq=False)
 class Track:
     """One file-based audio track version: tags, technical data and presence.
@@ -124,6 +196,24 @@ class Track:
     locations: frozenset[DeviceLocation] | None = None
     track_id: TrackId = field(default_factory=TrackId)
     is_deleted: bool = False
+    observations: tuple[TrackLocationObservation, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "observations", tuple(self.observations))
+        if self.locations is None:
+            if self.observations:
+                raise InvalidTrackObservationError("an unscanned track cannot have location observations")
+            return
+        known = self.locations
+        seen: set[DeviceLocation] = set()
+        for observation in self.observations:
+            if not isinstance(observation, TrackLocationObservation):
+                raise InvalidTrackObservationError("track observations must be TrackLocationObservation values")
+            if observation.location not in known:
+                raise InvalidTrackObservationError("track observation refers to an unknown location")
+            if observation.location in seen:
+                raise InvalidTrackObservationError("track observations must not repeat a location")
+            seen.add(observation.location)
 
     def __setattr__(self, name: str, value: object) -> None:
         if name == "track_id" and hasattr(self, "track_id"):

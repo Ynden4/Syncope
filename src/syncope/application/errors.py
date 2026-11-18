@@ -35,6 +35,14 @@ class InvalidCursorError(InvalidRequestError):
     """Raised when a pagination cursor cannot be decoded."""
 
 
+class UnknownTrackError(InvalidRequestError):
+    """Raised when a catalog track id is not present."""
+
+
+class CatalogConfigurationError(InvalidRequestError):
+    """Raised when catalog paths or limits are unsafe or inconsistent."""
+
+
 class TaskNotFoundError(InvalidRequestError):
     """Raised when a task id is not present in the journal."""
 

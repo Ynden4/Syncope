@@ -173,7 +173,7 @@ class ProgressRelay:
         """Wait for the relay task, deferring cancellation of the calling task.
 
         Cancelling the caller must not abandon the relay task, and a repeated
-        cancellation during cleanup must still be raised afterwards.
+        cancellation during cleanup must still be raised afterward.
         """
         cancelled = False
         while not self._task.done():

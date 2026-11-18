@@ -1,4 +1,4 @@
-"""Fixtures for the persistence-layer unit tests."""
+"""Shared fixtures for unit tests that need a real migrated SQLite schema."""
 
 import re
 from collections.abc import AsyncIterator, Sequence

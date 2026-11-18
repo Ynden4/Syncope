@@ -1,6 +1,8 @@
-"""ORM rows for the track catalog (ADR-0004, ADR-0020)."""
+"""ORM rows for the track catalog (ADR-0004, ADR-0020, ADR-0027)."""
 
 from __future__ import annotations
+
+from datetime import datetime
 
 from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Index, Integer, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -62,7 +64,13 @@ class TrackRow(Base):
 
 
 class TrackLocationRow(Base):
-    """One physical presence of a track on a device."""
+    """One physical presence of a track on a device.
+
+    Physical `(device_id, path_key)` is unique across all tracks, including
+    soft-deleted ones: the catalog reconciles a repeated scan by path and never
+    creates a second owner of the same file (ADR-0027). Fact columns are
+    nullable so legacy rows stay explicitly unknown instead of synthesized.
+    """
 
     __tablename__ = "track_locations"
 
@@ -77,10 +85,25 @@ class TrackLocationRow(Base):
     platform: Mapped[str] = mapped_column(Text, nullable=False)
     path_key_raw: Mapped[str] = mapped_column(Text, nullable=False)
     path_key_folded: Mapped[str] = mapped_column(Text, nullable=False)
+    size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    modified_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    last_observed_at: Mapped[datetime | None] = mapped_column(nullable=True)
+    source_task_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fast_hash_algorithm: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fast_hash_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fast_hash_digest: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fast_hash_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    fast_hash_prefix_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    full_hash_algorithm: Mapped[str | None] = mapped_column(Text, nullable=True)
+    full_hash_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    full_hash_digest: Mapped[str | None] = mapped_column(Text, nullable=True)
+    full_hash_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    full_hash_prefix_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     track: Mapped[TrackRow] = relationship(back_populates="locations", lazy="raise")
 
     __table_args__ = (
         CheckConstraint("platform IN ('windows', 'posix')", name="platform_valid"),
+        UniqueConstraint("device_id", "path_key", name="uq_track_locations_device_path"),
         Index("ix_track_locations_device_path", "device_id", "path_key"),
     )

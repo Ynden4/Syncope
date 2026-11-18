@@ -23,13 +23,17 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from syncope.application.catalog.ports import CatalogExecutorProtocol
 from syncope.application.devices.ports import (
     DeviceRegistryProtocol,
     DeviceTransportProviderProtocol,
     TransportLeaseProtocol,
 )
+from syncope.application.dto.catalog import CatalogScanOutcome
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.tasks import (
+    CATALOG_PAYLOAD_VERSION,
+    CatalogTaskProgress,
     TaskContext,
     TaskCursor,
     TaskError,
@@ -52,7 +56,9 @@ from syncope.application.errors import (
     TaskJournalError,
 )
 from syncope.application.tasks.diagnostics import (
+    build_catalog_summary,
     build_summary,
+    catalog_error,
     journal_error,
     scan_error,
     transport_error,
@@ -69,7 +75,7 @@ from syncope.domain.devices.scan import ScanProgress, ScanResult
 
 logger = logging.getLogger(__name__)
 
-type ProgressPresenter = Callable[[TaskProgress], Awaitable[None]]
+type ProgressPresenter = Callable[[TaskProgress | CatalogTaskProgress], Awaitable[None]]
 
 
 class _TransportAcquisitionError(Exception):
@@ -89,7 +95,7 @@ class TaskOutcome:
     """
 
     record: TaskRecord
-    result: ScanResult | None = None
+    result: ScanResult | CatalogScanOutcome | None = None
 
 
 @dataclass(slots=True)
@@ -103,7 +109,7 @@ class _Execution:
     journal_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     presenter_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
-    latest: TaskProgress = field(default_factory=TaskProgress)
+    latest: TaskProgress | CatalogTaskProgress = field(default_factory=TaskProgress)
     presenter: ProgressPresenter | None = None
     cancel_requested: bool = False
     finalizing: bool = False
@@ -123,6 +129,7 @@ class TaskManager:
         registry: DeviceRegistryProtocol,
         transports: DeviceTransportProviderProtocol,
         *,
+        catalog: CatalogExecutorProtocol | None = None,
         clock: Clock = lambda: datetime.now(UTC),
         id_factory: TaskIdFactory | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -139,6 +146,7 @@ class TaskManager:
         self._uow_factory = uow_factory
         self._registry = registry
         self._transports = transports
+        self._catalog = catalog
         self._clock = clock
         self._monotonic = monotonic
         self._progress_interval = progress_interval
@@ -272,6 +280,65 @@ class TaskManager:
         execution.task = asyncio.create_task(self._run(execution), name=f"syncope-scan-{task_id.value}")
         return record
 
+    async def submit_catalog_scan(
+        self,
+        device_id: DeviceId,
+        *,
+        on_progress: ProgressPresenter | None = None,
+    ) -> TaskRecord:
+        """Submit a music catalog scan for any enabled device."""
+        async with self._submission_lock:
+            return await self._submit_catalog_scan(device_id, on_progress=on_progress)
+
+    async def _submit_catalog_scan(
+        self,
+        device_id: DeviceId,
+        *,
+        on_progress: ProgressPresenter | None = None,
+    ) -> TaskRecord:
+        if self._catalog is None:
+            raise ExecutorStateError("catalog scans are unavailable in this runtime")
+        entry = self.validate_scan(device_id)
+        now = self._clock()
+        task_id = self._id_factory()
+        context = self._catalog.context(entry)
+        record = TaskRecord(
+            task_id=task_id,
+            kind=TaskKind.CATALOG_SCAN,
+            device_id=entry.device_id,
+            state=TaskState.PENDING,
+            version=1,
+            created_at=now,
+            updated_at=now,
+            context=context,
+            payload_version=CATALOG_PAYLOAD_VERSION,
+        )
+        try:
+            async with self._uow_factory() as uow:
+                await uow.tasks.create(
+                    record,
+                    TaskEventDraft(
+                        event_type=TaskEventType.CREATED,
+                        timestamp=now,
+                        payload={"device_id": entry.device_id.value, "kind": TaskKind.CATALOG_SCAN.value},
+                    ),
+                )
+                await uow.commit()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise TaskJournalError(f"cannot create the task journal entry ({type(exc).__name__})") from exc
+        execution = _Execution(
+            entry=entry,
+            record=record,
+            done=asyncio.get_running_loop().create_future(),
+            latest=CatalogTaskProgress(),
+            presenter=on_progress,
+        )
+        self._executions[task_id] = execution
+        execution.task = asyncio.create_task(self._run(execution), name=f"syncope-catalog-{task_id.value}")
+        return record
+
     # ------------------------------------------------------------- cancellation
 
     async def request_cancellation(self, task_id: TaskId) -> TaskRecord:
@@ -348,18 +415,19 @@ class TaskManager:
     # ------------------------------------------------------------------ worker
 
     async def _run(self, execution: _Execution) -> None:
-        result: ScanResult | None = None
+        result: ScanResult | CatalogScanOutcome | None = None
         failure: TaskError | None = None
         succeeded = False
         started = False
         cancelled = False
+        catalog_task = execution.record.kind is TaskKind.CATALOG_SCAN
         try:
             if self._limiter is not None:
                 await self._limiter.acquire()
             try:
                 await self._mark_running(execution)
                 started = True
-                journal_pump = asyncio.create_task(self._journal_pump(execution))
+                journal_pump = None if catalog_task else asyncio.create_task(self._journal_pump(execution))
                 presenter_pump = (
                     asyncio.create_task(self._presenter_pump(execution)) if execution.presenter is not None else None
                 )
@@ -372,7 +440,18 @@ class TaskManager:
                     except Exception as exc:
                         raise _TransportAcquisitionError(exc) from exc
                     try:
-                        result = await lease.device.full_scan(on_progress=self._progress_callback(execution))
+                        if catalog_task:
+                            if self._catalog is None:
+                                raise ExecutorStateError("catalog scans are unavailable in this runtime")
+                            result = await self._catalog.execute(
+                                execution.entry,
+                                lease.device,
+                                task_id=execution.record.task_id,
+                                on_progress=self._catalog_progress_callback(execution),
+                                is_stopping=lambda: execution.finalizing,
+                            )
+                        else:
+                            result = await lease.device.full_scan(on_progress=self._progress_callback(execution))
                         succeeded = True
                         # No await between the transport return and this flag:
                         # a later cancellation request cannot undo the result.
@@ -386,16 +465,15 @@ class TaskManager:
                             logger.exception("cannot close the transport for %s", execution.record.task_id.value)
                 finally:
                     execution.finalizing = True
-                    execution.journal_wakeup.set()
+                    if journal_pump is not None:
+                        execution.journal_wakeup.set()
                     # Drain a short database write instead of cancelling its
                     # driver call, which can strand a SQLite write transaction.
                     if presenter_pump is not None:
                         presenter_pump.cancel()
-                    await asyncio.gather(
-                        journal_pump,
-                        *([presenter_pump] if presenter_pump is not None else []),
-                        return_exceptions=True,
-                    )
+                    pumps = [pump for pump in (journal_pump, presenter_pump) if pump is not None]
+                    if pumps:
+                        await asyncio.gather(*pumps, return_exceptions=True)
             finally:
                 if self._limiter is not None:
                     self._limiter.release()
@@ -406,7 +484,7 @@ class TaskManager:
         except _TransportAcquisitionError as exc:
             failure = transport_error(exc.original)
         except Exception as exc:
-            failure = scan_error(exc)
+            failure = catalog_error(exc) if catalog_task else scan_error(exc)
         execution.finalizing = True
         if execution.journal_failure is not None:
             succeeded = False
@@ -444,8 +522,19 @@ class TaskManager:
                 root=None if progress.root is None else bounded_text(progress.root, 500),
                 path=None if progress.path is None else bounded_text(progress.path, 500),
             )
-            execution.latest = execution.latest.merged(mapped)
+            current = execution.latest
+            execution.latest = current.merged(mapped) if isinstance(current, TaskProgress) else mapped
             execution.journal_wakeup.set()
+            execution.presenter_wakeup.set()
+
+        return on_progress
+
+    def _catalog_progress_callback(self, execution: _Execution) -> Callable[[CatalogTaskProgress], None]:
+        def on_progress(progress: CatalogTaskProgress) -> None:
+            # The catalog service commits counters and tracks atomically before
+            # publishing them; the presenter is woken without awaiting.
+            current = execution.latest
+            execution.latest = current.merged(progress) if isinstance(current, CatalogTaskProgress) else progress
             execution.presenter_wakeup.set()
 
         return on_progress
@@ -503,7 +592,7 @@ class TaskManager:
         succeeded: bool,
         started: bool,
         cancelled: bool,
-        result: ScanResult | None,
+        result: ScanResult | CatalogScanOutcome | None,
         failure: TaskError | None,
     ) -> None:
         outcome: TaskOutcome | None = None
@@ -541,7 +630,7 @@ class TaskManager:
         execution: _Execution,
         *,
         succeeded: bool,
-        result: ScanResult | None,
+        result: ScanResult | CatalogScanOutcome | None,
         failure: TaskError | None,
     ) -> TaskOutcome:
         now = self._clock()
@@ -552,20 +641,39 @@ class TaskManager:
             current = await journal.get(execution.record.task_id)
             if current.state.terminal:
                 return TaskOutcome(record=current, result=None)
-            outcome_result: ScanResult | None = None
+            outcome_result: ScanResult | CatalogScanOutcome | None = None
             if succeeded and result is not None:
                 started_at = current.started_at or current.created_at
-                summary = build_summary(result, execution.latest, (now - started_at).total_seconds())
-                final_progress = execution.latest.merged(
-                    TaskProgress(files=len(result.entries), issues=len(result.issues))
-                )
-                updated = replace(current.succeed(now, summary), progress=final_progress)
-                event_type = TaskEventType.SUCCEEDED
-                payload: dict[str, Any] = {
-                    "files": summary.files,
-                    "issues": summary.issues,
-                    "complete": summary.complete,
-                }
+                duration = (now - started_at).total_seconds()
+                if isinstance(result, CatalogScanOutcome):
+                    catalog_summary = build_catalog_summary(result, duration)
+                    updated = replace(current.succeed(now, catalog_summary), progress=execution.latest)
+                    event_type = TaskEventType.SUCCEEDED
+                    payload: dict[str, Any] = {
+                        "scanned": catalog_summary.scanned,
+                        "eligible": catalog_summary.eligible,
+                        "processed": catalog_summary.processed,
+                        "created": catalog_summary.created,
+                        "updated": catalog_summary.updated,
+                        "skipped": catalog_summary.skipped,
+                        "metadata_errors": catalog_summary.metadata_errors,
+                        "hash_errors": catalog_summary.hash_errors,
+                        "complete": catalog_summary.complete,
+                    }
+                else:
+                    if not isinstance(execution.latest, TaskProgress):
+                        raise TaskJournalError("a device scan produced catalog progress")
+                    scan_summary = build_summary(result, execution.latest, duration)
+                    final_progress = execution.latest.merged(
+                        TaskProgress(files=len(result.entries), issues=len(result.issues))
+                    )
+                    updated = replace(current.succeed(now, scan_summary), progress=final_progress)
+                    event_type = TaskEventType.SUCCEEDED
+                    payload = {
+                        "files": scan_summary.files,
+                        "issues": scan_summary.issues,
+                        "complete": scan_summary.complete,
+                    }
                 outcome_result = result
             elif failure is not None and current.state is TaskState.RUNNING:
                 updated = replace(current.fail(now, failure), progress=execution.latest)

@@ -7,10 +7,12 @@ stored as user payloads.
 
 from __future__ import annotations
 
+from syncope.application.dto.catalog import CatalogScanOutcome
 from syncope.application.dto.tasks import (
     MAX_DIAGNOSTICS,
     MAX_ERROR_MESSAGE_LENGTH,
     MAX_MESSAGE_LENGTH,
+    CatalogTaskSummary,
     TaskDiagnostic,
     TaskError,
     TaskProgress,
@@ -41,6 +43,32 @@ def build_summary(result: ScanResult, progress: TaskProgress, duration_seconds: 
     )
 
 
+def build_catalog_summary(outcome: CatalogScanOutcome, duration_seconds: float) -> CatalogTaskSummary:
+    """Summarize a catalog run with bounded diagnostics and explicit completeness."""
+    kept = outcome.diagnostics[:MAX_DIAGNOSTICS]
+    return CatalogTaskSummary(
+        scanned=outcome.scanned,
+        eligible=outcome.eligible,
+        processed=outcome.processed,
+        created=outcome.created,
+        updated=outcome.updated,
+        skipped=outcome.skipped,
+        metadata_errors=outcome.metadata_errors,
+        hash_errors=outcome.hash_errors,
+        complete=outcome.complete,
+        duration_seconds=max(duration_seconds, 0.0),
+        diagnostics=tuple(
+            TaskDiagnostic(
+                path=bounded_text(item.path, MAX_ERROR_MESSAGE_LENGTH),
+                kind=item.kind.value,
+                message=bounded_text(item.message, MAX_MESSAGE_LENGTH),
+            )
+            for item in kept
+        ),
+        dropped_diagnostics=outcome.dropped_diagnostics + len(outcome.diagnostics) - len(kept),
+    )
+
+
 def transport_error(exc: Exception) -> TaskError:
     """Failure to obtain a transport (connection, capability, configuration)."""
     return TaskError(
@@ -53,6 +81,14 @@ def scan_error(exc: Exception) -> TaskError:
     """Failure raised by the transport while scanning."""
     return TaskError(
         code="scan_failed",
+        message=bounded_text(f"{type(exc).__name__}: {exc}", MAX_ERROR_MESSAGE_LENGTH),
+    )
+
+
+def catalog_error(exc: Exception) -> TaskError:
+    """Failure raised while ingesting the catalog (transport, DB or programmer error)."""
+    return TaskError(
+        code="catalog_failed",
         message=bounded_text(f"{type(exc).__name__}: {exc}", MAX_ERROR_MESSAGE_LENGTH),
     )
 

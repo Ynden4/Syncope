@@ -1,6 +1,6 @@
 # ADR-0026: Application Tasks, Durable Journal and Read-Only Device Slice
 
-- **Status:** Accepted (implements the first application slice; amends [ADR-0018](0018-db-top-level-layer.md), [ADR-0024](0024-database-schema-and-query-semantics.md); clarifies [ADR-0001](0001-headless-core-telegram-ui.md), [ADR-0002](0002-async-first-runtime.md), [ADR-0005](0005-yaml-config-source-of-truth.md), [ADR-0013](0013-i18n-fluent.md), [ADR-0020](0020-domain-safety-and-identity.md), [ADR-0022](0022-filesystem-scan-contracts.md), [ADR-0023](0023-android-transport-implementation.md), [ADR-0025](0025-config-schema-and-atomic-updates.md))
+- **Status:** Accepted (implements the first application slice; amends [ADR-0018](0018-db-top-level-layer.md), [ADR-0024](0024-database-schema-and-query-semantics.md); clarifies [ADR-0001](0001-headless-core-telegram-ui.md), [ADR-0002](0002-async-first-runtime.md), [ADR-0005](0005-yaml-config-source-of-truth.md), [ADR-0013](0013-i18n-fluent.md), [ADR-0020](0020-domain-safety-and-identity.md), [ADR-0022](0022-filesystem-scan-contracts.md), [ADR-0023](0023-android-transport-implementation.md), [ADR-0025](0025-config-schema-and-atomic-updates.md); amended by [ADR-0027](0027-music-catalog-ingestion-slice.md))
 - **Date:** 2026-11-14
 - **Source:** agreed plan `.kilo/plans/1794486504329-application-tasks-device-slice.md`; current application/DB/bootstrap/CLI implementation
 
@@ -236,3 +236,16 @@ checks. Android hardware smoke is opt-in, not ordinary CI. Before downgrade,
 stop the executor and preserve the database: downgrade to `0001` deletes the
 new journal history, not existing track/playlist data. No rollout or final
 quality checks are asserted by this documentation update.
+
+## Amendment 2026-11-18 (catalog task kind)
+
+- `TaskKind.CATALOG_SCAN` was added with payload version 2 for its
+  context/progress/summary. All `device_scan` v1 payloads remain decodable; a
+  task record rejects a payload version that does not match its kind.
+- Catalog tasks write monotonic progress counters atomically with track batches
+  and do not run the device-scan progress pump. Already committed batches
+  survive cancellation and failure.
+- `latest_for_device` defaults to `device_scan`, so catalog history never
+  replaces the read-only device card history.
+- The catalog slice itself (metadata, hashing, temporary files, reconciliation
+  and read commands) is specified by [ADR-0027](0027-music-catalog-ingestion-slice.md).

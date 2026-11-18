@@ -16,7 +16,9 @@ from syncope.db.models.tracks import TrackLocationRow, TrackRow
 from syncope.db.repositories.protocols import LocationResolverProtocol
 from syncope.domain.sorting import SortOrder
 from syncope.domain.tracks.filters import (
+    AfterTrackIdFilter,
     CanonicalTrackLocationFilter,
+    DeviceTrackFilter,
     DeviceTrackLocationFilter,
     DurationTrackFilter,
     FilenameTrackFilter,
@@ -27,7 +29,9 @@ from syncope.domain.tracks.filters import (
     RelativeTrackLocationFilter,
     SortTracksFilter,
     TagTrackFilter,
+    TextTrackFilter,
     TrackFilter,
+    TrackIdFilter,
     TrackInPlaylistFilter,
     TrackQuery,
     TrackSortField,
@@ -94,6 +98,20 @@ def _location_exists(*predicates: ColumnElement[bool]) -> ColumnElement[bool]:
 
 
 def _predicate(item: TrackFilter, resolver: LocationResolverProtocol | None) -> ColumnElement[bool]:
+    if isinstance(item, TrackIdFilter):
+        return TrackRow.track_id == item.track_id.value
+    if isinstance(item, AfterTrackIdFilter):
+        return TrackRow.track_id > item.track_id.value
+    if isinstance(item, DeviceTrackFilter):
+        return _location_exists(TrackLocationRow.device_id == item.device_id.value)
+    if isinstance(item, TextTrackFilter):
+        needle = item.text.strip().casefold()
+        return or_(
+            func.instr(TrackRow.artist_fold, needle) > 0,
+            func.instr(TrackRow.title_fold, needle) > 0,
+            func.instr(TrackRow.album_fold, needle) > 0,
+            func.instr(TrackRow.filename_fold, needle) > 0,
+        )
     if isinstance(item, DurationTrackFilter):
         return TrackRow.duration == item.duration
     if isinstance(item, FilenameTrackFilter):

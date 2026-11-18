@@ -12,7 +12,17 @@ from typing import Any
 
 from syncope.application.dto.devices import DeviceCard
 from syncope.application.dto.serialization import card_to_dict, event_to_dict, record_to_dict
-from syncope.application.dto.tasks import TaskEvent, TaskProgress, TaskRecord, TaskState, escape_control
+from syncope.application.dto.tasks import (
+    CatalogTaskProgress,
+    CatalogTaskSummary,
+    TaskEvent,
+    TaskProgress,
+    TaskRecord,
+    TaskState,
+    TaskSummary,
+    escape_control,
+)
+from syncope.domain.tracks.models import Track
 
 EXIT_OK = 0
 EXIT_INVALID = 2
@@ -33,9 +43,72 @@ def _ts(value: object) -> str:
 
 def format_progress(task_id: str, progress: TaskProgress) -> str:
     """Monotonic counters without an invented percentage."""
-    location = progress.path or progress.root or ""
-    suffix = f" {escape_control(location)}" if location else ""
+    if progress.path:
+        suffix = f" path={escape_control(progress.path)}"
+    elif progress.root:
+        suffix = f" root={escape_control(progress.root)}"
+    else:
+        suffix = ""
     return f"[{task_id}] directories={progress.directories} files={progress.files} issues={progress.issues}{suffix}"
+
+
+def format_catalog_progress(task_id: str, progress: CatalogTaskProgress) -> str:
+    """Catalog counters committed with the latest batch."""
+    suffix = f" path={escape_control(progress.path)}" if progress.path else ""
+    return (
+        f"[{task_id}] scanned={progress.scanned} eligible={progress.eligible} processed={progress.processed} "
+        f"created={progress.created} updated={progress.updated} skipped={progress.skipped} "
+        f"metadata_errors={progress.metadata_errors} hash_errors={progress.hash_errors}{suffix}"
+    )
+
+
+def format_track_line(track: Track) -> str:
+    """One catalog row: stable id, format, duration and primary filename."""
+    tags = track.tags
+    artist = escape_control(tags.artist) if tags.artist else "-"
+    title = escape_control(tags.title) if tags.title else "-"
+    track_format = "-" if tags.format is None else tags.format.value
+    deleted = " deleted" if track.is_deleted else ""
+    return (
+        f"{track.track_id.value}  {track_format}  {track.duration.get_duration_text()}  "
+        f"{artist} - {title}  {escape_control(track.filename)}{deleted}"
+    )
+
+
+def format_track(track: Track) -> str:
+    """Detailed track view including per-location observations."""
+    lines = [format_track_line(track)]
+    lines.append(f"meta_hash: {track.meta_hash.value}")
+    if track.tags.album is not None:
+        lines.append(f"album: {escape_control(track.tags.album)}")
+    if track.tags.album_artist is not None:
+        lines.append(f"album_artist: {escape_control(track.tags.album_artist)}")
+    if track.tags.year is not None:
+        lines.append(f"year: {track.tags.year}")
+    if track.tags.bitrate is not None:
+        lines.append(f"bitrate: {track.tags.bitrate}")
+    observations = {item.location: item for item in track.observations}
+    if track.locations is None:
+        lines.append("locations: not scanned")
+    elif not track.locations:
+        lines.append("locations: none")
+    else:
+        lines.append("locations:")
+        for location in sorted(track.locations, key=lambda item: (item.device_id.value, item.raw_path)):
+            lines.append(f"  - [{location.device_id.value}] {escape_control(location.raw_path)}")
+            observation = observations.get(location)
+            if observation is None:
+                lines.append("    facts: unknown (legacy)")
+                continue
+            lines.append(
+                f"    size={observation.size} mtime={observation.modified_at.isoformat()} "
+                f"observed={observation.last_observed_at.isoformat()} task={observation.source_task_id}"
+            )
+            lines.append(
+                f"    fast_hash={'yes' if observation.fast_hash else 'no'} "
+                f"full_hash={'yes' if observation.full_hash else 'no'}"
+            )
+    return "\n".join(lines)
 
 
 def format_device_line(card: DeviceCard) -> str:
@@ -45,7 +118,7 @@ def format_device_line(card: DeviceCard) -> str:
     if card.last_scan is not None:
         scan = card.last_scan
         summary = scan.summary
-        counters = "-" if summary is None else f"files={summary.files} issues={summary.issues}"
+        counters = f"files={summary.files} issues={summary.issues}" if isinstance(summary, TaskSummary) else "-"
         last = f"{scan.state.value} at {scan.created_at.isoformat()} {counters}"
     status = "runnable" if card.runnable else f"unavailable ({escape_control(card.unavailable_reason or '')})"
     return (
@@ -78,7 +151,14 @@ def format_device_card(card: DeviceCard) -> str:
 def format_task_line(record: TaskRecord) -> str:
     """One history row."""
     summary = record.summary
-    counters = "-" if summary is None else f"files={summary.files} dirs={summary.directories} issues={summary.issues}"
+    if isinstance(summary, CatalogTaskSummary):
+        counters = (
+            f"scanned={summary.scanned} created={summary.created} updated={summary.updated} skipped={summary.skipped}"
+        )
+    else:
+        counters = (
+            "-" if summary is None else f"files={summary.files} dirs={summary.directories} issues={summary.issues}"
+        )
     complete = record.complete
     completeness = "-" if complete is None else ("partial" if not complete else "complete")
     return (
@@ -95,13 +175,19 @@ def format_task(record: TaskRecord) -> str:
         f"started: {_ts(record.started_at)}  finished: {_ts(record.finished_at)}  updated: {record.updated_at}"
     )
     if record.progress is not None:
-        lines.append("progress: " + format_progress(record.task_id.value, record.progress).split("] ", 1)[-1])
+        if isinstance(record.progress, CatalogTaskProgress):
+            lines.append(
+                "progress: " + format_catalog_progress(record.task_id.value, record.progress).split("] ", 1)[-1]
+            )
+        else:
+            lines.append("progress: " + format_progress(record.task_id.value, record.progress).split("] ", 1)[-1])
     if record.summary is not None:
         summary = record.summary
         lines.append(f"duration_seconds: {summary.duration_seconds:.3f}")
         lines.append(f"dropped_diagnostics: {summary.dropped_diagnostics}")
+        label = "diagnostic" if isinstance(summary, CatalogTaskSummary) else "issue"
         for item in summary.diagnostics:
-            lines.append(f"  issue [{item.kind}] {escape_control(item.path)}: {escape_control(item.message)}")
+            lines.append(f"  {label} [{item.kind}] {escape_control(item.path)}: {escape_control(item.message)}")
     if record.error is not None:
         lines.append(f"error [{record.error.code}]: {escape_control(record.error.message)}")
     if record.state is TaskState.INTERRUPTED:

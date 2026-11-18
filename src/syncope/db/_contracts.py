@@ -3,7 +3,9 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from syncope.application.catalog.ports import CatalogRepositoryProtocol
     from syncope.db.repositories._regex import SubprocessRegexExecutor
+    from syncope.db.repositories.catalog import SqlCatalogRepository
     from syncope.db.repositories.playlists import SqlPlaylistRepository
     from syncope.db.repositories.protocols import LocationResolverProtocol, RegexExecutorProtocol
     from syncope.db.repositories.resolver import DeviceLocationResolver
@@ -14,6 +16,9 @@ if TYPE_CHECKING:
     from syncope.domain.tracks.protocols import TrackRepositoryProtocol
 
     def _track_repository(repository: SqlTrackRepository) -> TrackRepositoryProtocol:
+        return repository
+
+    def _catalog_repository(repository: SqlCatalogRepository) -> CatalogRepositoryProtocol:
         return repository
 
     def _playlist_repository(repository: SqlPlaylistRepository) -> PlaylistRepositoryProtocol:

@@ -15,10 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from syncope.application.dto.serialization import error_to_dict, progress_to_dict, summary_to_dict
 from syncope.application.dto.tasks import (
     MAX_PAGE_SIZE,
+    CatalogTaskProgress,
     TaskCursor,
     TaskEvent,
     TaskEventDraft,
     TaskId,
+    TaskKind,
     TaskPage,
     TaskProgress,
     TaskRecord,
@@ -132,7 +134,12 @@ class SqlTaskJournalRepository:
         await self._append(record.task_id, event)
         await self._session.flush()
 
-    async def write_progress(self, task_id: TaskId, progress: TaskProgress, now: datetime) -> bool:
+    async def write_progress(
+        self,
+        task_id: TaskId,
+        progress: TaskProgress | CatalogTaskProgress,
+        now: datetime,
+    ) -> bool:
         """Update counters only for a running task; returns whether a row changed."""
         result = await self._session.execute(
             update(TaskJournalRow)
@@ -186,11 +193,25 @@ class SqlTaskJournalRepository:
         rows = (await self._session.execute(query)).scalars()
         return tuple(to_event(row) for row in rows)
 
-    async def latest_for_device(self, device_id: DeviceId) -> TaskRecord | None:
-        """Newest scan record of a device id, regardless of the current registry."""
+    async def latest_for_device(
+        self,
+        device_id: DeviceId,
+        *,
+        kind: TaskKind | None = TaskKind.DEVICE_SCAN,
+    ) -> TaskRecord | None:
+        """Newest scan record of a device id, filtered by task kind."""
+        query = select(TaskJournalRow).where(TaskJournalRow.device_id == device_id.value)
+        if kind is not None:
+            query = query.where(TaskJournalRow.kind == kind.value)
+        query = query.order_by(TaskJournalRow.created_at.desc(), TaskJournalRow.task_id.desc()).limit(1)
+        row = (await self._session.execute(query)).scalars().first()
+        return None if row is None else to_record(row)
+
+    async def latest(self, kind: TaskKind) -> TaskRecord | None:
+        """Newest record of one task kind across all devices."""
         query = (
             select(TaskJournalRow)
-            .where(TaskJournalRow.device_id == device_id.value)
+            .where(TaskJournalRow.kind == kind.value)
             .order_by(TaskJournalRow.created_at.desc(), TaskJournalRow.task_id.desc())
             .limit(1)
         )

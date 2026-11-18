@@ -1,6 +1,6 @@
 """Task journal, scan execution, cancellation and recovery (ADR-0026)."""
 
-from syncope.application.tasks.diagnostics import build_summary
+from syncope.application.tasks.diagnostics import build_catalog_summary, build_summary
 from syncope.application.tasks.manager import ProgressPresenter, TaskManager, TaskOutcome
 from syncope.application.tasks.ports import (
     Clock,
@@ -20,6 +20,7 @@ __all__ = [
     "TaskOutcome",
     "TaskUnitOfWorkFactory",
     "TaskUnitOfWorkProtocol",
+    "build_catalog_summary",
     "build_summary",
     "recover_unfinished",
 ]

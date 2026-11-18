@@ -12,8 +12,16 @@ import asyncio
 import sys
 from collections.abc import Sequence
 
-from syncope.application.dto.serialization import card_to_dict
-from syncope.application.dto.tasks import TaskCursor, TaskId, TaskProgress, TaskState, escape_control
+from syncope.application.dto.catalog import DEFAULT_CATALOG_LIMIT, CatalogScanOutcome, TrackCursor
+from syncope.application.dto.serialization import card_to_dict, track_to_dict
+from syncope.application.dto.tasks import (
+    CatalogTaskProgress,
+    TaskCursor,
+    TaskId,
+    TaskProgress,
+    TaskState,
+    escape_control,
+)
 from syncope.application.errors import (
     ExecutorBusyError,
     InvalidRequestError,
@@ -24,12 +32,21 @@ from syncope.bootstrap.runtime import open_runtime
 from syncope.config.errors import ConfigError
 from syncope.db.errors import DatabaseError
 from syncope.domain.devices.models import DeviceId
-from syncope.exceptions import SyncopeBaseError
+from syncope.domain.tracks.models import TrackId
+from syncope.exceptions import DomainError, SyncopeBaseError
 from syncope.logging.errors import LoggingError
 from syncope.ui.cli import render
 
 DEFAULT_LIMIT = 50
 PRESENTER_INTERVAL = 0.5
+
+
+def _add_catalog_page_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--device", help="restrict to one device id")
+    parser.add_argument("--limit", type=int, default=DEFAULT_CATALOG_LIMIT)
+    parser.add_argument("--cursor", help="opaque continuation cursor")
+    parser.add_argument("--include-deleted", action="store_true", help="include soft-deleted tracks")
+    parser.add_argument("--json", action="store_true", help="write one JSON document to stdout")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -49,6 +66,20 @@ def build_parser() -> argparse.ArgumentParser:
     scan = subcommands.add_parser("scan", help="scan one device in the foreground")
     scan.add_argument("device_id")
     scan.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+
+    catalog = subcommands.add_parser("catalog", help="music catalog ingestion and queries")
+    catalog_commands = catalog.add_subparsers(dest="subcommand", required=True)
+    catalog_scan = catalog_commands.add_parser("scan", help="catalog one device in the foreground")
+    catalog_scan.add_argument("device_id")
+    catalog_scan.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+    catalog_list = catalog_commands.add_parser("list", help="list catalogued tracks")
+    _add_catalog_page_arguments(catalog_list)
+    catalog_show = catalog_commands.add_parser("show", help="show one track with location facts")
+    catalog_show.add_argument("track_id")
+    catalog_show.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+    catalog_search = catalog_commands.add_parser("search", help="literal substring search in the catalog")
+    catalog_search.add_argument("text")
+    _add_catalog_page_arguments(catalog_search)
 
     tasks = subcommands.add_parser("tasks", help="task history")
     task_commands = tasks.add_subparsers(dest="subcommand", required=True)
@@ -70,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 async def _devices_list(args: argparse.Namespace) -> int:
     async with open_runtime(config_path=args.config) as runtime:
-        cards = await runtime.catalog.list_devices()
+        cards = await runtime.device_catalog.list_devices()
     if args.json:
         print(render.dump_json(render.devices_json(cards)))
     else:
@@ -81,7 +112,7 @@ async def _devices_list(args: argparse.Namespace) -> int:
 
 async def _devices_show(args: argparse.Namespace) -> int:
     async with open_runtime(config_path=args.config) as runtime:
-        card = await runtime.catalog.show_device(DeviceId(args.device_id))
+        card = await runtime.device_catalog.show_device(DeviceId(args.device_id))
     if args.json:
         print(render.dump_json(card_to_dict(card)))
     else:
@@ -93,13 +124,16 @@ async def _scan(args: argparse.Namespace) -> int:
     last_print = 0.0
     task_id = ""
 
-    async def present(progress: TaskProgress) -> None:
+    async def present(progress: TaskProgress | CatalogTaskProgress) -> None:
         nonlocal last_print
         now = asyncio.get_running_loop().time()
         if now - last_print < PRESENTER_INTERVAL:
             return
         last_print = now
-        print(render.format_progress(task_id, progress), file=sys.stderr, flush=True)
+        if isinstance(progress, TaskProgress):
+            print(render.format_progress(task_id, progress), file=sys.stderr, flush=True)
+        else:
+            print(render.format_catalog_progress(task_id, progress), file=sys.stderr, flush=True)
 
     async with open_runtime(config_path=args.config, execute=True) as runtime:
         record = await runtime.manager.submit_scan(DeviceId(args.device_id), on_progress=present)
@@ -122,9 +156,137 @@ async def _scan(args: argparse.Namespace) -> int:
             print(render.dump_json(render.task_json(outcome.record)))
         else:
             print(render.format_task(outcome.record))
-            if outcome.result is not None:
+            if outcome.result is not None and not isinstance(outcome.result, CatalogScanOutcome):
                 print(f"observed {len(outcome.result.entries)} entries (full list is not persisted)")
         return render.scan_exit_code(outcome.record)
+
+
+def _catalog_device_id(text: str) -> DeviceId:
+    try:
+        return DeviceId(text)
+    except DomainError as exc:
+        raise InvalidRequestError("invalid device id") from exc
+
+
+def _catalog_track_id(text: str) -> TrackId:
+    try:
+        return TrackId(text)
+    except DomainError as exc:
+        raise InvalidRequestError("invalid track id") from exc
+
+
+async def _catalog_scan(args: argparse.Namespace) -> int:
+    last_print = 0.0
+    task_id = ""
+
+    async def present(progress: TaskProgress | CatalogTaskProgress) -> None:
+        nonlocal last_print
+        now = asyncio.get_running_loop().time()
+        if now - last_print < PRESENTER_INTERVAL:
+            return
+        last_print = now
+        if isinstance(progress, CatalogTaskProgress):
+            print(render.format_catalog_progress(task_id, progress), file=sys.stderr, flush=True)
+        else:
+            print(render.format_progress(task_id, progress), file=sys.stderr, flush=True)
+
+    async with open_runtime(config_path=args.config, execute=True) as runtime:
+        record = await runtime.manager.submit_catalog_scan(_catalog_device_id(args.device_id), on_progress=present)
+        task_id = record.task_id.value
+        if args.json:
+            print(f"task {task_id}", file=sys.stderr, flush=True)
+        else:
+            print(f"Task {task_id}", flush=True)
+        try:
+            outcome = await runtime.manager.await_result(record.task_id)
+        except asyncio.CancelledError:
+            cancelled = await runtime.manager.request_cancellation(record.task_id)
+            if args.json:
+                print(render.dump_json(render.task_json(cancelled)))
+            else:
+                print(f"Cancelled {task_id}")
+            return render.EXIT_CANCELLED
+        if args.json:
+            print(render.dump_json(render.task_json(outcome.record)))
+        else:
+            print(render.format_task(outcome.record))
+        return render.scan_exit_code(outcome.record)
+
+
+def _catalog_page_args(args: argparse.Namespace) -> tuple[DeviceId | None, TrackCursor | None]:
+    device_id = None if args.device is None else _catalog_device_id(args.device)
+    cursor = TrackCursor.decode(args.cursor) if args.cursor else None
+    return device_id, cursor
+
+
+async def _catalog_list(args: argparse.Namespace) -> int:
+    device_id, cursor = _catalog_page_args(args)
+    async with open_runtime(config_path=args.config, with_devices=False) as runtime:
+        page = await runtime.music_catalog.list_tracks(
+            device_id=device_id,
+            limit=args.limit,
+            cursor=cursor,
+            include_deleted=args.include_deleted,
+        )
+        catalog_task = await runtime.music_catalog.latest_catalog_task(device_id)
+    if args.json:
+        print(
+            render.dump_json(
+                {
+                    "items": [track_to_dict(track) for track in page.items],
+                    "next_cursor": None if page.next_cursor is None else page.next_cursor.encode(),
+                    "catalog_task": None if catalog_task is None else render.task_json(catalog_task),
+                }
+            )
+        )
+    else:
+        for track in page.items:
+            print(render.format_track_line(track))
+        if page.next_cursor is not None:
+            print(f"next_cursor: {page.next_cursor.encode()}")
+    return render.EXIT_OK
+
+
+async def _catalog_show(args: argparse.Namespace) -> int:
+    async with open_runtime(config_path=args.config, with_devices=False) as runtime:
+        track = await runtime.music_catalog.get_track(_catalog_track_id(args.track_id))
+        catalog_task = await runtime.music_catalog.latest_catalog_task()
+    if args.json:
+        payload = track_to_dict(track)
+        payload["catalog_task"] = None if catalog_task is None else render.task_json(catalog_task)
+        print(render.dump_json(payload))
+    else:
+        print(render.format_track(track))
+    return render.EXIT_OK
+
+
+async def _catalog_search(args: argparse.Namespace) -> int:
+    device_id, cursor = _catalog_page_args(args)
+    async with open_runtime(config_path=args.config, with_devices=False) as runtime:
+        page = await runtime.music_catalog.search_tracks(
+            args.text,
+            device_id=device_id,
+            limit=args.limit,
+            cursor=cursor,
+            include_deleted=args.include_deleted,
+        )
+        catalog_task = await runtime.music_catalog.latest_catalog_task(device_id)
+    if args.json:
+        print(
+            render.dump_json(
+                {
+                    "items": [track_to_dict(track) for track in page.items],
+                    "next_cursor": None if page.next_cursor is None else page.next_cursor.encode(),
+                    "catalog_task": None if catalog_task is None else render.task_json(catalog_task),
+                }
+            )
+        )
+    else:
+        for track in page.items:
+            print(render.format_track_line(track))
+        if page.next_cursor is not None:
+            print(f"next_cursor: {page.next_cursor.encode()}")
+    return render.EXIT_OK
 
 
 async def _tasks_list(args: argparse.Namespace) -> int:
@@ -178,6 +340,10 @@ _HANDLERS = {
     ("devices", "list"): _devices_list,
     ("devices", "show"): _devices_show,
     ("scan", None): _scan,
+    ("catalog", "scan"): _catalog_scan,
+    ("catalog", "list"): _catalog_list,
+    ("catalog", "show"): _catalog_show,
+    ("catalog", "search"): _catalog_search,
     ("tasks", "list"): _tasks_list,
     ("tasks", "show"): _tasks_show,
     ("tasks", "journal"): _tasks_journal,

@@ -15,6 +15,7 @@ from syncope.application.dto.tasks import (
     TaskEvent,
     TaskEventDraft,
     TaskId,
+    TaskKind,
     TaskPage,
     TaskProgress,
     TaskRecord,
@@ -234,11 +235,23 @@ class FakeJournal(TaskJournalProtocol):
             :limit
         ]
 
-    async def latest_for_device(self, device_id: DeviceId) -> TaskRecord | None:
-        candidates = [r for r in self.records.values() if r.device_id == device_id]
+    async def latest_for_device(
+        self, device_id: DeviceId, *, kind: TaskKind | None = TaskKind.DEVICE_SCAN
+    ) -> TaskRecord | None:
+        candidates = [
+            record
+            for record in self.records.values()
+            if record.device_id == device_id and (kind is None or record.kind is kind)
+        ]
         if not candidates:
             return None
-        return max(candidates, key=lambda r: (r.created_at, r.task_id.value))
+        return max(candidates, key=lambda record: (record.created_at, record.task_id.value))
+
+    async def latest(self, kind: TaskKind) -> TaskRecord | None:
+        candidates = [record for record in self.records.values() if record.kind is kind]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda record: (record.created_at, record.task_id.value))
 
 
 class ScopedFakeJournal:
@@ -288,8 +301,16 @@ class ScopedFakeJournal:
     async def list_events(self, task_id: TaskId, *, limit: int, after_sequence: int = 0) -> tuple[TaskEvent, ...]:
         return await self._journal.list_events(task_id, limit=limit, after_sequence=after_sequence)
 
-    async def latest_for_device(self, device_id: DeviceId) -> TaskRecord | None:
-        return await self._journal.latest_for_device(device_id)
+    async def latest_for_device(
+        self,
+        device_id: DeviceId,
+        *,
+        kind: TaskKind | None = TaskKind.DEVICE_SCAN,
+    ) -> TaskRecord | None:
+        return await self._journal.latest_for_device(device_id, kind=kind)
+
+    async def latest(self, kind: TaskKind) -> TaskRecord | None:
+        return await self._journal.latest(kind)
 
 
 class FakeUoW:

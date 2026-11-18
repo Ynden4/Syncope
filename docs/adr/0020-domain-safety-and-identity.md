@@ -1,6 +1,6 @@
 # ADR-0020: Domain Identity, Path Safety and Explicit Operation Coverage
 
-- **Status:** Accepted (amends 0006–0011 and clarifies 0018; amended 2026-11-03); implementation boundaries clarified by [ADR-0026](0026-application-tasks-device-slice.md)
+- **Status:** Accepted (amends 0006–0011 and clarifies 0018; amended 2026-11-03, 2026-11-18); implementation boundaries clarified by [ADR-0026](0026-application-tasks-device-slice.md), catalog identity amended by [ADR-0027](0027-music-catalog-ingestion-slice.md)
 - **Date:** 2026-10-22
 
 ## Context
@@ -96,6 +96,23 @@ These contracts must be corrected before persistence and file executors exist.
 - Playlist repository updates use the stable `PlaylistId`; `location` is a
   separate unique physical key, not entity identity. `remove_playlists` accepts
   IDs, ignores missing IDs and processes repeated IDs once.
+
+## Amendment 2026-11-18 (catalog observations)
+
+- File size, modification time, observation time, source task and optional
+  fast/full content hashes belong to `TrackLocationObservation`, not to the
+  track. A track's observations must reference its known locations without
+  duplicates; an unscanned track cannot carry observations.
+- `FileHash` stores the algorithm, version, digest, actually hashed byte count
+  and configured prefix, so digests from different policies are not compared as
+  if they were identical.
+- One physical `(device_id, path_key)` has exactly one owning track, including
+  when that track is soft-deleted. Catalog ingestion reconciles by this key and
+  never creates a second owner; legacy multi-location tracks are reported, not
+  silently rewritten.
+- Windows keys remain case-folded and separator-normalized; Android keys remain
+  case-sensitive. The same lexical key function is used by persistence and by
+  catalog reconciliation.
 
 ## Consequences
 

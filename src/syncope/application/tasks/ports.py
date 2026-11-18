@@ -12,10 +12,12 @@ from datetime import datetime
 from typing import Protocol, Self
 
 from syncope.application.dto.tasks import (
+    CatalogTaskProgress,
     TaskCursor,
     TaskEvent,
     TaskEventDraft,
     TaskId,
+    TaskKind,
     TaskPage,
     TaskProgress,
     TaskRecord,
@@ -62,7 +64,12 @@ class TaskJournalProtocol(Protocol):
         """
         ...
 
-    async def write_progress(self, task_id: TaskId, progress: TaskProgress, now: datetime) -> bool:
+    async def write_progress(
+        self,
+        task_id: TaskId,
+        progress: TaskProgress | CatalogTaskProgress,
+        now: datetime,
+    ) -> bool:
         """Store intermediate progress only while the task is running."""
         ...
 
@@ -84,8 +91,17 @@ class TaskJournalProtocol(Protocol):
         """Ordered durable events of one task."""
         ...
 
-    async def latest_for_device(self, device_id: DeviceId) -> TaskRecord | None:
-        """Newest scan task of a device, or `None`. No link to the current registry."""
+    async def latest_for_device(
+        self,
+        device_id: DeviceId,
+        *,
+        kind: TaskKind | None = TaskKind.DEVICE_SCAN,
+    ) -> TaskRecord | None:
+        """Newest task of a device, filtered by kind. No link to the current registry."""
+        ...
+
+    async def latest(self, kind: TaskKind) -> TaskRecord | None:
+        """Newest record of one task kind across all devices."""
         ...
 
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import locale
 import math
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ DEFAULT_ADB = "adb"
 DEFAULT_TIMEOUT = 30.0
 MIN_PORT = 1
 MAX_PORT = 65535
+CONNECT_FAILURE_PREFIXES = ("cannot connect to", "failed to connect to", "unable to connect to")
 
 
 class SetupError(Exception):
@@ -74,14 +76,23 @@ def resolve_adb(binary: str) -> str:
     return resolved
 
 
+def _decode_adb_output(data: bytes) -> str:
+    """Decode adb output, which is UTF-8 even on non-UTF-8 Windows locales."""
+    for encoding in ("utf-8", locale.getpreferredencoding(False)):
+        try:
+            return data.decode(encoding)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
 def _run(adb: str, args: list[str], *, timeout: float, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run adb with an argument list and without a shell."""
     try:
-        return subprocess.run(
+        completed = subprocess.run(
             [adb, *args],
-            input=stdin,
+            input=None if stdin is None else stdin.encode("utf-8"),
             capture_output=True,
-            text=True,
             timeout=timeout,
             shell=False,
             check=False,
@@ -90,6 +101,12 @@ def _run(adb: str, args: list[str], *, timeout: float, stdin: str | None = None)
         raise SetupError(f"adb {' '.join(args)} timed out after {timeout:g}s") from error
     except OSError as error:
         raise SetupError(f"could not start adb: {error}") from error
+    return subprocess.CompletedProcess(
+        completed.args,
+        completed.returncode,
+        _decode_adb_output(completed.stdout or b""),
+        _decode_adb_output(completed.stderr or b""),
+    )
 
 
 def _checked(adb: str, args: list[str], *, timeout: float, stdin: str | None = None) -> str:
@@ -156,10 +173,22 @@ def command_pair(adb: str, timeout: float, pair_address: str) -> None:
     print(f"Paired with {host}:{port}")
 
 
+def _connect(adb: str, target: str, *, timeout: float) -> str:
+    """Run ``adb connect`` and reject transports adb reports as unreachable."""
+    output = _checked(adb, ["connect", target], timeout=timeout)
+    text = output.strip()
+    first_line = text.splitlines()[0].lower() if text else ""
+    if first_line.startswith(CONNECT_FAILURE_PREFIXES):
+        raise SetupError(
+            f"{text}\nWireless debugging must be enabled on the device and the port must match the one shown there."
+        )
+    return output
+
+
 def command_connect(adb: str, timeout: float, address: str) -> None:
     """Connect to an already paired wireless transport."""
     host, port = split_address(address)
-    output = _checked(adb, ["connect", f"{host}:{port}"], timeout=timeout)
+    output = _connect(adb, f"{host}:{port}", timeout=timeout)
     print(output, end="")
 
 
@@ -196,7 +225,7 @@ def command_usb_tcpip(
     host, _ = split_address(f"{device_host}:{device_port}")
     _checked(adb, ["-s", selected, "tcpip", str(device_port)], timeout=timeout)
     remote = f"{host}:{device_port}"
-    output = _checked(adb, ["connect", remote], timeout=timeout)
+    output = _connect(adb, remote, timeout=timeout)
     print(output, end="")
     state = _checked(adb, ["-s", remote, "get-state"], timeout=timeout).strip()
     if state != "device":
@@ -210,6 +239,14 @@ def command_usb_tcpip(
     print(f"TCP/IP transport ready: {remote}")
     print("Use the device serial or this transport identifier explicitly in Syncope.")
     print("Disable the mode later with: adb -s SERIAL usb")
+
+
+def _configure_output() -> None:
+    """Write UTF-8 so adb messages stay readable in piped terminals too."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -244,6 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     """Run one setup action and return a process exit code."""
+    _configure_output()
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

@@ -202,7 +202,7 @@ async def test_runtime_freezes_yaml_and_catalog_does_not_acquire_transport(tmp_p
     provider = FakeProvider()
     provider.devices["pc"] = WaitingDevice(gate=release)
     async with open_runtime(config_path=str(path), execute=True, env={}, transports=provider) as runtime:
-        cards = await runtime.catalog.list_devices()
+        cards = await runtime.device_catalog.list_devices()
         assert len(cards) == 1 and cards[0].availability.value == "unknown"
         assert provider.calls == 0
         before = runtime.manager.validate_scan(DeviceId("pc"))

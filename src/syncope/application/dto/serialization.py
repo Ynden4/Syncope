@@ -11,7 +11,11 @@ from typing import Any
 
 from syncope.application.dto.devices import AdbScanOptions, DeviceCard, ScanOptions
 from syncope.application.dto.tasks import (
+    CATALOG_PAYLOAD_VERSION,
     PAYLOAD_VERSION,
+    CatalogTaskContext,
+    CatalogTaskProgress,
+    CatalogTaskSummary,
     TaskContext,
     TaskDiagnostic,
     TaskError,
@@ -22,6 +26,7 @@ from syncope.application.dto.tasks import (
 )
 from syncope.application.errors import InvalidTaskDataError
 from syncope.domain.devices.models import DeviceId, DeviceKind, DeviceRoot
+from syncope.domain.tracks.models import FileHash, Track, TrackLocationObservation
 
 
 def _dt(value: datetime | None) -> str | None:
@@ -76,8 +81,25 @@ def options_from_dict(data: dict[str, Any]) -> ScanOptions:
     )
 
 
-def context_to_dict(context: TaskContext) -> dict[str, Any]:
+def context_to_dict(context: TaskContext | CatalogTaskContext) -> dict[str, Any]:
     """Request context: device, root mapping, options and config fingerprint."""
+    if isinstance(context, CatalogTaskContext):
+        return {
+            "v": CATALOG_PAYLOAD_VERSION,
+            "device_id": context.device_id.value,
+            "device_name": context.device_name,
+            "device_kind": context.device_kind.value,
+            "roots": [list(root) for root in context.roots],
+            "excluded": [list(root) for root in context.excluded],
+            "audio_extensions": list(context.audio_extensions),
+            "fast_hash_bytes": context.fast_hash_bytes,
+            "full_hash_enabled": context.full_hash_enabled,
+            "batch_size": context.batch_size,
+            "max_cache_bytes": context.max_cache_bytes,
+            "max_file_bytes": context.max_file_bytes,
+            "fingerprint": context.fingerprint,
+            "scope": context.scope,
+        }
     return {
         "v": PAYLOAD_VERSION,
         "device_id": context.device_id.value,
@@ -91,8 +113,25 @@ def context_to_dict(context: TaskContext) -> dict[str, Any]:
     }
 
 
-def context_from_dict(data: dict[str, Any]) -> TaskContext:
-    """Rebuild the stored request context."""
+def context_from_dict(data: dict[str, Any]) -> TaskContext | CatalogTaskContext:
+    """Rebuild the stored request context; v1 and v2 are decoded explicitly."""
+    version = data.get("v")
+    if version == CATALOG_PAYLOAD_VERSION:
+        return CatalogTaskContext(
+            device_id=DeviceId(data["device_id"]),
+            device_name=data["device_name"],
+            device_kind=DeviceKind(data["device_kind"]),
+            roots=tuple((slot, raw) for slot, raw in data["roots"]),
+            excluded=tuple((slot, raw) for slot, raw in data["excluded"]),
+            audio_extensions=tuple(data["audio_extensions"]),
+            fast_hash_bytes=data["fast_hash_bytes"],
+            full_hash_enabled=data["full_hash_enabled"],
+            batch_size=data["batch_size"],
+            max_cache_bytes=data["max_cache_bytes"],
+            max_file_bytes=data["max_file_bytes"],
+            fingerprint=data["fingerprint"],
+            scope=data["scope"],
+        )
     _check_version(data)
     return TaskContext(
         device_id=DeviceId(data["device_id"]),
@@ -106,8 +145,21 @@ def context_from_dict(data: dict[str, Any]) -> TaskContext:
     )
 
 
-def progress_to_dict(progress: TaskProgress) -> dict[str, Any]:
+def progress_to_dict(progress: TaskProgress | CatalogTaskProgress) -> dict[str, Any]:
     """Monotonic counters and the last observed path."""
+    if isinstance(progress, CatalogTaskProgress):
+        return {
+            "v": CATALOG_PAYLOAD_VERSION,
+            "scanned": progress.scanned,
+            "eligible": progress.eligible,
+            "processed": progress.processed,
+            "created": progress.created,
+            "updated": progress.updated,
+            "skipped": progress.skipped,
+            "metadata_errors": progress.metadata_errors,
+            "hash_errors": progress.hash_errors,
+            "path": progress.path,
+        }
     return {
         "v": PAYLOAD_VERSION,
         "directories": progress.directories,
@@ -118,8 +170,20 @@ def progress_to_dict(progress: TaskProgress) -> dict[str, Any]:
     }
 
 
-def progress_from_dict(data: dict[str, Any]) -> TaskProgress:
+def progress_from_dict(data: dict[str, Any]) -> TaskProgress | CatalogTaskProgress:
     """Rebuild a progress payload."""
+    if data.get("v") == CATALOG_PAYLOAD_VERSION:
+        return CatalogTaskProgress(
+            scanned=data["scanned"],
+            eligible=data["eligible"],
+            processed=data["processed"],
+            created=data["created"],
+            updated=data["updated"],
+            skipped=data["skipped"],
+            metadata_errors=data["metadata_errors"],
+            hash_errors=data["hash_errors"],
+            path=data["path"],
+        )
     _check_version(data)
     return TaskProgress(
         directories=data["directories"],
@@ -130,8 +194,26 @@ def progress_from_dict(data: dict[str, Any]) -> TaskProgress:
     )
 
 
-def summary_to_dict(summary: TaskSummary) -> dict[str, Any]:
+def summary_to_dict(summary: TaskSummary | CatalogTaskSummary) -> dict[str, Any]:
     """Final counters with bounded diagnostics."""
+    if isinstance(summary, CatalogTaskSummary):
+        return {
+            "v": CATALOG_PAYLOAD_VERSION,
+            "scanned": summary.scanned,
+            "eligible": summary.eligible,
+            "processed": summary.processed,
+            "created": summary.created,
+            "updated": summary.updated,
+            "skipped": summary.skipped,
+            "metadata_errors": summary.metadata_errors,
+            "hash_errors": summary.hash_errors,
+            "complete": summary.complete,
+            "duration_seconds": summary.duration_seconds,
+            "dropped_diagnostics": summary.dropped_diagnostics,
+            "diagnostics": [
+                {"path": item.path, "kind": item.kind, "message": item.message} for item in summary.diagnostics
+            ],
+        }
     return {
         "v": PAYLOAD_VERSION,
         "directories": summary.directories,
@@ -146,8 +228,26 @@ def summary_to_dict(summary: TaskSummary) -> dict[str, Any]:
     }
 
 
-def summary_from_dict(data: dict[str, Any]) -> TaskSummary:
+def summary_from_dict(data: dict[str, Any]) -> TaskSummary | CatalogTaskSummary:
     """Rebuild a summary payload."""
+    diagnostics = tuple(
+        TaskDiagnostic(path=item["path"], kind=item["kind"], message=item["message"]) for item in data["diagnostics"]
+    )
+    if data.get("v") == CATALOG_PAYLOAD_VERSION:
+        return CatalogTaskSummary(
+            scanned=data["scanned"],
+            eligible=data["eligible"],
+            processed=data["processed"],
+            created=data["created"],
+            updated=data["updated"],
+            skipped=data["skipped"],
+            metadata_errors=data["metadata_errors"],
+            hash_errors=data["hash_errors"],
+            complete=data["complete"],
+            duration_seconds=data["duration_seconds"],
+            dropped_diagnostics=data["dropped_diagnostics"],
+            diagnostics=diagnostics,
+        )
     _check_version(data)
     return TaskSummary(
         directories=data["directories"],
@@ -156,10 +256,7 @@ def summary_from_dict(data: dict[str, Any]) -> TaskSummary:
         complete=data["complete"],
         duration_seconds=data["duration_seconds"],
         dropped_diagnostics=data["dropped_diagnostics"],
-        diagnostics=tuple(
-            TaskDiagnostic(path=item["path"], kind=item["kind"], message=item["message"])
-            for item in data["diagnostics"]
-        ),
+        diagnostics=diagnostics,
     )
 
 
@@ -202,6 +299,70 @@ def event_to_dict(event: TaskEvent) -> dict[str, Any]:
         "timestamp": _dt(event.timestamp),
         "type": event.event_type.value,
         "payload": dict(event.payload),
+    }
+
+
+def hash_to_dict(value: FileHash | None) -> dict[str, Any] | None:
+    """Typed hash descriptor with its actual coverage."""
+    if value is None:
+        return None
+    return {
+        "algorithm": value.algorithm,
+        "version": value.version,
+        "digest": value.digest,
+        "hashed_bytes": value.hashed_bytes,
+        "prefix_bytes": value.prefix_bytes,
+    }
+
+
+def location_observation_to_dict(observation: TrackLocationObservation | None) -> dict[str, Any] | None:
+    """Last observed file facts of one location; legacy rows stay unknown."""
+    if observation is None:
+        return None
+    return {
+        "size": observation.size,
+        "modified_at": observation.modified_at.isoformat(),
+        "last_observed_at": observation.last_observed_at.isoformat(),
+        "source_task_id": observation.source_task_id,
+        "fast_hash": hash_to_dict(observation.fast_hash),
+        "full_hash": hash_to_dict(observation.full_hash),
+    }
+
+
+def track_to_dict(track: Track) -> dict[str, Any]:
+    """Full catalog view: metadata, stable identity and location observations."""
+    observations = {item.location: item for item in track.observations}
+    locations: list[dict[str, Any]] | None = None
+    if track.locations is not None:
+        locations = [
+            {
+                "device_id": location.device_id.value,
+                "raw_path": location.raw_path,
+                "observation": location_observation_to_dict(observations.get(location)),
+            }
+            for location in sorted(track.locations, key=lambda item: (item.device_id.value, item.raw_path))
+        ]
+    return {
+        "track_id": track.track_id.value,
+        "filename": track.filename,
+        "duration": track.duration.value,
+        "deleted": track.is_deleted,
+        "tags": {
+            "artist": track.tags.artist,
+            "title": track.tags.title,
+            "album": track.tags.album,
+            "album_artist": track.tags.album_artist,
+            "year": track.tags.year,
+            "track_number": track.tags.track_number,
+            "disc_number": track.tags.disc_number,
+            "bitrate": track.tags.bitrate,
+            "format": None if track.tags.format is None else track.tags.format.value,
+        },
+        "locations": locations,
+        "hash_availability": {
+            "fast": any(item.fast_hash is not None for item in track.observations),
+            "full": any(item.full_hash is not None for item in track.observations),
+        },
     }
 
 

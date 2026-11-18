@@ -13,8 +13,10 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
+from syncope.application.catalog.ports import CatalogFileReaderProtocol, CatalogReaderFactory
+from syncope.application.catalog.service import CatalogService
 from syncope.application.devices.ports import (
     DeviceRegistryProtocol,
     DeviceTransportProviderProtocol,
@@ -29,15 +31,19 @@ from syncope.bootstrap.transports import ConfigTransportProvider
 from syncope.config import (
     ConfigStore,
     DatabaseOptions,
+    catalog_policy,
     database_options,
     default_config_path,
     load_directory_pairs,
     logging_options,
+    runtime_paths,
 )
 from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import infer_base_dir
 from syncope.db import Database, verify_schema
-from syncope.domain.devices.models import DeviceId
+from syncope.domain.devices.models import DeviceId, DeviceKind
+from syncope.domain.devices.ports import BaseDevice
+from syncope.infra.cache.workspace import cleanup_orphan_runs, ensure_outside_roots
 from syncope.infra.proc.ownership import FileExecutorOwnership, InProcessExecutorOwnership, lock_path_for_url
 from syncope.logging import LoggingRuntime, start_logging
 
@@ -67,7 +73,8 @@ class CliRuntime:
     """Everything a CLI command needs, with an explicit shutdown order."""
 
     manager: TaskManager
-    catalog: DeviceCatalogService
+    device_catalog: DeviceCatalogService
+    music_catalog: CatalogService
     database: Database
     base_dir: Path
     config_path: Path
@@ -91,6 +98,33 @@ async def open_runtime(
     # `infer_base_dir` keeps relative paths independent of an arbitrary CWD.
     base_dir = infer_base_dir(store.path)
     db_options: DatabaseOptions = database_options(runtime_config, base_dir)
+    runtime_paths_config = runtime_paths(runtime_config, base_dir)
+    catalog_options = catalog_policy(runtime_config)
+
+    def build_reader(entry: DeviceEntry, device: BaseDevice) -> CatalogFileReaderProtocol:
+        local_roots = tuple(Path(root.raw) for root in entry.roots if PureWindowsPath(root.raw).drive)
+        if local_roots:
+            ensure_outside_roots(runtime_paths_config.tmp, local_roots)
+        if entry.kind is DeviceKind.WINDOWS:
+            from syncope.infra.fs.windows.catalog import WindowsCatalogFileReader
+
+            descriptor = entry.device
+            if descriptor is None:
+                raise DeviceNotRunnableError(f"device {entry.device_id.value!r} has no usable descriptor")
+            return WindowsCatalogFileReader(
+                descriptor,
+                chunk_bytes=catalog_options.hashing.read_chunk_bytes,
+            )
+        from syncope.infra.adb.catalog import AndroidCatalogFileReader
+
+        return AndroidCatalogFileReader(
+            device,
+            tmp_root=runtime_paths_config.tmp,
+            max_cache_bytes=catalog_options.hashing.max_cache_bytes,
+            chunk_bytes=catalog_options.hashing.read_chunk_bytes,
+        )
+
+    reader_factory: CatalogReaderFactory = build_reader
 
     logging_runtime: LoggingRuntime = await start_logging(logging_options(runtime_config, base_dir))
     ownership: FileExecutorOwnership | InProcessExecutorOwnership | None = None
@@ -112,7 +146,8 @@ async def open_runtime(
         else:
             registry = _EmptyRegistry()
             provider = transports if transports is not None else _NoTransports()
-        manager = TaskManager(database.unit_of_work, registry, provider)
+        music_catalog = CatalogService(database.unit_of_work, reader_factory, catalog_options)
+        manager = TaskManager(database.unit_of_work, registry, provider, catalog=music_catalog)
         if execute:
             lock_path = lock_path_for_url(db_options.url)
             if lock_path is None:
@@ -120,6 +155,7 @@ async def open_runtime(
             ownership = FileExecutorOwnership(lock_path) if lock_path is not None else InProcessExecutorOwnership()
             try:
                 ownership.acquire()
+                cleanup_orphan_runs(runtime_paths_config.tmp)
                 await manager.recover()
             except ExecutorBusyError:
                 ownership.release()
@@ -127,10 +163,11 @@ async def open_runtime(
             except BaseException:
                 ownership.release()
                 raise
-        catalog = DeviceCatalogService(registry, provider, database.unit_of_work)
+        device_catalog = DeviceCatalogService(registry, provider, database.unit_of_work)
         yield CliRuntime(
             manager=manager,
-            catalog=catalog,
+            device_catalog=device_catalog,
+            music_catalog=music_catalog,
             database=database,
             base_dir=base_dir,
             config_path=store.path,

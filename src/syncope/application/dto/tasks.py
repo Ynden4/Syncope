@@ -29,12 +29,16 @@ from syncope.application.errors import (
 from syncope.domain.devices.models import DeviceId, DeviceKind
 
 PAYLOAD_VERSION = 1
-"""Version of the serialized context/progress/summary/error payloads."""
+"""Version of the serialized `device_scan` context/progress/summary/error payloads."""
+
+CATALOG_PAYLOAD_VERSION = 2
+"""Version of the serialized `catalog_scan` payloads; v1 decoders stay supported."""
 
 MAX_DIAGNOSTICS = 100
 MAX_MESSAGE_LENGTH = 300
 MAX_ERROR_MESSAGE_LENGTH = 500
 MAX_PAGE_SIZE = 500
+MAX_CATALOG_BATCH = 100
 
 
 _ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
@@ -88,6 +92,12 @@ class TaskKind(StrEnum):
     """Kind of work recorded in the journal."""
 
     DEVICE_SCAN = "device_scan"
+    CATALOG_SCAN = "catalog_scan"
+
+    @property
+    def payload_version(self) -> int:
+        """Serialized payload version required by this task kind."""
+        return CATALOG_PAYLOAD_VERSION if self is TaskKind.CATALOG_SCAN else PAYLOAD_VERSION
 
 
 class TaskState(StrEnum):
@@ -174,6 +184,86 @@ class TaskProgress:
 
 
 @dataclass(frozen=True, slots=True)
+class CatalogTaskContext:
+    """Effective catalog scan request; no secrets and no device serials."""
+
+    device_id: DeviceId
+    device_name: str
+    device_kind: DeviceKind
+    roots: tuple[tuple[str, str], ...]
+    excluded: tuple[tuple[str, str], ...]
+    audio_extensions: tuple[str, ...]
+    fast_hash_bytes: int | None
+    full_hash_enabled: bool
+    batch_size: int
+    max_cache_bytes: int
+    max_file_bytes: int
+    fingerprint: str
+    scope: str = "library"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "roots", tuple(self.roots))
+        object.__setattr__(self, "excluded", tuple(self.excluded))
+        object.__setattr__(self, "audio_extensions", tuple(self.audio_extensions))
+        if not self.audio_extensions:
+            raise InvalidTaskDataError("catalog context requires at least one audio extension")
+        if self.fast_hash_bytes is not None and (type(self.fast_hash_bytes) is not int or self.fast_hash_bytes <= 0):
+            raise InvalidTaskDataError("fast hash size must be a positive integer or None")
+        for name, value in (
+            ("batch_size", self.batch_size),
+            ("max_cache_bytes", self.max_cache_bytes),
+            ("max_file_bytes", self.max_file_bytes),
+        ):
+            if type(value) is not int or value <= 0:
+                raise InvalidTaskDataError(f"{name} must be a positive integer")
+        if self.batch_size > MAX_CATALOG_BATCH:
+            raise InvalidTaskDataError(f"batch_size must not exceed {MAX_CATALOG_BATCH}")
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogTaskProgress:
+    """Monotonic catalog counters committed atomically with each track batch."""
+
+    scanned: int = 0
+    eligible: int = 0
+    processed: int = 0
+    created: int = 0
+    updated: int = 0
+    skipped: int = 0
+    metadata_errors: int = 0
+    hash_errors: int = 0
+    path: str | None = None
+
+    def __post_init__(self) -> None:
+        counters = (
+            self.scanned,
+            self.eligible,
+            self.processed,
+            self.created,
+            self.updated,
+            self.skipped,
+            self.metadata_errors,
+            self.hash_errors,
+        )
+        if any(type(value) is not int or value < 0 for value in counters):
+            raise InvalidTaskDataError("catalog progress counters must be non-negative integers")
+
+    def merged(self, other: CatalogTaskProgress) -> CatalogTaskProgress:
+        """Combine two observations so that no counter ever decreases."""
+        return CatalogTaskProgress(
+            scanned=max(self.scanned, other.scanned),
+            eligible=max(self.eligible, other.eligible),
+            processed=max(self.processed, other.processed),
+            created=max(self.created, other.created),
+            updated=max(self.updated, other.updated),
+            skipped=max(self.skipped, other.skipped),
+            metadata_errors=max(self.metadata_errors, other.metadata_errors),
+            hash_errors=max(self.hash_errors, other.hash_errors),
+            path=other.path,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class TaskDiagnostic:
     """One bounded, escaped scan issue."""
 
@@ -215,6 +305,45 @@ class TaskSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class CatalogTaskSummary:
+    """Final catalog counters; `complete` means enumeration and processing were clean."""
+
+    scanned: int
+    eligible: int
+    processed: int
+    created: int
+    updated: int
+    skipped: int
+    metadata_errors: int
+    hash_errors: int
+    complete: bool
+    duration_seconds: float
+    diagnostics: tuple[TaskDiagnostic, ...] = ()
+    dropped_diagnostics: int = 0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
+        counters = (
+            self.scanned,
+            self.eligible,
+            self.processed,
+            self.created,
+            self.updated,
+            self.skipped,
+            self.metadata_errors,
+            self.hash_errors,
+        )
+        if any(type(value) is not int or value < 0 for value in counters):
+            raise InvalidTaskDataError("catalog summary counters must be non-negative integers")
+        if not isinstance(self.complete, bool):
+            raise InvalidTaskDataError("summary completeness must be a boolean")
+        if self.dropped_diagnostics < 0 or self.duration_seconds < 0 or not math.isfinite(self.duration_seconds):
+            raise InvalidTaskDataError("summary duration and dropped count must not be negative")
+        if len(self.diagnostics) > MAX_DIAGNOSTICS:
+            raise InvalidTaskDataError("too many stored diagnostics")
+
+
+@dataclass(frozen=True, slots=True)
 class TaskError:
     """Structured failure: a stable code plus a bounded message. Never a traceback."""
 
@@ -238,19 +367,33 @@ class TaskRecord:
     version: int
     created_at: datetime
     updated_at: datetime
-    context: TaskContext
+    context: TaskContext | CatalogTaskContext
     started_at: datetime | None = None
     finished_at: datetime | None = None
-    progress: TaskProgress | None = None
-    summary: TaskSummary | None = None
+    progress: TaskProgress | CatalogTaskProgress | None = None
+    summary: TaskSummary | CatalogTaskSummary | None = None
     error: TaskError | None = None
     payload_version: int = PAYLOAD_VERSION
 
     def __post_init__(self) -> None:
         if type(self.version) is not int or self.version < 1:
             raise InvalidTaskDataError("task version must be a positive integer")
-        if type(self.payload_version) is not int or self.payload_version != PAYLOAD_VERSION:
-            raise InvalidTaskDataError("unsupported task payload version")
+        if type(self.payload_version) is not int or self.payload_version != self.kind.payload_version:
+            raise InvalidTaskDataError("unsupported task payload version for this task kind")
+        if self.kind is TaskKind.CATALOG_SCAN:
+            if not isinstance(self.context, CatalogTaskContext):
+                raise InvalidTaskDataError("catalog tasks require a catalog context")
+            if self.progress is not None and not isinstance(self.progress, CatalogTaskProgress):
+                raise InvalidTaskDataError("catalog tasks require catalog progress")
+            if self.summary is not None and not isinstance(self.summary, CatalogTaskSummary):
+                raise InvalidTaskDataError("catalog tasks require a catalog summary")
+        else:
+            if not isinstance(self.context, TaskContext):
+                raise InvalidTaskDataError("device scans require a scan context")
+            if self.progress is not None and not isinstance(self.progress, TaskProgress):
+                raise InvalidTaskDataError("device scans require scan progress")
+            if self.summary is not None and not isinstance(self.summary, TaskSummary):
+                raise InvalidTaskDataError("device scans require a scan summary")
         object.__setattr__(self, "created_at", ensure_utc(self.created_at, "created_at"))
         object.__setattr__(self, "updated_at", ensure_utc(self.updated_at, "updated_at"))
         if self.started_at is not None:
@@ -271,7 +414,7 @@ class TaskRecord:
         """`pending -> running`."""
         return self._next(TaskState.RUNNING, now, started_at=now)
 
-    def succeed(self, now: datetime, summary: TaskSummary) -> TaskRecord:
+    def succeed(self, now: datetime, summary: TaskSummary | CatalogTaskSummary) -> TaskRecord:
         """`running -> succeeded` with the final summary."""
         return self._next(TaskState.SUCCEEDED, now, finished_at=now, summary=summary)
 

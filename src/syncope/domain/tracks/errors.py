@@ -17,3 +17,7 @@ class TrackNotInListError(DomainError):
 
 class InvalidTrackFilterError(DomainError):
     """Raised when a track filter has inconsistent parameters."""
+
+
+class InvalidTrackObservationError(DomainError):
+    """Raised when a location observation is inconsistent with the track."""

@@ -1,4 +1,4 @@
-"""Mapping between `Track` entities and ORM rows."""
+"""Mapping between `Track` entities and ORM rows (ADR-0027)."""
 
 from __future__ import annotations
 
@@ -6,10 +6,19 @@ from typing import Any
 
 from syncope.db._paths import location_keys
 from syncope.db.errors import DatabaseMappingError, DuplicateLocationError
+from syncope.db.mappers.tasks import from_db_datetime, to_db_datetime
 from syncope.db.models.tracks import TrackLocationRow, TrackRow
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.paths.models import DeviceLocation
-from syncope.domain.tracks.models import Track, TrackDuration, TrackFormat, TrackId, TrackTags
+from syncope.domain.tracks.models import (
+    FileHash,
+    Track,
+    TrackDuration,
+    TrackFormat,
+    TrackId,
+    TrackLocationObservation,
+    TrackTags,
+)
 from syncope.exceptions import DomainError
 
 
@@ -42,10 +51,69 @@ def track_scalar_values(track: Track) -> dict[str, Any]:
     }
 
 
+def _hash_values(prefix: str, value: FileHash | None) -> dict[str, Any]:
+    return {
+        f"{prefix}_algorithm": None if value is None else value.algorithm,
+        f"{prefix}_version": None if value is None else value.version,
+        f"{prefix}_digest": None if value is None else value.digest,
+        f"{prefix}_bytes": None if value is None else value.hashed_bytes,
+        f"{prefix}_prefix_bytes": None if value is None else value.prefix_bytes,
+    }
+
+
+def _hash_from_row(row: TrackLocationRow, prefix: str) -> FileHash | None:
+    algorithm = getattr(row, f"{prefix}_algorithm")
+    if algorithm is None:
+        return None
+    version = getattr(row, f"{prefix}_version")
+    digest = getattr(row, f"{prefix}_digest")
+    hashed_bytes = getattr(row, f"{prefix}_bytes")
+    if version is None or digest is None or hashed_bytes is None:
+        raise DatabaseMappingError(f"track location hash {prefix!r} is incomplete")
+    return FileHash(
+        digest=digest,
+        hashed_bytes=hashed_bytes,
+        prefix_bytes=getattr(row, f"{prefix}_prefix_bytes"),
+        algorithm=algorithm,
+        version=version,
+    )
+
+
+def observation_values(observation: TrackLocationObservation) -> dict[str, Any]:
+    """Column values of one location observation."""
+    values: dict[str, Any] = {
+        "size": observation.size,
+        "modified_at": to_db_datetime(observation.modified_at),
+        "last_observed_at": to_db_datetime(observation.last_observed_at),
+        "source_task_id": observation.source_task_id,
+    }
+    values.update(_hash_values("fast_hash", observation.fast_hash))
+    values.update(_hash_values("full_hash", observation.full_hash))
+    return values
+
+
+def observation_from_row(row: TrackLocationRow) -> TrackLocationObservation | None:
+    """Build an observation; legacy rows with NULL facts stay unknown."""
+    if row.size is None and row.modified_at is None and row.last_observed_at is None and row.source_task_id is None:
+        return None
+    if row.size is None or row.modified_at is None or row.last_observed_at is None or row.source_task_id is None:
+        raise DatabaseMappingError(f"track location facts are incomplete for {row.device_id}:{row.path_key}")
+    return TrackLocationObservation(
+        location=DeviceLocation(device_id=DeviceId(row.device_id), raw_path=row.raw_path),
+        size=row.size,
+        modified_at=from_db_datetime(row.modified_at),
+        last_observed_at=from_db_datetime(row.last_observed_at),
+        source_task_id=row.source_task_id,
+        fast_hash=_hash_from_row(row, "fast_hash"),
+        full_hash=_hash_from_row(row, "full_hash"),
+    )
+
+
 def track_location_rows(track: Track) -> list[TrackLocationRow]:
     """Build location rows, rejecting platform-equivalent duplicates inside one track."""
     if track.locations is None:
         return []
+    observations = {item.location: item for item in track.observations}
     rows: list[TrackLocationRow] = []
     seen: set[tuple[str, str]] = set()
     for location in track.locations:
@@ -56,6 +124,7 @@ def track_location_rows(track: Track) -> list[TrackLocationRow]:
                 f"duplicate location for track {track.track_id.value}: {location.device_id.value}:{keys.path_key}"
             )
         seen.add(identity)
+        observation = observations.get(location)
         rows.append(
             TrackLocationRow(
                 track_id=track.track_id.value,
@@ -65,6 +134,7 @@ def track_location_rows(track: Track) -> list[TrackLocationRow]:
                 platform=keys.platform,
                 path_key_raw=keys.path_key_raw,
                 path_key_folded=keys.path_key_folded,
+                **(observation_values(observation) if observation is not None else {}),
             )
         )
     return rows
@@ -98,9 +168,15 @@ def track_to_domain(row: TrackRow) -> Track:
         if not row.locations_scanned and row.locations:
             raise DatabaseMappingError(f"track {row.track_id!r} has locations but is marked unscanned")
         locations = None
+        observations: tuple[TrackLocationObservation, ...] = ()
         if row.locations_scanned:
             locations = frozenset(
                 DeviceLocation(device_id=DeviceId(item.device_id), raw_path=item.raw_path) for item in row.locations
+            )
+            observations = tuple(
+                observation
+                for observation in (observation_from_row(item) for item in row.locations)
+                if observation is not None
             )
         track_format = None if row.format is None else TrackFormat(row.format)
         tags = TrackTags(
@@ -121,6 +197,7 @@ def track_to_domain(row: TrackRow) -> Track:
             locations=locations,
             track_id=TrackId(row.track_id),
             is_deleted=row.is_deleted,
+            observations=observations,
         )
     except DatabaseMappingError:
         raise

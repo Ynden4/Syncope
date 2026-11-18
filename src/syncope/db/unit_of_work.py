@@ -9,6 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from syncope.db.errors import DatabaseTransactionError, UnitOfWorkStateError
+from syncope.db.repositories.catalog import SqlCatalogRepository
 from syncope.db.repositories.playlists import SqlPlaylistRepository
 from syncope.db.repositories.protocols import LocationResolverProtocol, RegexExecutorProtocol
 from syncope.db.repositories.tasks import SqlTaskJournalRepository
@@ -17,6 +18,7 @@ from syncope.domain.playlists.protocols import PlaylistRepositoryProtocol
 from syncope.domain.tracks.protocols import TrackRepositoryProtocol
 
 if TYPE_CHECKING:
+    from syncope.application.catalog.ports import CatalogRepositoryProtocol
     from syncope.application.tasks.ports import TaskJournalProtocol
 
 
@@ -26,6 +28,7 @@ class SqlUnitOfWork:
     tracks: TrackRepositoryProtocol
     playlists: PlaylistRepositoryProtocol
     tasks: TaskJournalProtocol
+    catalog: CatalogRepositoryProtocol
 
     def __init__(
         self,
@@ -54,6 +57,7 @@ class SqlUnitOfWork:
             )
             self.playlists = SqlPlaylistRepository(session, regex_executor=self._regex_executor)
             self.tasks = SqlTaskJournalRepository(session)
+            self.catalog = SqlCatalogRepository(session)
         except BaseException:
             self._session = None
             with contextlib.suppress(BaseException):

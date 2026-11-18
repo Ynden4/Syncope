@@ -72,6 +72,44 @@ def test_connect_uses_the_explicit_connection_address(setup: tuple[ModuleType, l
     assert calls[0][0] == ["/fake/adb", "connect", "192.0.2.10:5555"]
 
 
+def test_adb_output_is_decoded_as_utf8() -> None:
+    module = load_module()
+    message = "Подключение не установлено, т.к. конечный компьютер отверг запрос на подключение. (10061)"
+    assert module._decode_adb_output(message.encode("utf-8")) == message
+
+
+def test_run_decodes_raw_utf8_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = load_module()
+    message = "Подключение не установлено (10061)"
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(command, 0, message.encode("utf-8"), b"")
+
+    monkeypatch.setattr(module.subprocess, "run", fake_run)
+    result = module._run("/fake/adb", ["connect", "192.0.2.10:5555"], timeout=5.0)
+
+    assert result.stdout == message
+
+
+def test_connect_failure_is_reported_as_readable_error(
+    setup: tuple[ModuleType, list], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module, calls = setup
+    message = "cannot connect to 192.0.2.10:5555: Подключение не установлено (10061)\n"
+
+    def run(adb: str, args: list[str], *, timeout: float, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+        calls.append(([adb, *args], stdin))
+        return subprocess.CompletedProcess([adb, *args], 0, message, "")
+
+    monkeypatch.setattr(module, "_run", run)
+    assert module.main(["connect", "--address", "192.0.2.10:5555"]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "cannot connect to 192.0.2.10:5555: Подключение не установлено (10061)" in captured.err
+    assert "Wireless debugging must be enabled" in captured.err
+
+
 def test_usb_tcpip_requires_confirmation_and_verifies_identity(setup: tuple[ModuleType, list]) -> None:
     module, calls = setup
 

@@ -9,6 +9,8 @@ from sqlalchemy.engine import make_url
 from syncope.config.converters import (
     adb_options,
     apply_env_overrides,
+    catalog_extensions,
+    catalog_policy,
     config_files,
     database_options,
     domain_devices,
@@ -290,3 +292,15 @@ def test_apply_env_overrides_requires_exactly_one_enabled_android() -> None:
     add_device(data, {"id": "tablet", "kind": "android", "name": "Tablet", "serial": "two"})
     with pytest.raises(ConfigValidationError):
         apply_env_overrides(AppConfig.model_validate(data), {"SYNCOPE_ANDROID_SERIAL": "emulator-5554"})
+
+
+def test_catalog_policy_converts_limits_and_extension_aliases() -> None:
+    config = AppConfig.model_validate(config_data())
+    extensions = catalog_extensions(config)
+    assert {"mp3", "flac", "dsf", "dff", "dsd"} <= extensions
+    policy = catalog_policy(config)
+    assert policy.audio_extensions == extensions
+    assert policy.hashing.fast_hash_bytes == config.hashing.fast_hash_size_kb * 1024
+    assert policy.hashing.max_cache_bytes == config.library.catalog.max_cache_bytes
+    assert policy.hashing.max_file_bytes == config.library.catalog.max_file_bytes
+    assert policy.batch_size == config.library.catalog.batch_size

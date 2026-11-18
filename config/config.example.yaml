@@ -115,6 +115,10 @@ matching:
 library:
   audio_extensions: [mp3, flac, opus, aac, ogg, oga, wav, aiff, dsd, alac, ape, m4a, m4b, m4r]
   playlist_extensions: [m3u8, m3u]
+  catalog:
+    batch_size: 100               # observations per durable transaction (max 100)
+    max_cache_bytes: 10737418240  # shared limit for temporary Android pulls (10 GiB)
+    max_file_bytes: 4294967296    # larger files are diagnosed, never pulled (4 GiB)
 
 playlists:
   format: m3u8                   # default format for new playlists

@@ -3,6 +3,7 @@
 import sqlite3
 from pathlib import Path
 
+import pytest
 from alembic import command
 from alembic.config import Config
 
@@ -70,6 +71,72 @@ def test_alembic_database_url_environment(tmp_path: Path, monkeypatch) -> None:
     command.upgrade(config, "head")
 
     assert _tables(database) >= CATALOG_TABLES
+
+
+def test_catalog_upgrade_refuses_duplicate_physical_locations(tmp_path: Path) -> None:
+    from factories.task_runtime import migrate
+
+    database = tmp_path / "duplicates.sqlite3"
+    config = migrate(database, "0002")
+    with sqlite3.connect(database) as connection:
+        for track_id in ("first", "second"):
+            connection.execute(
+                "INSERT INTO tracks (track_id, filename, filename_fold, duration, meta_hash) VALUES (?, ?, ?, ?, ?)",
+                (track_id, "song.mp3", "song.mp3", 120, f"hash-{track_id}"),
+            )
+            connection.execute(
+                "INSERT INTO track_locations (track_id, device_id, path_key, raw_path, platform, "
+                "path_key_raw, path_key_folded) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    track_id,
+                    "pc",
+                    "c:/music/song.mp3",
+                    r"C:\Music\song.mp3",
+                    "windows",
+                    "c:/music/song.mp3",
+                    "c:/music/song.mp3",
+                ),
+            )
+    with pytest.raises(RuntimeError, match="resolve them explicitly"):
+        command.upgrade(config, "head")
+
+
+def test_catalog_upgrade_adds_facts_and_downgrade_deletes_catalog_tasks(tmp_path: Path) -> None:
+    from factories.task_runtime import migrate
+
+    database = tmp_path / "catalog.sqlite3"
+    config = migrate(database)
+    with sqlite3.connect(database) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(track_locations)")}
+        assert {"size", "modified_at", "last_observed_at", "source_task_id", "fast_hash_digest"} <= columns
+        connection.execute(
+            "INSERT INTO task_journal (task_id, kind, device_id, state, version, payload_version, "
+            "created_at, updated_at, context) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
+            ("catalog-task", "catalog_scan", "pc", "succeeded", 3, 2, "{}"),
+        )
+        connection.execute(
+            "INSERT INTO task_journal (task_id, kind, device_id, state, version, payload_version, "
+            "created_at, updated_at, context) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
+            ("scan-task", "device_scan", "pc", "succeeded", 3, 1, "{}"),
+        )
+        connection.execute(
+            "INSERT INTO task_journal_events (task_id, sequence, timestamp, event_type, payload) "
+            "VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?)",
+            ("catalog-task", 1, "created", "{}"),
+        )
+        connection.execute(
+            "INSERT INTO task_journal_events (task_id, sequence, timestamp, event_type, payload) "
+            "VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?)",
+            ("scan-task", 1, "created", "{}"),
+        )
+    command.downgrade(config, "0002")
+    with sqlite3.connect(database) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(track_locations)")}
+        assert "size" not in columns and "source_task_id" not in columns
+        assert connection.execute("SELECT task_id FROM task_journal ORDER BY task_id").fetchall() == [("scan-task",)]
+        assert connection.execute("SELECT task_id FROM task_journal_events").fetchall() == [("scan-task",)]
+    command.upgrade(config, "head")
+    command.check(config)
 
 
 def test_task_slice_upgrade_downgrade_preserves_catalog(tmp_path: Path) -> None:

@@ -335,11 +335,26 @@ def _normalize_extensions(value: object) -> object:
     return tuple(item.strip().lower().lstrip(".") if isinstance(item, str) else item for item in value)
 
 
+class CatalogConfig(ConfigModel):
+    """Catalog ingestion limits; defaults are strict and byte-based (ADR-0027)."""
+
+    batch_size: Annotated[StrictInt, Field(ge=1, le=100)] = defaults.DEFAULT_CATALOG_BATCH_SIZE
+    max_cache_bytes: PositiveInt = defaults.DEFAULT_CATALOG_MAX_CACHE_BYTES
+    max_file_bytes: PositiveInt = defaults.DEFAULT_CATALOG_MAX_FILE_BYTES
+
+    @model_validator(mode="after")
+    def _check_limits(self) -> Self:
+        if self.max_file_bytes > self.max_cache_bytes:
+            raise ValueError("catalog.max_file_bytes must not exceed catalog.max_cache_bytes")
+        return self
+
+
 class LibraryConfig(ConfigModel):
-    """Recognized audio and playlist extensions."""
+    """Recognized audio and playlist extensions plus catalog limits."""
 
     audio_extensions: tuple[TrackFormat, ...] = Field(default_factory=_default_audio_formats, min_length=1)
     playlist_extensions: tuple[PlaylistFormat, ...] = Field(default_factory=_default_playlist_formats, min_length=1)
+    catalog: CatalogConfig = Field(default_factory=CatalogConfig)
 
     @field_validator("audio_extensions", "playlist_extensions", mode="before")
     @classmethod
@@ -378,6 +393,7 @@ __all__ = [
     "AdbConfig",
     "AndroidDeviceConfig",
     "AppConfig",
+    "CatalogConfig",
     "ConfigModel",
     "ConflictPolicy",
     "DatabaseConfig",

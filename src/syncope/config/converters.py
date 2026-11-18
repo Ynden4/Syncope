@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy.engine import make_url
 
+from syncope.application.dto.catalog import CatalogHashingPolicy, CatalogPolicy
 from syncope.config import defaults
 from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import validate_model
@@ -15,6 +16,7 @@ from syncope.config.models import AppConfig, DeviceConfig, MatchRuleConfig
 from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, device_path, path_key
 from syncope.domain.sync.models import SyncTopology
+from syncope.domain.tracks.models import TrackFormat
 from syncope.exceptions import DomainError
 
 
@@ -149,6 +151,38 @@ def hashing_policy(config: AppConfig) -> HashingPolicy:
         concurrent_cache_workers=hashing.concurrent_cache_workers,
         cache_slice_bytes=hashing.cache_slice_size_kb * 1024,
         read_chunk_bytes=hashing.read_chunk_size_kb * 1024,
+    )
+
+
+_EXTENSION_ALIASES: dict[TrackFormat, tuple[str, ...]] = {
+    TrackFormat.DSD: ("dsd", "dsf", "dff"),
+    TrackFormat.AIFF: ("aiff", "aif"),
+}
+
+
+def catalog_extensions(config: AppConfig) -> frozenset[str]:
+    """Accepted file extensions, including DSF/DFF for the DSD family."""
+    extensions: set[str] = set()
+    for track_format in config.library.audio_extensions:
+        extensions.update(_EXTENSION_ALIASES.get(track_format, (track_format.value,)))
+    return frozenset(extensions)
+
+
+def catalog_policy(config: AppConfig) -> CatalogPolicy:
+    """Build the frozen application policy consumed by catalog scans."""
+    hashing = hashing_policy(config)
+    catalog = config.library.catalog
+    return CatalogPolicy(
+        audio_extensions=catalog_extensions(config),
+        hashing=CatalogHashingPolicy(
+            fast_hash_bytes=hashing.fast_hash_bytes,
+            full_hash_enabled=hashing.full_hash_enabled,
+            concurrent_workers=hashing.concurrent_cache_workers,
+            read_chunk_bytes=hashing.read_chunk_bytes,
+            max_cache_bytes=catalog.max_cache_bytes,
+            max_file_bytes=catalog.max_file_bytes,
+        ),
+        batch_size=catalog.batch_size,
     )
 
 
@@ -331,6 +365,8 @@ __all__ = [
     "adb_options",
     "apply_env_overrides",
     "build_domain_device",
+    "catalog_extensions",
+    "catalog_policy",
     "config_files",
     "database_options",
     "domain_devices",

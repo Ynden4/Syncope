@@ -8,6 +8,7 @@ config/playlist_pairs.yaml
 !.env.example
 
 data/
+/docs/work/
 
 __pycache__/
 *.py[cod]
