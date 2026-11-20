@@ -17,7 +17,14 @@ from factories.application import (
     make_manager,
     make_record,
 )
-from syncope.application.dto.tasks import TaskEventType, TaskId, TaskProgress, TaskState
+from syncope.application.dto.tasks import (
+    PlaylistTaskProgress,
+    TaskEventType,
+    TaskId,
+    TaskKind,
+    TaskProgress,
+    TaskState,
+)
 from syncope.application.errors import (
     DeviceBusyError,
     DeviceDisabledError,
@@ -368,3 +375,61 @@ async def test_history_is_readable_without_full_entries() -> None:
     with pytest.raises(TaskNotFoundError):
         await other.get(TaskId("missing"))
     await other.shutdown()
+
+
+class FakePlaylistExecutor:
+    def context(self, entry):
+        from syncope.application.dto.tasks import PlaylistTaskContext
+
+        return PlaylistTaskContext(
+            device_id=entry.device_id,
+            device_name=entry.name,
+            device_kind=entry.kind,
+            roots=tuple((root.slot, root.raw) for root in entry.roots),
+            excluded=tuple((root.slot, root.raw) for root in entry.excluded),
+            extensions=("m3u8",),
+            max_file_bytes=1024,
+            max_entries=10,
+            fingerprint=entry.fingerprint,
+        )
+
+    async def execute(self, entry, device, *, task_id, on_progress, is_stopping):
+        from syncope.application.dto.playlists import PlaylistScanOutcome
+
+        progress = PlaylistTaskProgress(scanned=1, candidates=1, processed=1, created=1)
+        on_progress(progress)
+        return PlaylistScanOutcome(
+            scanned=1,
+            candidates=1,
+            processed=1,
+            created=1,
+            updated=0,
+            skipped=0,
+            entries_resolved=1,
+            entries_skipped=0,
+            enumeration_complete=True,
+        )
+
+
+async def test_playlist_scan_uses_the_playlist_executor_and_its_summary() -> None:
+    journal = FakeJournal()
+    entry = make_entry()
+    registry = FakeRegistry(entry)
+    provider = FakeProvider()
+    provider.devices[entry.device_id.value] = FakeDevice()
+    manager = make_manager(journal, registry, provider, playlists=FakePlaylistExecutor())
+    record = await manager.submit_playlist_scan(DeviceId("pc"))
+    assert record.kind is TaskKind.PLAYLIST_SCAN
+    outcome = await manager.await_result(record.task_id)
+    assert outcome.record.state is TaskState.SUCCEEDED
+    assert outcome.record.kind is TaskKind.PLAYLIST_SCAN
+    summary = outcome.record.summary
+    assert summary is not None and summary.created == 1 and summary.complete is True
+    assert isinstance(outcome.record.progress, PlaylistTaskProgress)
+    assert outcome.record.progress.created == 1
+    assert [event.event_type for event in journal.events] == [
+        TaskEventType.CREATED,
+        TaskEventType.STARTED,
+        TaskEventType.SUCCEEDED,
+    ]
+    await manager.shutdown()

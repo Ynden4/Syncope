@@ -12,6 +12,7 @@ from syncope.config.converters import (
     catalog_extensions,
     catalog_policy,
     config_files,
+    conflict_device_id,
     database_options,
     domain_devices,
     enabled_matching_rules,
@@ -24,7 +25,8 @@ from syncope.config.converters import (
 from syncope.config.errors import ConfigValidationError
 from syncope.config.models import AppConfig
 from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig
-from syncope.domain.devices.models import DeviceKind
+from syncope.domain.catalog.models import AndroidMetadataMode, TagMode
+from syncope.domain.devices.models import DeviceId, DeviceKind
 from syncope.domain.sync.models import FileStructureMode, SyncTopology
 from unit.config.helpers import add_device, config_data, device
 
@@ -304,3 +306,40 @@ def test_catalog_policy_converts_limits_and_extension_aliases() -> None:
     assert policy.hashing.max_cache_bytes == config.library.catalog.max_cache_bytes
     assert policy.hashing.max_file_bytes == config.library.catalog.max_file_bytes
     assert policy.batch_size == config.library.catalog.batch_size
+    assert policy.tag_mode is TagMode.NORMAL
+    assert policy.android.metadata_mode is AndroidMetadataMode.FULL
+    assert policy.android.metadata_max_bytes == config.library.catalog.android_metadata_max_bytes
+    assert policy.android.metadata_chunk_bytes == config.library.catalog.android_metadata_chunk_bytes
+
+
+def test_catalog_policy_carries_partial_android_and_tag_mode() -> None:
+    data = config_data()
+    data["library"] = {
+        "catalog": {
+            "tag_mode": "lenient",
+            "android_metadata_mode": "partial",
+            "android_metadata_max_bytes": 1024 * 1024,
+            "android_metadata_chunk_bytes": 64 * 1024,
+        }
+    }
+    policy = catalog_policy(AppConfig.model_validate(data))
+    assert policy.tag_mode is TagMode.LENIENT
+    assert policy.android.metadata_mode is AndroidMetadataMode.PARTIAL
+    assert policy.android.metadata_max_bytes == 1024 * 1024
+    assert policy.android.metadata_chunk_bytes == 64 * 1024
+
+
+def test_conflict_device_id_maps_keywords_to_none() -> None:
+    config = AppConfig.model_validate(config_data())
+    assert conflict_device_id(config) is None
+
+    data = config_data()
+    data["devices"]["conflict_policy"] = "ask"
+    assert conflict_device_id(AppConfig.model_validate(data)) is None
+
+
+def test_conflict_device_id_returns_configured_enabled_device() -> None:
+    data = config_data()
+    add_device(data, {"id": "phone", "kind": "android", "name": "Phone", "serial": "emulator-5554"})
+    data["devices"]["conflict_policy"] = "phone"
+    assert conflict_device_id(AppConfig.model_validate(data)) == DeviceId("phone")

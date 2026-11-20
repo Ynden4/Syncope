@@ -1,5 +1,6 @@
 """Unit tests for domain <-> ORM mapping."""
 
+import json
 from pathlib import PurePosixPath
 
 import pytest
@@ -12,7 +13,7 @@ from syncope.db.mappers.playlists import playlist_to_domain, playlist_to_row
 from syncope.db.mappers.tracks import track_to_domain, track_to_row
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.playlists.models import PlaylistFormat
-from syncope.domain.tracks.models import TrackFormat, TrackList, TrackTags
+from syncope.domain.tracks.models import TrackFormat, TrackList, TrackMetaHash, TrackTags
 
 
 def test_track_round_trip_all_fields() -> None:
@@ -151,6 +152,45 @@ def test_playlist_relative_path_is_posix() -> None:
 def test_empty_device_id_is_mapping_error() -> None:
     row = track_to_row(make_track(locations=frozenset({make_location()})))
     row.locations[0].device_id = ""
+
+    with pytest.raises(DatabaseMappingError):
+        track_to_domain(row)
+
+
+def test_raw_tags_round_trip_and_do_not_change_meta_hash() -> None:
+    tags = TrackTags(
+        artist="Artist",
+        title="Title",
+        raw_tags=(("genre", ("Rock", "Pop")), ("comment", ("Hello",))),
+    )
+    track = make_track(tags=tags)
+    row = track_to_row(track)
+
+    assert row.raw_tags is not None
+    assert json.loads(row.raw_tags) == {"genre": ["Rock", "Pop"], "comment": ["Hello"]}
+    restored = track_to_domain(row)
+    assert restored.tags.raw_tags == tags.raw_tags
+    assert restored.meta_hash == TrackMetaHash.from_meta("Artist", "Title", track.duration)
+
+
+def test_legacy_null_raw_tags_map_to_empty() -> None:
+    row = track_to_row(make_track(tags=TrackTags(artist="Artist", title="Title")))
+    row.raw_tags = None
+
+    assert track_to_domain(row).tags.raw_tags == ()
+
+
+def test_malformed_raw_tags_json_is_mapping_error() -> None:
+    row = track_to_row(make_track())
+    row.raw_tags = "{not-json"
+
+    with pytest.raises(DatabaseMappingError):
+        track_to_domain(row)
+
+
+def test_out_of_bounds_raw_tags_are_mapping_error() -> None:
+    row = track_to_row(make_track())
+    row.raw_tags = json.dumps({"genre": ["x" * 513]})
 
     with pytest.raises(DatabaseMappingError):
         track_to_domain(row)

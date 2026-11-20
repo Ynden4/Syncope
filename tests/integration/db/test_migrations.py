@@ -139,6 +139,36 @@ def test_catalog_upgrade_adds_facts_and_downgrade_deletes_catalog_tasks(tmp_path
     command.check(config)
 
 
+def test_raw_tags_column_upgrade_downgrade_and_legacy_null(tmp_path: Path) -> None:
+    from factories.task_runtime import migrate
+
+    database = tmp_path / "raw-tags.sqlite3"
+    config = migrate(database, "0003")
+    with sqlite3.connect(database) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(tracks)")}
+        assert "raw_tags" not in columns
+        connection.execute(
+            "INSERT INTO tracks (track_id, filename, filename_fold, duration, meta_hash) VALUES (?, ?, ?, ?, ?)",
+            ("legacy-track", "song.mp3", "song.mp3", 120, "legacy-hash"),
+        )
+
+    command.upgrade(config, "head")
+    command.check(config)
+    with sqlite3.connect(database) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(tracks)")}
+        assert "raw_tags" in columns
+        assert connection.execute("SELECT raw_tags FROM tracks").fetchall() == [(None,)]
+
+    command.downgrade(config, "0003")
+    with sqlite3.connect(database) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(tracks)")}
+        assert "raw_tags" not in columns
+        assert connection.execute("SELECT track_id FROM tracks").fetchall() == [("legacy-track",)]
+
+    command.upgrade(config, "head")
+    command.check(config)
+
+
 def test_task_slice_upgrade_downgrade_preserves_catalog(tmp_path: Path) -> None:
     from factories.task_runtime import migrate
 
@@ -185,3 +215,64 @@ def test_task_slice_upgrade_downgrade_preserves_catalog(tmp_path: Path) -> None:
         assert connection.execute("SELECT track_id FROM tracks").fetchall() == [("original-track",)]
         assert connection.execute("SELECT playlist_id FROM playlists").fetchall() == [("original-playlist",)]
         assert connection.execute("SELECT track_id FROM playlist_entries").fetchall() == [("original-track",)]
+
+def test_playlist_scan_kind_upgrade_preserves_events_and_downgrade_removes_only_new_history(
+    tmp_path: Path,
+) -> None:
+    from factories.task_runtime import migrate
+
+    database = tmp_path / "playlists.sqlite3"
+    config = migrate(database, "0004")
+    with sqlite3.connect(database) as connection:
+        for task_id, kind, payload_version in (
+            ("device-task", "device_scan", 1),
+            ("catalog-task", "catalog_scan", 2),
+        ):
+            connection.execute(
+                "INSERT INTO task_journal (task_id, kind, device_id, state, version, payload_version, "
+                "created_at, updated_at, context) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
+                (task_id, kind, "pc", "succeeded", 3, payload_version, "{}"),
+            )
+            connection.execute(
+                "INSERT INTO task_journal_events (task_id, sequence, timestamp, event_type, payload) "
+                "VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?)",
+                (task_id, 1, "created", "{}"),
+            )
+
+    command.upgrade(config, "head")
+    command.check(config)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT task_id FROM task_journal ORDER BY task_id").fetchall() == [
+            ("catalog-task",),
+            ("device-task",),
+        ]
+        assert connection.execute("SELECT task_id FROM task_journal_events ORDER BY task_id").fetchall() == [
+            ("catalog-task",),
+            ("device-task",),
+        ]
+        connection.execute(
+            "INSERT INTO task_journal (task_id, kind, device_id, state, version, payload_version, "
+            "created_at, updated_at, context) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
+            ("playlist-task", "playlist_scan", "pc", "succeeded", 3, 1, "{}"),
+        )
+        connection.execute(
+            "INSERT INTO task_journal_events (task_id, sequence, timestamp, event_type, payload) "
+            "VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?)",
+            ("playlist-task", 1, "created", "{}"),
+        )
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    command.downgrade(config, "0004")
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT task_id FROM task_journal ORDER BY task_id").fetchall() == [
+            ("catalog-task",),
+            ("device-task",),
+        ]
+        assert connection.execute("SELECT task_id FROM task_journal_events ORDER BY task_id").fetchall() == [
+            ("catalog-task",),
+            ("device-task",),
+        ]
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    command.upgrade(config, "head")
+    command.check(config)

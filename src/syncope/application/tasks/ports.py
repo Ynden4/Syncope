@@ -13,6 +13,7 @@ from typing import Protocol, Self
 
 from syncope.application.dto.tasks import (
     CatalogTaskProgress,
+    PlaylistTaskProgress,
     TaskCursor,
     TaskEvent,
     TaskEventDraft,
@@ -67,7 +68,7 @@ class TaskJournalProtocol(Protocol):
     async def write_progress(
         self,
         task_id: TaskId,
-        progress: TaskProgress | CatalogTaskProgress,
+        progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress,
         now: datetime,
     ) -> bool:
         """Store intermediate progress only while the task is running."""

@@ -31,7 +31,12 @@ from syncope.application.dto.tasks import (
     TaskState,
 )
 from syncope.application.errors import InvalidTaskDataError
-from syncope.domain.catalog.models import CatalogDiagnostic, CatalogDiagnosticKind
+from syncope.domain.catalog.models import (
+    AndroidMetadataMode,
+    CatalogDiagnostic,
+    CatalogDiagnosticKind,
+    TagMode,
+)
 from syncope.domain.devices.models import DeviceId, DeviceKind
 
 NOW = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
@@ -169,10 +174,13 @@ def test_catalog_payload_round_trip() -> None:
         max_cache_bytes=10,
         max_file_bytes=5,
         fingerprint="f",
+        tag_mode=TagMode.LENIENT,
+        android_metadata_mode=AndroidMetadataMode.PARTIAL,
+        android_metadata_max_bytes=777,
     )
-    assert context_from_dict(context_to_dict(context)) == context
+    assert context_from_dict(context_to_dict(context), kind=TaskKind.CATALOG_SCAN) == context
     progress = CatalogTaskProgress(scanned=3, created=1)
-    assert progress_from_dict(progress_to_dict(progress)) == progress
+    assert progress_from_dict(progress_to_dict(progress), kind=TaskKind.CATALOG_SCAN) == progress
     summary = CatalogTaskSummary(
         scanned=3,
         eligible=1,
@@ -185,7 +193,7 @@ def test_catalog_payload_round_trip() -> None:
         complete=True,
         duration_seconds=0.5,
     )
-    assert summary_from_dict(summary_to_dict(summary)) == summary
+    assert summary_from_dict(summary_to_dict(summary), kind=TaskKind.CATALOG_SCAN) == summary
     record = TaskRecord(
         task_id=TaskId("catalog"),
         kind=TaskKind.CATALOG_SCAN,
@@ -201,4 +209,32 @@ def test_catalog_payload_round_trip() -> None:
     )
     payload = record_to_dict(record)
     assert payload["context"]["v"] == 2
+    assert payload["context"]["tag_mode"] == "lenient"
+    assert payload["context"]["android_metadata_mode"] == "partial"
+    assert payload["context"]["android_metadata_max_bytes"] == 777
     assert payload["summary"]["created"] == 1
+
+
+def test_old_catalog_v2_context_decodes_with_defaults() -> None:
+    context = CatalogTaskContext(
+        device_id=DeviceId("pc"),
+        device_name="pc",
+        device_kind=DeviceKind.WINDOWS,
+        roots=(("music", r"C:\Music"),),
+        excluded=(),
+        audio_extensions=("mp3",),
+        fast_hash_bytes=1024,
+        full_hash_enabled=False,
+        batch_size=100,
+        max_cache_bytes=10,
+        max_file_bytes=5,
+        fingerprint="f",
+    )
+    payload = context_to_dict(context)
+    for key in ("tag_mode", "android_metadata_mode", "android_metadata_max_bytes"):
+        payload.pop(key)
+    restored = context_from_dict(payload, kind=TaskKind.CATALOG_SCAN)
+    assert isinstance(restored, CatalogTaskContext)
+    assert restored.tag_mode is TagMode.NORMAL
+    assert restored.android_metadata_mode is AndroidMetadataMode.FULL
+    assert restored.android_metadata_max_bytes == 8 * 1024 * 1024

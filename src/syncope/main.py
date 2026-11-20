@@ -12,10 +12,17 @@ import asyncio
 import sys
 from collections.abc import Sequence
 
-from syncope.application.dto.catalog import DEFAULT_CATALOG_LIMIT, CatalogScanOutcome, TrackCursor
-from syncope.application.dto.serialization import card_to_dict, track_to_dict
+from syncope.application.dto.catalog import DEFAULT_CATALOG_LIMIT, TrackCursor
+from syncope.application.dto.playlists import DEFAULT_PLAYLIST_LIMIT, PlaylistCursor
+from syncope.application.dto.serialization import (
+    card_to_dict,
+    playlist_details_to_dict,
+    playlist_header_to_dict,
+    track_to_dict,
+)
 from syncope.application.dto.tasks import (
     CatalogTaskProgress,
+    PlaylistTaskProgress,
     TaskCursor,
     TaskId,
     TaskProgress,
@@ -32,6 +39,8 @@ from syncope.bootstrap.runtime import open_runtime
 from syncope.config.errors import ConfigError
 from syncope.db.errors import DatabaseError
 from syncope.domain.devices.models import DeviceId
+from syncope.domain.devices.scan import ScanResult
+from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.tracks.models import TrackId
 from syncope.exceptions import DomainError, SyncopeBaseError
 from syncope.logging.errors import LoggingError
@@ -81,6 +90,20 @@ def build_parser() -> argparse.ArgumentParser:
     catalog_search.add_argument("text")
     _add_catalog_page_arguments(catalog_search)
 
+    playlists = subcommands.add_parser("playlists", help="playlist import and queries")
+    playlist_commands = playlists.add_subparsers(dest="subcommand", required=True)
+    playlists_scan = playlist_commands.add_parser("scan", help="import M3U8 playlists of one device")
+    playlists_scan.add_argument("device_id")
+    playlists_scan.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+    playlists_list = playlist_commands.add_parser("list", help="list imported playlists")
+    playlists_list.add_argument("--device", help="restrict to one device id")
+    playlists_list.add_argument("--limit", type=int, default=DEFAULT_PLAYLIST_LIMIT)
+    playlists_list.add_argument("--cursor", help="opaque continuation cursor")
+    playlists_list.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+    playlists_show = playlist_commands.add_parser("show", help="show one playlist and its entry positions")
+    playlists_show.add_argument("playlist_id")
+    playlists_show.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+
     tasks = subcommands.add_parser("tasks", help="task history")
     task_commands = tasks.add_subparsers(dest="subcommand", required=True)
     task_list = task_commands.add_parser("list", help="list task history")
@@ -124,13 +147,15 @@ async def _scan(args: argparse.Namespace) -> int:
     last_print = 0.0
     task_id = ""
 
-    async def present(progress: TaskProgress | CatalogTaskProgress) -> None:
+    async def present(progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress) -> None:
         nonlocal last_print
         now = asyncio.get_running_loop().time()
         if now - last_print < PRESENTER_INTERVAL:
             return
         last_print = now
-        if isinstance(progress, TaskProgress):
+        if isinstance(progress, PlaylistTaskProgress):
+            print(render.format_playlist_progress(task_id, progress), file=sys.stderr, flush=True)
+        elif isinstance(progress, TaskProgress):
             print(render.format_progress(task_id, progress), file=sys.stderr, flush=True)
         else:
             print(render.format_catalog_progress(task_id, progress), file=sys.stderr, flush=True)
@@ -156,7 +181,7 @@ async def _scan(args: argparse.Namespace) -> int:
             print(render.dump_json(render.task_json(outcome.record)))
         else:
             print(render.format_task(outcome.record))
-            if outcome.result is not None and not isinstance(outcome.result, CatalogScanOutcome):
+            if isinstance(outcome.result, ScanResult):
                 print(f"observed {len(outcome.result.entries)} entries (full list is not persisted)")
         return render.scan_exit_code(outcome.record)
 
@@ -179,13 +204,15 @@ async def _catalog_scan(args: argparse.Namespace) -> int:
     last_print = 0.0
     task_id = ""
 
-    async def present(progress: TaskProgress | CatalogTaskProgress) -> None:
+    async def present(progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress) -> None:
         nonlocal last_print
         now = asyncio.get_running_loop().time()
         if now - last_print < PRESENTER_INTERVAL:
             return
         last_print = now
-        if isinstance(progress, CatalogTaskProgress):
+        if isinstance(progress, PlaylistTaskProgress):
+            print(render.format_playlist_progress(task_id, progress), file=sys.stderr, flush=True)
+        elif isinstance(progress, CatalogTaskProgress):
             print(render.format_catalog_progress(task_id, progress), file=sys.stderr, flush=True)
         else:
             print(render.format_progress(task_id, progress), file=sys.stderr, flush=True)
@@ -289,6 +316,85 @@ async def _catalog_search(args: argparse.Namespace) -> int:
     return render.EXIT_OK
 
 
+def _playlist_id(text: str) -> PlaylistId:
+    try:
+        return PlaylistId(text)
+    except DomainError as exc:
+        raise InvalidRequestError("invalid playlist id") from exc
+
+
+async def _playlists_scan(args: argparse.Namespace) -> int:
+    last_print = 0.0
+    task_id = ""
+
+    async def present(progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress) -> None:
+        nonlocal last_print
+        now = asyncio.get_running_loop().time()
+        if now - last_print < PRESENTER_INTERVAL:
+            return
+        last_print = now
+        if isinstance(progress, PlaylistTaskProgress):
+            print(render.format_playlist_progress(task_id, progress), file=sys.stderr, flush=True)
+        elif isinstance(progress, CatalogTaskProgress):
+            print(render.format_catalog_progress(task_id, progress), file=sys.stderr, flush=True)
+        else:
+            print(render.format_progress(task_id, progress), file=sys.stderr, flush=True)
+
+    async with open_runtime(config_path=args.config, execute=True) as runtime:
+        record = await runtime.manager.submit_playlist_scan(_catalog_device_id(args.device_id), on_progress=present)
+        task_id = record.task_id.value
+        if args.json:
+            print(f"task {task_id}", file=sys.stderr, flush=True)
+        else:
+            print(f"Task {task_id}", flush=True)
+        try:
+            outcome = await runtime.manager.await_result(record.task_id)
+        except asyncio.CancelledError:
+            cancelled = await runtime.manager.request_cancellation(record.task_id)
+            if args.json:
+                print(render.dump_json(render.task_json(cancelled)))
+            else:
+                print(f"Cancelled {task_id}")
+            return render.EXIT_CANCELLED
+        if args.json:
+            print(render.dump_json(render.task_json(outcome.record)))
+        else:
+            print(render.format_task(outcome.record))
+        return render.scan_exit_code(outcome.record)
+
+
+async def _playlists_list(args: argparse.Namespace) -> int:
+    device_id = None if args.device is None else _catalog_device_id(args.device)
+    cursor = PlaylistCursor.decode(args.cursor) if args.cursor else None
+    async with open_runtime(config_path=args.config, with_devices=False) as runtime:
+        page = await runtime.playlists.list_playlists(device_id=device_id, limit=args.limit, cursor=cursor)
+    if args.json:
+        print(
+            render.dump_json(
+                {
+                    "items": [playlist_header_to_dict(header) for header in page.items],
+                    "next_cursor": None if page.next_cursor is None else page.next_cursor.encode(),
+                }
+            )
+        )
+    else:
+        for header in page.items:
+            print(render.format_playlist_line(header))
+        if page.next_cursor is not None:
+            print(f"next_cursor: {page.next_cursor.encode()}")
+    return render.EXIT_OK
+
+
+async def _playlists_show(args: argparse.Namespace) -> int:
+    async with open_runtime(config_path=args.config, with_devices=False) as runtime:
+        details = await runtime.playlists.get_playlist(_playlist_id(args.playlist_id))
+    if args.json:
+        print(render.dump_json(playlist_details_to_dict(details)))
+    else:
+        print(render.format_playlist(details))
+    return render.EXIT_OK
+
+
 async def _tasks_list(args: argparse.Namespace) -> int:
     cursor = TaskCursor.decode(args.cursor) if args.cursor else None
     async with open_runtime(config_path=args.config, with_devices=False) as runtime:
@@ -344,6 +450,9 @@ _HANDLERS = {
     ("catalog", "list"): _catalog_list,
     ("catalog", "show"): _catalog_show,
     ("catalog", "search"): _catalog_search,
+    ("playlists", "scan"): _playlists_scan,
+    ("playlists", "list"): _playlists_list,
+    ("playlists", "show"): _playlists_show,
     ("tasks", "list"): _tasks_list,
     ("tasks", "show"): _tasks_show,
     ("tasks", "journal"): _tasks_journal,
@@ -360,8 +469,21 @@ def _exit_code(exc: BaseException) -> int:
     return render.EXIT_FAILURE
 
 
+def _configure_stdio() -> None:
+    """Emit UTF-8 JSON and paths even when the Windows console uses a legacy code page."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8")
+        except (OSError, ValueError):
+            continue
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse arguments, run one command and map failures to exit codes."""
+    _configure_stdio()
     args = build_parser().parse_args(argv)
     handler = _HANDLERS[(args.command, getattr(args, "subcommand", None))]
     try:

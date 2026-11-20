@@ -11,10 +11,13 @@ import json
 from typing import Any
 
 from syncope.application.dto.devices import DeviceCard
+from syncope.application.dto.playlists import PlaylistDetails, PlaylistHeader
 from syncope.application.dto.serialization import card_to_dict, event_to_dict, record_to_dict
 from syncope.application.dto.tasks import (
     CatalogTaskProgress,
     CatalogTaskSummary,
+    PlaylistTaskProgress,
+    PlaylistTaskSummary,
     TaskEvent,
     TaskProgress,
     TaskRecord,
@@ -62,6 +65,41 @@ def format_catalog_progress(task_id: str, progress: CatalogTaskProgress) -> str:
     )
 
 
+def format_playlist_progress(task_id: str, progress: PlaylistTaskProgress) -> str:
+    """Playlist counters committed with the latest file checkpoint."""
+    suffix = f" path={escape_control(progress.path)}" if progress.path else ""
+    return (
+        f"[{task_id}] scanned={progress.scanned} candidates={progress.candidates} "
+        f"processed={progress.processed} created={progress.created} updated={progress.updated} "
+        f"skipped={progress.skipped} entries_resolved={progress.entries_resolved} "
+        f"entries_skipped={progress.entries_skipped}{suffix}"
+    )
+
+
+def format_playlist_line(header: PlaylistHeader) -> str:
+    """One playlist row: stable id, device, format, count and filename."""
+    return (
+        f"{header.playlist_id.value}  device={header.device_id.value}  {header.format.value}  "
+        f"tracks={header.track_count}  {escape_control(header.filename)}  "
+        f"{escape_control(header.raw_path)}"
+    )
+
+
+def format_playlist(details: PlaylistDetails) -> str:
+    """Playlist header plus ordered `(position, track_id)` entries."""
+    header = details.header
+    lines = [format_playlist_line(header)]
+    lines.append(f"name: {escape_control(header.name)}")
+    lines.append(f"relative_path: {escape_control(header.relative_path)}")
+    if not details.entries:
+        lines.append("entries: none")
+        return "\n".join(lines)
+    lines.append("entries:")
+    for entry in details.entries:
+        lines.append(f"  {entry.position}: {entry.track_id.value}")
+    return "\n".join(lines)
+
+
 def format_track_line(track: Track) -> str:
     """One catalog row: stable id, format, duration and primary filename."""
     tags = track.tags
@@ -87,6 +125,12 @@ def format_track(track: Track) -> str:
         lines.append(f"year: {track.tags.year}")
     if track.tags.bitrate is not None:
         lines.append(f"bitrate: {track.tags.bitrate}")
+    if track.tags.raw_tags:
+        rendered = "; ".join(
+            f"{escape_control(key)}={' | '.join(escape_control(value) for value in values)}"
+            for key, values in track.tags.raw_tags
+        )
+        lines.append(f"raw_tags: {rendered}")
     observations = {item.location: item for item in track.observations}
     if track.locations is None:
         lines.append("locations: not scanned")
@@ -155,6 +199,12 @@ def format_task_line(record: TaskRecord) -> str:
         counters = (
             f"scanned={summary.scanned} created={summary.created} updated={summary.updated} skipped={summary.skipped}"
         )
+    elif isinstance(summary, PlaylistTaskSummary):
+        counters = (
+            f"scanned={summary.scanned} candidates={summary.candidates} created={summary.created} "
+            f"updated={summary.updated} skipped={summary.skipped} "
+            f"entries={summary.entries_resolved}/{summary.entries_resolved + summary.entries_skipped}"
+        )
     else:
         counters = (
             "-" if summary is None else f"files={summary.files} dirs={summary.directories} issues={summary.issues}"
@@ -175,7 +225,11 @@ def format_task(record: TaskRecord) -> str:
         f"started: {_ts(record.started_at)}  finished: {_ts(record.finished_at)}  updated: {record.updated_at}"
     )
     if record.progress is not None:
-        if isinstance(record.progress, CatalogTaskProgress):
+        if isinstance(record.progress, PlaylistTaskProgress):
+            lines.append(
+                "progress: " + format_playlist_progress(record.task_id.value, record.progress).split("] ", 1)[-1]
+            )
+        elif isinstance(record.progress, CatalogTaskProgress):
             lines.append(
                 "progress: " + format_catalog_progress(record.task_id.value, record.progress).split("] ", 1)[-1]
             )
@@ -185,9 +239,19 @@ def format_task(record: TaskRecord) -> str:
         summary = record.summary
         lines.append(f"duration_seconds: {summary.duration_seconds:.3f}")
         lines.append(f"dropped_diagnostics: {summary.dropped_diagnostics}")
-        label = "diagnostic" if isinstance(summary, CatalogTaskSummary) else "issue"
-        for item in summary.diagnostics:
-            lines.append(f"  {label} [{item.kind}] {escape_control(item.path)}: {escape_control(item.message)}")
+        if isinstance(summary, PlaylistTaskSummary):
+            lines.append(f"enumeration_complete: {summary.enumeration_complete}")
+            for playlist_item in summary.diagnostics:
+                location = escape_control(playlist_item.path)
+                if playlist_item.line is not None:
+                    location = f"{location}:{playlist_item.line}"
+                lines.append(
+                    f"  diagnostic [{playlist_item.code}] {location}: {escape_control(playlist_item.message)}"
+                )
+        else:
+            label = "diagnostic" if isinstance(summary, CatalogTaskSummary) else "issue"
+            for item in summary.diagnostics:
+                lines.append(f"  {label} [{item.kind}] {escape_control(item.path)}: {escape_control(item.message)}")
     if record.error is not None:
         lines.append(f"error [{record.error.code}]: {escape_control(record.error.message)}")
     if record.state is TaskState.INTERRUPTED:

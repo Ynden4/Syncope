@@ -5,11 +5,18 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, cast
 
-from sqlalchemy import Table, bindparam, delete, insert, select, update
+from sqlalchemy import Table, bindparam, delete, insert, select, tuple_, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from syncope.application.dto.playlists import (
+    PlaylistCursor,
+    PlaylistDetails,
+    PlaylistEntryView,
+    PlaylistHeader,
+    PlaylistPage,
+)
 from syncope.db._paths import location_keys
 from syncope.db.errors import (
     DuplicatePlaylistError,
@@ -28,11 +35,18 @@ from syncope.db.models.playlists import PlaylistEntryRow, PlaylistRow
 from syncope.db.models.tracks import TrackRow
 from syncope.db.repositories._chunks import chunks
 from syncope.db.repositories._integrity import raise_mapped
-from syncope.db.repositories._playlist_query import build_playlist_plan, regex_candidate_select
+from syncope.db.repositories._playlist_query import (
+    build_playlist_plan,
+    regex_candidate_select,
+    track_count_expression,
+)
 from syncope.db.repositories._regex import REGEX_IDS_TABLE, SubprocessRegexExecutor, replace_regex_ids
 from syncope.db.repositories.protocols import RegexExecutorProtocol
+from syncope.domain.devices.models import DeviceId
+from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.playlists.filters import PlaylistQuery, RegexPlaylistFilter
-from syncope.domain.playlists.models import Playlist, PlaylistId
+from syncope.domain.playlists.models import Playlist, PlaylistFormat, PlaylistId
+from syncope.domain.tracks.models import TrackId
 
 _PLAYLISTS = cast(Table, PlaylistRow.__table__)
 _PLAYLIST_ENTRIES = cast(Table, PlaylistEntryRow.__table__)
@@ -73,6 +87,110 @@ class SqlPlaylistRepository:
         except SQLAlchemyError as exc:
             raise_mapped(exc, operation="find playlists")
         return [playlist_to_domain(row) for row in rows]
+
+    async def find_id_by_location(self, location: DeviceLocation) -> PlaylistId | None:
+        """Look up the stable identity of the copy at one physical location."""
+        keys = location_keys(location)
+        try:
+            result = await self._session.execute(
+                select(PlaylistRow.playlist_id)
+                .where(
+                    PlaylistRow.device_id == location.device_id.value,
+                    PlaylistRow.location_key == keys.path_key,
+                )
+                .limit(1)
+            )
+        except SQLAlchemyError as exc:
+            raise_mapped(exc, operation="find playlist by location")
+        value = result.scalar_one_or_none()
+        return None if value is None else PlaylistId(value)
+
+    async def list_page(
+        self,
+        *,
+        device_id: DeviceId | None,
+        limit: int,
+        cursor: PlaylistCursor | None,
+    ) -> PlaylistPage:
+        """Stable PlaylistId ASC pagination with a SQL track count per copy."""
+        statement = select(
+            PlaylistRow.playlist_id,
+            PlaylistRow.device_id,
+            PlaylistRow.name,
+            PlaylistRow.filename,
+            PlaylistRow.format,
+            PlaylistRow.raw_path,
+            PlaylistRow.relative_path,
+            track_count_expression(),
+        )
+        if device_id is not None:
+            statement = statement.where(PlaylistRow.device_id == device_id.value)
+        if cursor is not None:
+            statement = statement.where(PlaylistRow.playlist_id > cursor.playlist_id.value)
+        statement = statement.order_by(PlaylistRow.playlist_id.asc()).limit(limit + 1)
+        try:
+            rows = (await self._session.execute(statement)).all()
+        except SQLAlchemyError as exc:
+            raise_mapped(exc, operation="list playlists")
+        headers = [
+            PlaylistHeader(
+                playlist_id=PlaylistId(row[0]),
+                device_id=DeviceId(row[1]),
+                name=row[2],
+                filename=row[3],
+                format=PlaylistFormat(row[4]),
+                raw_path=row[5],
+                relative_path=row[6],
+                track_count=int(row[7] or 0),
+            )
+            for row in rows[:limit]
+        ]
+        next_cursor = None
+        if len(rows) > limit and headers:
+            next_cursor = PlaylistCursor(playlist_id=headers[-1].playlist_id)
+        return PlaylistPage(items=tuple(headers), next_cursor=next_cursor)
+
+    async def get_details(self, playlist_id: PlaylistId) -> PlaylistDetails | None:
+        """One header plus ordered `(position, track_id)` entries."""
+        header_statement = (
+            select(
+                PlaylistRow.id,
+                PlaylistRow.playlist_id,
+                PlaylistRow.device_id,
+                PlaylistRow.name,
+                PlaylistRow.filename,
+                PlaylistRow.format,
+                PlaylistRow.raw_path,
+                PlaylistRow.relative_path,
+            )
+            .where(PlaylistRow.playlist_id == playlist_id.value)
+            .limit(1)
+        )
+        try:
+            row = (await self._session.execute(header_statement)).first()
+            if row is None:
+                return None
+            entries = (
+                await self._session.execute(
+                    select(PlaylistEntryRow.position, PlaylistEntryRow.track_id)
+                    .where(PlaylistEntryRow.playlist_id == row[0])
+                    .order_by(PlaylistEntryRow.position.asc())
+                )
+            ).all()
+        except SQLAlchemyError as exc:
+            raise_mapped(exc, operation="get playlist details")
+        views = tuple(PlaylistEntryView(position=item[0], track_id=TrackId(item[1])) for item in entries)
+        header = PlaylistHeader(
+            playlist_id=PlaylistId(row[1]),
+            device_id=DeviceId(row[2]),
+            name=row[3],
+            filename=row[4],
+            format=PlaylistFormat(row[5]),
+            raw_path=row[6],
+            relative_path=row[7],
+            track_count=len(views),
+        )
+        return PlaylistDetails(header=header, entries=views)
 
     async def add_playlists(self, playlists: Sequence[Playlist]) -> None:
         items = tuple(playlists)
@@ -206,12 +324,17 @@ class SqlPlaylistRepository:
             raise MissingTrackReferenceError(f"tracks not found: {', '.join(missing)}")
 
     async def _check_location_conflicts(self, playlists: Sequence[Playlist], *, ignored: set[str]) -> None:
-        device_ids = list(dict.fromkeys(playlist.location.device_id.value for playlist in playlists))
+        identities = list(
+            dict.fromkeys(
+                (playlist.location.device_id.value, location_keys(playlist.location).path_key)
+                for playlist in playlists
+            )
+        )
         owners: dict[tuple[str, str], str] = {}
-        for chunk in chunks(device_ids):
+        for chunk in chunks(identities):
             result = await self._session.execute(
                 select(PlaylistRow.playlist_id, PlaylistRow.device_id, PlaylistRow.location_key).where(
-                    PlaylistRow.device_id.in_(list(chunk))
+                    tuple_(PlaylistRow.device_id, PlaylistRow.location_key).in_(list(chunk))
                 )
             )
             for playlist_id, device_id, location_key in result.all():

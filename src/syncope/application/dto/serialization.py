@@ -9,22 +9,35 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from syncope.application.dto.catalog import DEFAULT_ANDROID_METADATA_MAX_BYTES
 from syncope.application.dto.devices import AdbScanOptions, DeviceCard, ScanOptions
+from syncope.application.dto.playlists import (
+    PlaylistDetails,
+    PlaylistEntryView,
+    PlaylistHeader,
+)
 from syncope.application.dto.tasks import (
     CATALOG_PAYLOAD_VERSION,
     PAYLOAD_VERSION,
+    PLAYLIST_PAYLOAD_VERSION,
     CatalogTaskContext,
     CatalogTaskProgress,
     CatalogTaskSummary,
+    PlaylistTaskContext,
+    PlaylistTaskDiagnostic,
+    PlaylistTaskProgress,
+    PlaylistTaskSummary,
     TaskContext,
     TaskDiagnostic,
     TaskError,
     TaskEvent,
+    TaskKind,
     TaskProgress,
     TaskRecord,
     TaskSummary,
 )
 from syncope.application.errors import InvalidTaskDataError
+from syncope.domain.catalog.models import AndroidMetadataMode, TagMode
 from syncope.domain.devices.models import DeviceId, DeviceKind, DeviceRoot
 from syncope.domain.tracks.models import FileHash, Track, TrackLocationObservation
 
@@ -81,8 +94,22 @@ def options_from_dict(data: dict[str, Any]) -> ScanOptions:
     )
 
 
-def context_to_dict(context: TaskContext | CatalogTaskContext) -> dict[str, Any]:
+def context_to_dict(context: TaskContext | CatalogTaskContext | PlaylistTaskContext) -> dict[str, Any]:
     """Request context: device, root mapping, options and config fingerprint."""
+    if isinstance(context, PlaylistTaskContext):
+        return {
+            "v": PLAYLIST_PAYLOAD_VERSION,
+            "device_id": context.device_id.value,
+            "device_name": context.device_name,
+            "device_kind": context.device_kind.value,
+            "roots": [list(root) for root in context.roots],
+            "excluded": [list(root) for root in context.excluded],
+            "extensions": list(context.extensions),
+            "max_file_bytes": context.max_file_bytes,
+            "max_entries": context.max_entries,
+            "fingerprint": context.fingerprint,
+            "scope": context.scope,
+        }
     if isinstance(context, CatalogTaskContext):
         return {
             "v": CATALOG_PAYLOAD_VERSION,
@@ -99,6 +126,9 @@ def context_to_dict(context: TaskContext | CatalogTaskContext) -> dict[str, Any]
             "max_file_bytes": context.max_file_bytes,
             "fingerprint": context.fingerprint,
             "scope": context.scope,
+            "tag_mode": context.tag_mode.value,
+            "android_metadata_mode": context.android_metadata_mode.value,
+            "android_metadata_max_bytes": context.android_metadata_max_bytes,
         }
     return {
         "v": PAYLOAD_VERSION,
@@ -113,10 +143,31 @@ def context_to_dict(context: TaskContext | CatalogTaskContext) -> dict[str, Any]
     }
 
 
-def context_from_dict(data: dict[str, Any]) -> TaskContext | CatalogTaskContext:
-    """Rebuild the stored request context; v1 and v2 are decoded explicitly."""
+def context_from_dict(
+    data: dict[str, Any],
+    *,
+    kind: TaskKind,
+) -> TaskContext | CatalogTaskContext | PlaylistTaskContext:
+    """Rebuild the stored request context using the task kind and payload version."""
     version = data.get("v")
-    if version == CATALOG_PAYLOAD_VERSION:
+    if kind is TaskKind.PLAYLIST_SCAN:
+        if version != PLAYLIST_PAYLOAD_VERSION or "extensions" not in data:
+            raise InvalidTaskDataError(f"unsupported playlist task payload version: {version!r}")
+        return PlaylistTaskContext(
+            device_id=DeviceId(data["device_id"]),
+            device_name=data["device_name"],
+            device_kind=DeviceKind(data["device_kind"]),
+            roots=tuple((slot, raw) for slot, raw in data["roots"]),
+            excluded=tuple((slot, raw) for slot, raw in data["excluded"]),
+            extensions=tuple(data["extensions"]),
+            max_file_bytes=data["max_file_bytes"],
+            max_entries=data["max_entries"],
+            fingerprint=data["fingerprint"],
+            scope=data["scope"],
+        )
+    if kind is TaskKind.CATALOG_SCAN:
+        if version != CATALOG_PAYLOAD_VERSION or "audio_extensions" not in data:
+            raise InvalidTaskDataError(f"unsupported catalog task payload version: {version!r}")
         return CatalogTaskContext(
             device_id=DeviceId(data["device_id"]),
             device_name=data["device_name"],
@@ -131,8 +182,18 @@ def context_from_dict(data: dict[str, Any]) -> TaskContext | CatalogTaskContext:
             max_file_bytes=data["max_file_bytes"],
             fingerprint=data["fingerprint"],
             scope=data["scope"],
+            tag_mode=TagMode(data.get("tag_mode", TagMode.NORMAL.value)),
+            android_metadata_mode=AndroidMetadataMode(
+                data.get("android_metadata_mode", AndroidMetadataMode.FULL.value)
+            ),
+            android_metadata_max_bytes=data.get(
+                "android_metadata_max_bytes",
+                DEFAULT_ANDROID_METADATA_MAX_BYTES,
+            ),
         )
     _check_version(data)
+    if "options" not in data:
+        raise InvalidTaskDataError("device task payload has no options")
     return TaskContext(
         device_id=DeviceId(data["device_id"]),
         device_name=data["device_name"],
@@ -145,8 +206,23 @@ def context_from_dict(data: dict[str, Any]) -> TaskContext | CatalogTaskContext:
     )
 
 
-def progress_to_dict(progress: TaskProgress | CatalogTaskProgress) -> dict[str, Any]:
+def progress_to_dict(
+    progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress,
+) -> dict[str, Any]:
     """Monotonic counters and the last observed path."""
+    if isinstance(progress, PlaylistTaskProgress):
+        return {
+            "v": PLAYLIST_PAYLOAD_VERSION,
+            "scanned": progress.scanned,
+            "candidates": progress.candidates,
+            "processed": progress.processed,
+            "created": progress.created,
+            "updated": progress.updated,
+            "skipped": progress.skipped,
+            "entries_resolved": progress.entries_resolved,
+            "entries_skipped": progress.entries_skipped,
+            "path": progress.path,
+        }
     if isinstance(progress, CatalogTaskProgress):
         return {
             "v": CATALOG_PAYLOAD_VERSION,
@@ -170,9 +246,30 @@ def progress_to_dict(progress: TaskProgress | CatalogTaskProgress) -> dict[str, 
     }
 
 
-def progress_from_dict(data: dict[str, Any]) -> TaskProgress | CatalogTaskProgress:
-    """Rebuild a progress payload."""
-    if data.get("v") == CATALOG_PAYLOAD_VERSION:
+def progress_from_dict(
+    data: dict[str, Any],
+    *,
+    kind: TaskKind,
+) -> TaskProgress | CatalogTaskProgress | PlaylistTaskProgress:
+    """Rebuild a progress payload using the task kind and payload version."""
+    version = data.get("v")
+    if kind is TaskKind.PLAYLIST_SCAN:
+        if version != PLAYLIST_PAYLOAD_VERSION or "candidates" not in data:
+            raise InvalidTaskDataError(f"unsupported playlist task payload version: {version!r}")
+        return PlaylistTaskProgress(
+            scanned=data["scanned"],
+            candidates=data["candidates"],
+            processed=data["processed"],
+            created=data["created"],
+            updated=data["updated"],
+            skipped=data["skipped"],
+            entries_resolved=data["entries_resolved"],
+            entries_skipped=data["entries_skipped"],
+            path=data["path"],
+        )
+    if kind is TaskKind.CATALOG_SCAN:
+        if version != CATALOG_PAYLOAD_VERSION or "eligible" not in data:
+            raise InvalidTaskDataError(f"unsupported catalog task payload version: {version!r}")
         return CatalogTaskProgress(
             scanned=data["scanned"],
             eligible=data["eligible"],
@@ -185,6 +282,8 @@ def progress_from_dict(data: dict[str, Any]) -> TaskProgress | CatalogTaskProgre
             path=data["path"],
         )
     _check_version(data)
+    if "directories" not in data:
+        raise InvalidTaskDataError("device task payload has no directory counters")
     return TaskProgress(
         directories=data["directories"],
         files=data["files"],
@@ -194,8 +293,35 @@ def progress_from_dict(data: dict[str, Any]) -> TaskProgress | CatalogTaskProgre
     )
 
 
-def summary_to_dict(summary: TaskSummary | CatalogTaskSummary) -> dict[str, Any]:
+def summary_to_dict(
+    summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary,
+) -> dict[str, Any]:
     """Final counters with bounded diagnostics."""
+    if isinstance(summary, PlaylistTaskSummary):
+        return {
+            "v": PLAYLIST_PAYLOAD_VERSION,
+            "scanned": summary.scanned,
+            "candidates": summary.candidates,
+            "processed": summary.processed,
+            "created": summary.created,
+            "updated": summary.updated,
+            "skipped": summary.skipped,
+            "entries_resolved": summary.entries_resolved,
+            "entries_skipped": summary.entries_skipped,
+            "enumeration_complete": summary.enumeration_complete,
+            "complete": summary.complete,
+            "duration_seconds": summary.duration_seconds,
+            "dropped_diagnostics": summary.dropped_diagnostics,
+            "diagnostics": [
+                {
+                    "code": item.code,
+                    "path": item.path,
+                    "line": item.line,
+                    "message": item.message,
+                }
+                for item in summary.diagnostics
+            ],
+        }
     if isinstance(summary, CatalogTaskSummary):
         return {
             "v": CATALOG_PAYLOAD_VERSION,
@@ -228,12 +354,45 @@ def summary_to_dict(summary: TaskSummary | CatalogTaskSummary) -> dict[str, Any]
     }
 
 
-def summary_from_dict(data: dict[str, Any]) -> TaskSummary | CatalogTaskSummary:
-    """Rebuild a summary payload."""
+def summary_from_dict(
+    data: dict[str, Any],
+    *,
+    kind: TaskKind,
+) -> TaskSummary | CatalogTaskSummary | PlaylistTaskSummary:
+    """Rebuild a summary payload using the task kind and payload version."""
+    version = data.get("v")
+    if kind is TaskKind.PLAYLIST_SCAN:
+        if version != PLAYLIST_PAYLOAD_VERSION or "candidates" not in data:
+            raise InvalidTaskDataError(f"unsupported playlist task payload version: {version!r}")
+        return PlaylistTaskSummary(
+            scanned=data["scanned"],
+            candidates=data["candidates"],
+            processed=data["processed"],
+            created=data["created"],
+            updated=data["updated"],
+            skipped=data["skipped"],
+            entries_resolved=data["entries_resolved"],
+            entries_skipped=data["entries_skipped"],
+            enumeration_complete=data["enumeration_complete"],
+            complete=data["complete"],
+            duration_seconds=data["duration_seconds"],
+            dropped_diagnostics=data["dropped_diagnostics"],
+            diagnostics=tuple(
+                PlaylistTaskDiagnostic(
+                    code=item["code"],
+                    path=item["path"],
+                    line=item["line"],
+                    message=item["message"],
+                )
+                for item in data["diagnostics"]
+            ),
+        )
     diagnostics = tuple(
         TaskDiagnostic(path=item["path"], kind=item["kind"], message=item["message"]) for item in data["diagnostics"]
     )
-    if data.get("v") == CATALOG_PAYLOAD_VERSION:
+    if kind is TaskKind.CATALOG_SCAN:
+        if version != CATALOG_PAYLOAD_VERSION or "eligible" not in data:
+            raise InvalidTaskDataError(f"unsupported catalog task payload version: {version!r}")
         return CatalogTaskSummary(
             scanned=data["scanned"],
             eligible=data["eligible"],
@@ -249,6 +408,8 @@ def summary_from_dict(data: dict[str, Any]) -> TaskSummary | CatalogTaskSummary:
             diagnostics=diagnostics,
         )
     _check_version(data)
+    if "directories" not in data:
+        raise InvalidTaskDataError("device task payload has no directory counters")
     return TaskSummary(
         directories=data["directories"],
         files=data["files"],
@@ -358,12 +519,39 @@ def track_to_dict(track: Track) -> dict[str, Any]:
             "bitrate": track.tags.bitrate,
             "format": None if track.tags.format is None else track.tags.format.value,
         },
+        "raw_tags": {key: list(values) for key, values in track.tags.raw_tags},
         "locations": locations,
         "hash_availability": {
             "fast": any(item.fast_hash is not None for item in track.observations),
             "full": any(item.full_hash is not None for item in track.observations),
         },
     }
+
+
+def playlist_header_to_dict(header: PlaylistHeader) -> dict[str, Any]:
+    """List/show representation of one physical playlist copy."""
+    return {
+        "playlist_id": header.playlist_id.value,
+        "device_id": header.device_id.value,
+        "name": header.name,
+        "filename": header.filename,
+        "format": header.format.value,
+        "raw_path": header.raw_path,
+        "relative_path": header.relative_path,
+        "track_count": header.track_count,
+    }
+
+
+def playlist_entry_to_dict(entry: PlaylistEntryView) -> dict[str, Any]:
+    """One saved playlist position and its resolved track id."""
+    return {"position": entry.position, "track_id": entry.track_id.value}
+
+
+def playlist_details_to_dict(details: PlaylistDetails) -> dict[str, Any]:
+    """Header plus ordered entries; no track metadata is loaded."""
+    payload = playlist_header_to_dict(details.header)
+    payload["entries"] = [playlist_entry_to_dict(entry) for entry in details.entries]
+    return payload
 
 
 def root_to_dict(root: DeviceRoot) -> dict[str, str]:

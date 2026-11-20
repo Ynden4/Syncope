@@ -22,6 +22,7 @@ from syncope.application.dto.tasks import (
     TaskCursor,
     TaskError,
     TaskId,
+    TaskKind,
     TaskProgress,
     TaskState,
     bounded_text,
@@ -97,14 +98,14 @@ def test_invalid_ids_and_counters_rejected() -> None:
 
 def test_payload_round_trip() -> None:
     record = make_record(make_entry(), "round-trip").start(datetime.now(UTC))
-    context = context_from_dict(context_to_dict(record.context))
+    context = context_from_dict(context_to_dict(record.context), kind=TaskKind.DEVICE_SCAN)
     assert context == record.context
     progress = TaskProgress(directories=1, files=2, issues=3, root="r", path="p")
-    assert progress_from_dict(progress_to_dict(progress)) == progress
+    assert progress_from_dict(progress_to_dict(progress), kind=TaskKind.DEVICE_SCAN) == progress
     error = TaskError(code="scan_failed", message="broken")
     assert error_from_dict(error_to_dict(error)) == error
     summary = _summary()
-    assert summary_from_dict(summary_to_dict(summary)) == summary
+    assert summary_from_dict(summary_to_dict(summary), kind=TaskKind.DEVICE_SCAN) == summary
     payload = record_to_dict(record)
     assert payload["state"] == "running" and payload["complete"] is None
     assert "token" not in str(payload)
@@ -112,7 +113,7 @@ def test_payload_round_trip() -> None:
 
 def test_unknown_payload_version_rejected() -> None:
     with pytest.raises(InvalidTaskDataError):
-        progress_from_dict({"v": 999})
+        progress_from_dict({"v": 999}, kind=TaskKind.DEVICE_SCAN)
 
 
 def test_cursor_round_trip_and_rejection() -> None:

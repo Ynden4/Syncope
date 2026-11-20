@@ -7,6 +7,7 @@ instead of an exception, so one bad file never aborts a catalog run.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Sequence
@@ -33,8 +34,17 @@ from syncope.domain.catalog.models import (
     CatalogDiagnosticKind,
     MetadataResult,
     MetadataStatus,
+    TagMode,
 )
-from syncope.domain.tracks.models import TrackDuration, TrackFormat, TrackTags
+from syncope.domain.tracks.models import (
+    RAW_TAGS_MAX_COUNT,
+    RAW_TAGS_MAX_JSON_BYTES,
+    RAW_TAGS_MAX_VALUE_CHARS,
+    RAW_TAGS_MAX_VALUES,
+    TrackDuration,
+    TrackFormat,
+    TrackTags,
+)
 
 _YEAR_PATTERN = re.compile(r"(?<!\d)(\d{4})(?!\d)")
 _MIME_FORMATS: dict[str, TrackFormat] = {
@@ -222,39 +232,125 @@ def _number(tags: Any, keys: Sequence[str]) -> tuple[int | None, str | None]:
     return None, None
 
 
-def _tags(audio: Any, track_format: TrackFormat, path: str) -> tuple[TrackTags, list[CatalogDiagnostic]]:
-    raw_tags = getattr(audio, "tags", None)
+def _raw_tag_values(value: object) -> list[str] | None:
+    """Return textual values of a raw tag, or `None` for binary/non-text frames."""
+    value = _unwrap(value)
+    if isinstance(value, str):
+        return [_clean_text(value)]
+    if isinstance(value, (list, tuple)):
+        values: list[str] = []
+        for raw_item in value:
+            item = _unwrap(raw_item)
+            if not isinstance(item, str):
+                return None
+            values.append(_clean_text(item))
+        return values
+    return None
+
+
+def _raw_tags(tags: Any, path: str) -> tuple[tuple[tuple[str, tuple[str, ...]], ...], CatalogDiagnostic | None]:
+    """Collect bounded textual raw tags and report a single truncation diagnostic."""
+    items: list[tuple[str, tuple[str, ...]]] = []
+    truncated = False
+    try:
+        keys = list(tags.keys())
+    except (TypeError, ValueError):
+        keys = []
+        truncated = True
+    for key in keys:
+        if not isinstance(key, str):
+            truncated = True
+            continue
+        if len(items) >= RAW_TAGS_MAX_COUNT:
+            truncated = True
+            break
+        try:
+            raw = tags[key]
+        except (ValueError, KeyError):
+            truncated = True
+            continue
+        values = _raw_tag_values(raw)
+        if values is None:
+            truncated = True
+            continue
+        cleaned = [value for value in values if value]
+        if not cleaned:
+            continue
+        if len(cleaned) > RAW_TAGS_MAX_VALUES:
+            cleaned = cleaned[:RAW_TAGS_MAX_VALUES]
+            truncated = True
+        if any(len(value) > RAW_TAGS_MAX_VALUE_CHARS for value in cleaned):
+            cleaned = [value for value in cleaned if len(value) <= RAW_TAGS_MAX_VALUE_CHARS]
+            truncated = True
+            if not cleaned:
+                continue
+        candidate = [*items, (key, tuple(cleaned))]
+        payload = json.dumps(dict(candidate), ensure_ascii=False).encode("utf-8")
+        if len(payload) > RAW_TAGS_MAX_JSON_BYTES:
+            truncated = True
+            break
+        items = candidate
+    diagnostic = None
+    if truncated:
+        diagnostic = _diagnostic(
+            path,
+            CatalogDiagnosticKind.RAW_TAGS_TRUNCATED,
+            "raw tags were truncated or skipped",
+        )
+    return tuple(items), diagnostic
+
+
+def _tags(
+    audio: Any,
+    track_format: TrackFormat,
+    path: str,
+    tag_mode: TagMode,
+) -> tuple[TrackTags, list[CatalogDiagnostic]]:
+    container = getattr(audio, "tags", None)
     diagnostics: list[CatalogDiagnostic] = []
-    if raw_tags is None:
-        raw_tags = {}
-    track_number, invalid_track = _number(raw_tags, ("tracknumber", "TRCK", "trkn"))
-    disc_number, invalid_disc = _number(raw_tags, ("discnumber", "TPOS", "disk"))
-    for field, raw in (("track", invalid_track), ("disc", invalid_disc)):
-        if raw is not None:
-            diagnostics.append(
-                _diagnostic(path, CatalogDiagnosticKind.INVALID_TAG, f"invalid {field} number tag: {raw[:80]}")
-            )
+    if container is None:
+        container = {}
+    track_number, invalid_track = _number(container, ("tracknumber", "TRCK", "trkn"))
+    disc_number, invalid_disc = _number(container, ("discnumber", "TPOS", "disk"))
+    if tag_mode is not TagMode.LENIENT:
+        for field, raw in (("track", invalid_track), ("disc", invalid_disc)):
+            if raw is not None:
+                diagnostics.append(
+                    _diagnostic(path, CatalogDiagnosticKind.INVALID_TAG, f"invalid {field} number tag: {raw[:80]}")
+                )
+    raw_tags: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    if tag_mode is TagMode.LENIENT:
+        raw_tags, raw_diagnostic = _raw_tags(container, path)
+        if raw_diagnostic is not None:
+            diagnostics.append(raw_diagnostic)
     bitrate = getattr(getattr(audio, "info", None), "bitrate", None)
     parsed_bitrate = None
     if isinstance(bitrate, (int, float)) and not isinstance(bitrate, bool) and math.isfinite(bitrate) and bitrate > 0:
         parsed_bitrate = int(bitrate)
     return (
         TrackTags(
-            artist=_first_text(raw_tags, ("artist", "TPE1", "\xa9ART", "ARTIST")),
-            title=_first_text(raw_tags, ("title", "TIT2", "\xa9nam", "TITLE")),
-            album=_first_text(raw_tags, ("album", "TALB", "\xa9alb", "ALBUM")),
-            album_artist=_first_text(raw_tags, ("albumartist", "TPE2", "aART", "ALBUMARTIST")),
-            year=_year(raw_tags),
+            artist=_first_text(container, ("artist", "TPE1", "\xa9ART", "ARTIST")),
+            title=_first_text(container, ("title", "TIT2", "\xa9nam", "TITLE")),
+            album=_first_text(container, ("album", "TALB", "\xa9alb", "ALBUM")),
+            album_artist=_first_text(container, ("albumartist", "TPE2", "aART", "ALBUMARTIST")),
+            year=_year(container),
             track_number=track_number,
             disc_number=disc_number,
             bitrate=parsed_bitrate,
             format=track_format,
+            raw_tags=raw_tags,
         ),
         diagnostics,
     )
 
 
-def parse_metadata(fileobj: BinaryIO, *, filename: str, path: str) -> MetadataResult:
+def parse_metadata(
+    fileobj: BinaryIO,
+    *,
+    filename: str,
+    path: str,
+    tag_mode: TagMode = TagMode.NORMAL,
+) -> MetadataResult:
     """Parse one audio stream without writing and without raising on bad content."""
     try:
         audio = mutagen.File(fileobj, filename=filename)
@@ -316,7 +412,7 @@ def parse_metadata(fileobj: BinaryIO, *, filename: str, path: str) -> MetadataRe
         )
     duration = TrackDuration(max(1, math.floor(seconds + 0.5)))
     try:
-        tags, diagnostics = _tags(audio, track_format, path)
+        tags, diagnostics = _tags(audio, track_format, path, tag_mode)
     except Exception as exc:
         return _failure(
             MetadataStatus.READ_ERROR,
@@ -324,6 +420,11 @@ def parse_metadata(fileobj: BinaryIO, *, filename: str, path: str) -> MetadataRe
             CatalogDiagnosticKind.METADATA_ERROR,
             f"cannot read audio tags ({type(exc).__name__})",
         )
+    if tag_mode is TagMode.STRICT and tags.artist is None and tags.title is None:
+        diagnostics.append(
+            _diagnostic(path, CatalogDiagnosticKind.MISSING_TAGS, "file has neither artist nor title tag")
+        )
+        return MetadataResult(status=MetadataStatus.MISSING_TAGS, diagnostics=tuple(diagnostics))
     return MetadataResult(
         status=MetadataStatus.PARSED,
         metadata=AudioMetadata(tags=tags, duration=duration),

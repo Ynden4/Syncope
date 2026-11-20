@@ -69,10 +69,11 @@ def to_row(record: TaskRecord) -> TaskJournalRow:
 
 
 def to_record(row: TaskJournalRow) -> TaskRecord:
-    """Rebuild a record; unknown payload versions are rejected by the codecs."""
+    """Rebuild a record; unknown kind/version pairs are rejected by the codecs."""
+    kind = TaskKind(row.kind)
     return TaskRecord(
         task_id=TaskId(row.task_id),
-        kind=TaskKind(row.kind),
+        kind=kind,
         device_id=DeviceId(row.device_id),
         state=TaskState(row.state),
         version=row.version,
@@ -81,9 +82,9 @@ def to_record(row: TaskJournalRow) -> TaskRecord:
         started_at=from_db_datetime(row.started_at),
         finished_at=from_db_datetime(row.finished_at),
         updated_at=from_db_datetime(row.updated_at),
-        context=context_from_dict(row.context),
-        progress=None if row.progress is None else progress_from_dict(row.progress),
-        summary=None if row.summary is None else summary_from_dict(row.summary),
+        context=context_from_dict(row.context, kind=kind),
+        progress=None if row.progress is None else progress_from_dict(row.progress, kind=kind),
+        summary=None if row.summary is None else summary_from_dict(row.summary, kind=kind),
         error=None if row.error is None else error_from_dict(row.error),
     )
 

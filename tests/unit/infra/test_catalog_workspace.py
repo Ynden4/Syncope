@@ -66,3 +66,17 @@ def test_orphan_cleanup_only_removes_recognizable_runs(tmp_path: Path) -> None:
     assert cleanup_orphan_runs(root) == 1
     assert not orphan.exists()
     assert unrelated.exists() and (unrelated / "file").exists()
+
+
+def test_playlist_cleanup_does_not_remove_catalog_runs(tmp_path: Path) -> None:
+    from syncope.infra.cache.workspace import PLAYLIST_RUN_PREFIX
+
+    root = tmp_path / "tmp"
+    root.mkdir()
+    catalog = root / f"{CATALOG_RUN_PREFIX}old"
+    playlist = root / f"{PLAYLIST_RUN_PREFIX}old"
+    catalog.mkdir()
+    playlist.mkdir()
+    assert cleanup_orphan_runs(root, prefix=PLAYLIST_RUN_PREFIX) == 1
+    assert not playlist.exists()
+    assert catalog.exists()

@@ -8,11 +8,12 @@ from typing import Any
 
 from sqlalchemy.engine import make_url
 
-from syncope.application.dto.catalog import CatalogHashingPolicy, CatalogPolicy
+from syncope.application.dto.catalog import AndroidCatalogPolicy, CatalogHashingPolicy, CatalogPolicy
+from syncope.application.dto.playlists import PlaylistScanPolicy
 from syncope.config import defaults
 from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import validate_model
-from syncope.config.models import AppConfig, DeviceConfig, MatchRuleConfig
+from syncope.config.models import AppConfig, ConflictPolicy, DeviceConfig, MatchRuleConfig
 from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, device_path, path_key
 from syncope.domain.sync.models import SyncTopology
@@ -183,7 +184,30 @@ def catalog_policy(config: AppConfig) -> CatalogPolicy:
             max_file_bytes=catalog.max_file_bytes,
         ),
         batch_size=catalog.batch_size,
+        tag_mode=catalog.tag_mode,
+        android=AndroidCatalogPolicy(
+            metadata_mode=catalog.android_metadata_mode,
+            metadata_max_bytes=catalog.android_metadata_max_bytes,
+            metadata_chunk_bytes=catalog.android_metadata_chunk_bytes,
+        ),
     )
+
+
+def playlist_policy(config: AppConfig) -> PlaylistScanPolicy:
+    """Build the fixed-limit playlist discovery policy from enabled extensions."""
+    return PlaylistScanPolicy(
+        extensions=frozenset(
+            extension.value.strip().lower().lstrip(".") for extension in config.library.playlist_extensions
+        )
+    )
+
+
+def conflict_device_id(config: AppConfig) -> DeviceId | None:
+    """Configured device selected by `devices.conflict_policy`, or `None` for keywords."""
+    value = config.devices.conflict_policy
+    if value in {policy.value for policy in ConflictPolicy}:
+        return None
+    return DeviceId(value)
 
 
 def adb_options(config: AppConfig) -> AdbOptions:
@@ -368,11 +392,13 @@ __all__ = [
     "catalog_extensions",
     "catalog_policy",
     "config_files",
+    "conflict_device_id",
     "database_options",
     "domain_devices",
     "enabled_matching_rules",
     "hashing_policy",
     "logging_options",
+    "playlist_policy",
     "resolved_database_url",
     "runtime_paths",
     "sync_topology",

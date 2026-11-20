@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (implements [ADR-0005](0005-yaml-config-source-of-truth.md); clarifies [ADR-0009](0009-configurable-match-pipeline.md), [ADR-0010](0010-sync-topology-file-structure.md)); clarified by [ADR-0026](0026-application-tasks-device-slice.md) (frozen read-only registry and command-specific loading)
 - **Date:** 2026-11-08
-- **Source:** configuration-layer implementation plan; `docs/блокнот идей.txt` §1–2, §8
+- **Source:** project decision; configuration-layer implementation and design notes
 
 ## Context
 

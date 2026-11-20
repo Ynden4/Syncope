@@ -21,6 +21,7 @@ from pydantic import (
 from sqlalchemy.engine import make_url
 
 from syncope.config import defaults
+from syncope.domain.catalog.models import AndroidMetadataMode, TagMode
 from syncope.domain.playlists.models import PlaylistFormat
 from syncope.domain.sync.models import FileStructureMode
 from syncope.domain.tracks.models import TrackFormat
@@ -33,11 +34,13 @@ class ConfigModel(BaseModel):
 
 
 class ConflictPolicy(StrEnum):
-    """Reserved conflict resolution policy for future sync strategies."""
+    """Reserved conflict resolution policy for future sync strategies.
+
+    A device id is also accepted; the old `prefer_windows` / `prefer_android`
+    values were removed (ADR-0028).
+    """
 
     NEWEST = "newest"
-    PREFER_WINDOWS = "prefer_windows"
-    PREFER_ANDROID = "prefer_android"
     ASK = "ask"
 
 
@@ -196,11 +199,12 @@ class DevicesConfig(ConfigModel):
     `master` is either a device id or `bidirectional`. With a device list this
     identifies the leading device unambiguously; its kind maps to the domain
     `SyncTopology`. `bidirectional` requires at least one enabled device of
-    each kind.
+    each kind. `conflict_policy` is `newest`, `ask` or an enabled configured
+    device id; the old `prefer_*` values were removed (ADR-0028).
     """
 
     master: NonEmptyStr
-    conflict_policy: ConflictPolicy = ConflictPolicy.NEWEST
+    conflict_policy: NonEmptyStr = ConflictPolicy.NEWEST.value
     items: tuple[DeviceConfig, ...] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -213,6 +217,15 @@ class DevicesConfig(ConfigModel):
         enabled = [device for device in self.items if device.enabled]
         if not enabled:
             raise ValueError("at least one device must be enabled")
+        if self.conflict_policy in ("prefer_windows", "prefer_android"):
+            raise ValueError(f"conflict_policy {self.conflict_policy} was removed; use a configured device id")
+        keywords = {policy.value for policy in ConflictPolicy}
+        if self.conflict_policy not in keywords:
+            selected = next((device for device in self.items if device.id == self.conflict_policy), None)
+            if selected is None:
+                raise ValueError(f"devices.conflict_policy {self.conflict_policy!r} is not a configured device id")
+            if not selected.enabled:
+                raise ValueError(f"devices.conflict_policy {self.conflict_policy!r} must be an enabled device")
         if self.master == defaults.MASTER_BIDIRECTIONAL:
             if not any(device.kind == "windows" for device in enabled):
                 raise ValueError("devices.master=bidirectional requires an enabled windows device")
@@ -336,16 +349,28 @@ def _normalize_extensions(value: object) -> object:
 
 
 class CatalogConfig(ConfigModel):
-    """Catalog ingestion limits; defaults are strict and byte-based (ADR-0027)."""
+    """Catalog ingestion limits and tag modes (ADR-0027, ADR-0028)."""
 
     batch_size: Annotated[StrictInt, Field(ge=1, le=100)] = defaults.DEFAULT_CATALOG_BATCH_SIZE
     max_cache_bytes: PositiveInt = defaults.DEFAULT_CATALOG_MAX_CACHE_BYTES
     max_file_bytes: PositiveInt = defaults.DEFAULT_CATALOG_MAX_FILE_BYTES
+    tag_mode: TagMode = TagMode.NORMAL
+    android_metadata_mode: AndroidMetadataMode = AndroidMetadataMode.FULL
+    android_metadata_max_bytes: PositiveInt = defaults.DEFAULT_CATALOG_ANDROID_METADATA_MAX_BYTES
+    android_metadata_chunk_bytes: PositiveInt = defaults.DEFAULT_CATALOG_ANDROID_METADATA_CHUNK_BYTES
 
     @model_validator(mode="after")
     def _check_limits(self) -> Self:
         if self.max_file_bytes > self.max_cache_bytes:
             raise ValueError("catalog.max_file_bytes must not exceed catalog.max_cache_bytes")
+        if not (
+            defaults.MIN_CATALOG_ANDROID_METADATA_CHUNK_BYTES
+            <= self.android_metadata_chunk_bytes
+            <= defaults.MAX_CATALOG_ANDROID_METADATA_CHUNK_BYTES
+        ):
+            raise ValueError("catalog.android_metadata_chunk_bytes must be between 64 KiB and 256 KiB")
+        if self.android_metadata_chunk_bytes > self.android_metadata_max_bytes:
+            raise ValueError("catalog.android_metadata_chunk_bytes must not exceed catalog.android_metadata_max_bytes")
         return self
 
 
@@ -387,6 +412,17 @@ class AppConfig(ConfigModel):
     matching: MatchingConfig = Field(default_factory=MatchingConfig)
     library: LibraryConfig = Field(default_factory=LibraryConfig)
     playlists: PlaylistsConfig = Field(default_factory=PlaylistsConfig)
+
+    @model_validator(mode="after")
+    def _check_partial_android_metadata(self) -> Self:
+        if (
+            self.library.catalog.android_metadata_mode is AndroidMetadataMode.PARTIAL
+            and self.hashing.fast_hash_size_kb is None
+        ):
+            raise ValueError(
+                "library.catalog.android_metadata_mode=partial requires a finite hashing.fast_hash_size_kb"
+            )
+        return self
 
 
 __all__ = [

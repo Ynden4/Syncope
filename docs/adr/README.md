@@ -32,7 +32,9 @@ The records are derived from [`../базовая концепция.txt`](../%D0
 | [0024](0024-database-schema-and-query-semantics.md) | Database schema and query semantics | Accepted (implements 0004, 0018, 0020; journal/schema lifecycle amended by 0026) |
 | [0025](0025-config-schema-and-atomic-updates.md) | Configuration schema, pair files and atomic updates | Accepted (implements 0005; clarifies 0009, 0010; registry/loading clarified by 0026) |
 | [0026](0026-application-tasks-device-slice.md) | Application tasks, durable journal and read-only device slice | Accepted (amends 0018, 0024; clarifies 0001, 0002, 0005, 0013, 0020, 0022, 0023, 0025; amended by 0027) |
-| [0027](0027-music-catalog-ingestion-slice.md) | Music catalog ingestion, physical identity and read commands | Accepted (amends 0020, 0026; implements 0004, 0018, 0024) |
+| [0027](0027-music-catalog-ingestion-slice.md) | Music catalog ingestion, physical identity and read commands | Accepted (amends 0020, 0026; implements 0004, 0018, 0024; amended by 0028) |
+| [0028](0028-catalog-tag-modes-android-partial-reads.md) | Catalog tag modes, Android partial reads and device conflict policy | Accepted (amends 0027; clarifies 0025) |
+| [0029](0029-playlist-ingestion-slice.md) | Playlist ingestion, lexical entry resolution and playlist read commands | Accepted (implements 0004, 0018, 0024; amends 0007, 0020, 0026, 0027) |
 
 Record format — the classic ADR: **Status / Context / Decision / Consequences**.
 

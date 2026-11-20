@@ -37,6 +37,12 @@ class TrackFormat(StrEnum):
     M4R = "m4r"
 
 
+RAW_TAGS_MAX_COUNT = 64
+RAW_TAGS_MAX_VALUES = 16
+RAW_TAGS_MAX_VALUE_CHARS = 512
+RAW_TAGS_MAX_JSON_BYTES = 16 * 1024
+
+
 @dataclass(frozen=True, slots=True)
 class TrackTags:
     """The single current container of editable audio tags (ADR-0006).
@@ -44,6 +50,10 @@ class TrackTags:
     A large split of bitrate/format and a separate content-hash subsystem are
     deliberately out of scope for this stage. Technical file data stays on
     `Track`; size and modification time never authenticate content.
+
+    `raw_tags` preserves textual raw container tags for the lenient catalog tag
+    mode (ADR-0028). It is bounded, does not participate in `meta_hash`, search
+    or `TrackId`, and is empty outside that mode.
     """
 
     artist: str | None = None
@@ -55,6 +65,38 @@ class TrackTags:
     disc_number: int | None = None
     bitrate: int | None = None
     format: TrackFormat | None = None
+    raw_tags: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    def __post_init__(self) -> None:
+        normalized: list[tuple[str, tuple[str, ...]]] = []
+        seen: set[str] = set()
+        for item in self.raw_tags:
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise InvalidTrackObservationError("raw tags must be (key, values) pairs")
+            key, values = item
+            if not isinstance(key, str) or not key:
+                raise InvalidTrackObservationError("raw tag keys must be non-empty strings")
+            if key in seen:
+                raise InvalidTrackObservationError(f"duplicate raw tag key: {key!r}")
+            if not isinstance(values, (tuple, list)):
+                raise InvalidTrackObservationError("raw tag values must be a sequence of strings")
+            cleaned: list[str] = []
+            for value in values:
+                if not isinstance(value, str):
+                    raise InvalidTrackObservationError("raw tag values must be strings")
+                if len(value) > RAW_TAGS_MAX_VALUE_CHARS:
+                    raise InvalidTrackObservationError("raw tag value exceeds the character limit")
+                cleaned.append(value)
+            if len(cleaned) > RAW_TAGS_MAX_VALUES:
+                raise InvalidTrackObservationError("raw tag has too many values")
+            seen.add(key)
+            normalized.append((key, tuple(cleaned)))
+        if len(normalized) > RAW_TAGS_MAX_COUNT:
+            raise InvalidTrackObservationError("too many raw tags")
+        payload = json.dumps({key: list(values) for key, values in normalized}, ensure_ascii=False)
+        if len(payload.encode("utf-8")) > RAW_TAGS_MAX_JSON_BYTES:
+            raise InvalidTrackObservationError("raw tags exceed the JSON size limit")
+        object.__setattr__(self, "raw_tags", tuple(normalized))
 
 
 def _normalize_meta(value: str | None) -> str:

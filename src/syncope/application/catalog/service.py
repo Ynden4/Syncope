@@ -18,6 +18,8 @@ from pathlib import PurePath, PurePosixPath, PureWindowsPath
 from syncope.application.catalog.errors import (
     CatalogFileError,
     CatalogOversizedFileError,
+    CatalogPartialReadLimitError,
+    CatalogPartialReadUnsupportedError,
     CatalogQuotaError,
     CatalogSourceChangedError,
     CatalogUnsafePathError,
@@ -172,6 +174,9 @@ class CatalogService(CatalogExecutorProtocol):
             max_cache_bytes=hashing.max_cache_bytes,
             max_file_bytes=hashing.max_file_bytes,
             fingerprint=entry.fingerprint,
+            tag_mode=self._policy.tag_mode,
+            android_metadata_mode=self._policy.android.metadata_mode,
+            android_metadata_max_bytes=self._policy.android.metadata_max_bytes,
         )
 
     # -------------------------------------------------------------------- scan
@@ -301,6 +306,15 @@ class CatalogService(CatalogExecutorProtocol):
             except CatalogSourceChangedError as exc:
                 return _FileFailure(
                     observation, _file_diagnostic(observation, CatalogDiagnosticKind.SOURCE_CHANGED, str(exc))
+                )
+            except CatalogPartialReadLimitError as exc:
+                return _FileFailure(
+                    observation, _file_diagnostic(observation, CatalogDiagnosticKind.PARTIAL_READ_LIMIT, str(exc))
+                )
+            except CatalogPartialReadUnsupportedError as exc:
+                return _FileFailure(
+                    observation,
+                    _file_diagnostic(observation, CatalogDiagnosticKind.PARTIAL_READ_UNSUPPORTED, str(exc)),
                 )
             except CatalogOversizedFileError as exc:
                 return _FileFailure(

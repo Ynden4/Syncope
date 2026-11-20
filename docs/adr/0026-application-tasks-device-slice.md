@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (implements the first application slice; amends [ADR-0018](0018-db-top-level-layer.md), [ADR-0024](0024-database-schema-and-query-semantics.md); clarifies [ADR-0001](0001-headless-core-telegram-ui.md), [ADR-0002](0002-async-first-runtime.md), [ADR-0005](0005-yaml-config-source-of-truth.md), [ADR-0013](0013-i18n-fluent.md), [ADR-0020](0020-domain-safety-and-identity.md), [ADR-0022](0022-filesystem-scan-contracts.md), [ADR-0023](0023-android-transport-implementation.md), [ADR-0025](0025-config-schema-and-atomic-updates.md); amended by [ADR-0027](0027-music-catalog-ingestion-slice.md))
 - **Date:** 2026-11-14
-- **Source:** agreed plan `.kilo/plans/1794486504329-application-tasks-device-slice.md`; current application/DB/bootstrap/CLI implementation
+- **Source:** project decision; current application/DB/bootstrap/CLI implementation
 
 ## Context
 

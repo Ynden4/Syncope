@@ -11,6 +11,7 @@ from syncope.config.models import (
     LogLevel,
     MatchRuleConfig,
 )
+from syncope.domain.catalog.models import AndroidMetadataMode, TagMode
 from syncope.domain.playlists.models import PlaylistFormat
 from syncope.domain.sync.models import FileStructureMode
 from syncope.domain.tracks.models import TrackFormat
@@ -340,6 +341,90 @@ def test_config_models_are_frozen(minimal_config: dict[str, Any]) -> None:
     config = validate(minimal_config)
     with pytest.raises(ValidationError):
         config.schema_version = 2  # type: ignore[misc]
+
+
+def test_catalog_defaults_preserve_current_behavior() -> None:
+    catalog = validate(config_data()).library.catalog
+
+    assert catalog.tag_mode is TagMode.NORMAL
+    assert catalog.android_metadata_mode is AndroidMetadataMode.FULL
+    assert catalog.android_metadata_max_bytes == 8 * 1024 * 1024
+    assert catalog.android_metadata_chunk_bytes == 128 * 1024
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("strict", TagMode.STRICT), ("normal", TagMode.NORMAL), ("lenient", TagMode.LENIENT)],
+)
+def test_catalog_tag_mode_accepts_known_values(minimal_config: dict[str, Any], raw: str, expected: TagMode) -> None:
+    set_path(minimal_config, ("library", "catalog", "tag_mode"), raw)
+    assert validate(minimal_config).library.catalog.tag_mode is expected
+
+
+def test_catalog_tag_mode_rejects_unknown_value(minimal_config: dict[str, Any]) -> None:
+    set_path(minimal_config, ("library", "catalog", "tag_mode"), "aggressive")
+    with pytest.raises(ValidationError):
+        validate(minimal_config)
+
+
+def test_partial_android_metadata_requires_finite_fast_hash(minimal_config: dict[str, Any]) -> None:
+    set_path(minimal_config, ("hashing", "fast_hash_size_kb"), None)
+    set_path(minimal_config, ("library", "catalog", "android_metadata_mode"), "partial")
+    with pytest.raises(ValidationError, match=r"finite hashing\.fast_hash_size_kb"):
+        validate(minimal_config)
+
+    set_path(minimal_config, ("hashing", "fast_hash_size_kb"), 128)
+    config = validate(minimal_config)
+    assert config.library.catalog.android_metadata_mode is AndroidMetadataMode.PARTIAL
+
+
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("library", "catalog", "android_metadata_chunk_bytes"), 64 * 1024 - 1),
+        (("library", "catalog", "android_metadata_chunk_bytes"), 256 * 1024 + 1),
+    ],
+)
+def test_android_metadata_chunk_bounds_are_enforced(
+    minimal_config: dict[str, Any], path: tuple[str, ...], value: object
+) -> None:
+    set_path(minimal_config, path, value)
+    with pytest.raises(ValidationError, match="between 64 KiB and 256 KiB"):
+        validate(minimal_config)
+
+
+def test_android_metadata_chunk_must_not_exceed_budget(minimal_config: dict[str, Any]) -> None:
+    set_path(minimal_config, ("library", "catalog", "android_metadata_max_bytes"), 64 * 1024)
+    set_path(minimal_config, ("library", "catalog", "android_metadata_chunk_bytes"), 128 * 1024)
+    with pytest.raises(ValidationError, match="must not exceed"):
+        validate(minimal_config)
+
+
+@pytest.mark.parametrize("policy", ["newest", "ask", "pc"])
+def test_conflict_policy_accepts_keywords_and_enabled_device(minimal_config: dict[str, Any], policy: str) -> None:
+    minimal_config["devices"]["conflict_policy"] = policy
+    assert validate(minimal_config).devices.conflict_policy == policy
+
+
+@pytest.mark.parametrize("policy", ["prefer_windows", "prefer_android"])
+def test_conflict_policy_rejects_removed_values(minimal_config: dict[str, Any], policy: str) -> None:
+    minimal_config["devices"]["conflict_policy"] = policy
+    with pytest.raises(ValidationError, match="was removed; use a configured device id"):
+        validate(minimal_config)
+
+
+def test_conflict_policy_rejects_unknown_and_disabled_devices(minimal_config: dict[str, Any]) -> None:
+    minimal_config["devices"]["conflict_policy"] = "missing"
+    with pytest.raises(ValidationError, match="not a configured device id"):
+        validate(minimal_config)
+
+    add_device(
+        minimal_config,
+        {"id": "phone", "kind": "android", "name": "Phone", "serial": "emulator-5554", "enabled": False},
+    )
+    minimal_config["devices"]["conflict_policy"] = "phone"
+    with pytest.raises(ValidationError, match="must be an enabled device"):
+        validate(minimal_config)
 
 
 def test_rule_union_accepts_all_builtin_kinds(minimal_config: dict[str, Any]) -> None:

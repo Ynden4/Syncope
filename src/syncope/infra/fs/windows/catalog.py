@@ -29,6 +29,7 @@ from syncope.domain.catalog.models import (
     CatalogDiagnosticKind,
     HashOutcome,
     MetadataResult,
+    TagMode,
 )
 from syncope.domain.devices.models import Device
 from syncope.infra.fs.errors import DeviceOperationCancelledError, WindowsDeviceError
@@ -62,6 +63,7 @@ class _WindowsCatalogSession:
         *,
         filename: str,
         chunk_bytes: int,
+        tag_mode: TagMode,
     ) -> None:
         self._handle = handle
         self._descriptor = descriptor
@@ -69,6 +71,7 @@ class _WindowsCatalogSession:
         self._observation = observation
         self._filename = filename
         self._chunk_bytes = chunk_bytes
+        self._tag_mode = tag_mode
         self._closed = False
 
     async def metadata(self) -> MetadataResult:
@@ -82,6 +85,7 @@ class _WindowsCatalogSession:
                     fileobj,
                     filename=self._filename,
                     path=self._observation.location.raw_path,
+                    tag_mode=self._tag_mode,
                 )
         except OSError as exc:
             raise CatalogReadError(f"cannot read metadata ({type(exc).__name__})") from exc
@@ -130,11 +134,18 @@ class _WindowsCatalogSession:
 class WindowsCatalogFileReader:
     """Per-scan reader over one Windows device descriptor."""
 
-    def __init__(self, device: Device, *, chunk_bytes: int = 1024 * 1024) -> None:
+    def __init__(
+        self,
+        device: Device,
+        *,
+        chunk_bytes: int = 1024 * 1024,
+        tag_mode: TagMode = TagMode.NORMAL,
+    ) -> None:
         if chunk_bytes <= 0:
             raise ValueError("chunk_bytes must be positive")
         self._device = device
         self._chunk_bytes = chunk_bytes
+        self._tag_mode = tag_mode
 
     @asynccontextmanager
     async def open_session(
@@ -170,6 +181,7 @@ class WindowsCatalogFileReader:
             observation,
             filename=PureWindowsPath(observation.location.raw_path).name,
             chunk_bytes=self._chunk_bytes,
+            tag_mode=self._tag_mode,
         )
         try:
             yield session

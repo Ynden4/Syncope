@@ -19,6 +19,7 @@ from syncope.domain.tracks.protocols import TrackRepositoryProtocol
 
 if TYPE_CHECKING:
     from syncope.application.catalog.ports import CatalogRepositoryProtocol
+    from syncope.application.playlists.ports import PlaylistReadRepositoryProtocol
     from syncope.application.tasks.ports import TaskJournalProtocol
 
 
@@ -27,6 +28,7 @@ class SqlUnitOfWork:
 
     tracks: TrackRepositoryProtocol
     playlists: PlaylistRepositoryProtocol
+    playlist_reads: PlaylistReadRepositoryProtocol
     tasks: TaskJournalProtocol
     catalog: CatalogRepositoryProtocol
 
@@ -55,7 +57,9 @@ class SqlUnitOfWork:
                 location_resolver=self._location_resolver,
                 regex_executor=self._regex_executor,
             )
-            self.playlists = SqlPlaylistRepository(session, regex_executor=self._regex_executor)
+            playlist_repository = SqlPlaylistRepository(session, regex_executor=self._regex_executor)
+            self.playlists = playlist_repository
+            self.playlist_reads = playlist_repository
             self.tasks = SqlTaskJournalRepository(session)
             self.catalog = SqlCatalogRepository(session)
         except BaseException:

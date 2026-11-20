@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (implements [ADR-0004](0004-sqlite-aiosqlite-sqlalchemy2.md), [ADR-0018](0018-db-top-level-layer.md), [ADR-0020](0020-domain-safety-and-identity.md)); amended by [ADR-0026](0026-application-tasks-device-slice.md) (task journal, application-owned ports and schema lifecycle)
 - **Date:** 2026-11-04
-- **Source:** persistence-layer implementation plan; domain contracts of ADR-0020
+- **Source:** project decision; persistence-layer implementation and domain contracts of ADR-0020
 
 ## Context
 

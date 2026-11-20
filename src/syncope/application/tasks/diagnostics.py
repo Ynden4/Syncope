@@ -8,11 +8,14 @@ stored as user payloads.
 from __future__ import annotations
 
 from syncope.application.dto.catalog import CatalogScanOutcome
+from syncope.application.dto.playlists import PlaylistScanOutcome
 from syncope.application.dto.tasks import (
     MAX_DIAGNOSTICS,
     MAX_ERROR_MESSAGE_LENGTH,
     MAX_MESSAGE_LENGTH,
     CatalogTaskSummary,
+    PlaylistTaskDiagnostic,
+    PlaylistTaskSummary,
     TaskDiagnostic,
     TaskError,
     TaskProgress,
@@ -69,6 +72,34 @@ def build_catalog_summary(outcome: CatalogScanOutcome, duration_seconds: float) 
     )
 
 
+def build_playlist_summary(outcome: PlaylistScanOutcome, duration_seconds: float) -> PlaylistTaskSummary:
+    """Summarize a playlist run with bounded diagnostics and explicit completeness."""
+    kept = outcome.diagnostics[:MAX_DIAGNOSTICS]
+    return PlaylistTaskSummary(
+        scanned=outcome.scanned,
+        candidates=outcome.candidates,
+        processed=outcome.processed,
+        created=outcome.created,
+        updated=outcome.updated,
+        skipped=outcome.skipped,
+        entries_resolved=outcome.entries_resolved,
+        entries_skipped=outcome.entries_skipped,
+        enumeration_complete=outcome.enumeration_complete,
+        complete=outcome.complete,
+        duration_seconds=max(duration_seconds, 0.0),
+        diagnostics=tuple(
+            PlaylistTaskDiagnostic(
+                code=item.code.value,
+                path=bounded_text(item.path, MAX_ERROR_MESSAGE_LENGTH),
+                line=item.line,
+                message=bounded_text(item.message, MAX_MESSAGE_LENGTH),
+            )
+            for item in kept
+        ),
+        dropped_diagnostics=outcome.dropped_diagnostics + len(outcome.diagnostics) - len(kept),
+    )
+
+
 def transport_error(exc: Exception) -> TaskError:
     """Failure to obtain a transport (connection, capability, configuration)."""
     return TaskError(
@@ -89,6 +120,14 @@ def catalog_error(exc: Exception) -> TaskError:
     """Failure raised while ingesting the catalog (transport, DB or programmer error)."""
     return TaskError(
         code="catalog_failed",
+        message=bounded_text(f"{type(exc).__name__}: {exc}", MAX_ERROR_MESSAGE_LENGTH),
+    )
+
+
+def playlist_error(exc: Exception) -> TaskError:
+    """Failure raised while importing playlists (transport, DB or programmer error)."""
+    return TaskError(
+        code="playlist_failed",
         message=bounded_text(f"{type(exc).__name__}: {exc}", MAX_ERROR_MESSAGE_LENGTH),
     )
 

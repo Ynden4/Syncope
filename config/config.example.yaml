@@ -39,7 +39,7 @@ telegram:
 
 devices:
   master: pc                     # device id or bidirectional
-  conflict_policy: newest        # newest | prefer_windows | prefer_android | ask (reserved)
+  conflict_policy: newest        # newest | ask | enabled device id (reserved)
 
   items:
     - id: pc
@@ -114,11 +114,15 @@ matching:
 
 library:
   audio_extensions: [mp3, flac, opus, aac, ogg, oga, wav, aiff, dsd, alac, ape, m4a, m4b, m4r]
-  playlist_extensions: [m3u8, m3u]
+  playlist_extensions: [m3u8, m3u]  # playlist discovery only; this slice imports .m3u8
   catalog:
     batch_size: 100               # observations per durable transaction (max 100)
     max_cache_bytes: 10737418240  # shared limit for temporary Android pulls (10 GiB)
     max_file_bytes: 4294967296    # larger files are diagnosed, never pulled (4 GiB)
+    tag_mode: normal              # strict | normal | lenient
+    android_metadata_mode: full   # full | partial
+    android_metadata_max_bytes: 8388608    # partial-mode read budget (8 MiB)
+    android_metadata_chunk_bytes: 131072   # 64 KiB..256 KiB, at most the budget
 
 playlists:
   format: m3u8                   # default format for new playlists

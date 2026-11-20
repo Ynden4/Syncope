@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from typing import cast
 
 from syncope.application.catalog.ports import CatalogFileReaderProtocol, CatalogReaderFactory
 from syncope.application.catalog.service import CatalogService
@@ -25,6 +26,12 @@ from syncope.application.devices.ports import (
 from syncope.application.devices.service import DeviceCatalogService
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.errors import DeviceNotRunnableError, ExecutorBusyError, UnknownDeviceError
+from syncope.application.playlists.ports import (
+    PlaylistFileReaderProtocol,
+    PlaylistReaderFactory,
+    PlaylistUnitOfWorkFactory,
+)
+from syncope.application.playlists.service import PlaylistService
 from syncope.application.tasks.manager import TaskManager
 from syncope.bootstrap.registry import YamlDeviceRegistry
 from syncope.bootstrap.transports import ConfigTransportProvider
@@ -36,14 +43,16 @@ from syncope.config import (
     default_config_path,
     load_directory_pairs,
     logging_options,
+    playlist_policy,
     runtime_paths,
 )
 from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import infer_base_dir
 from syncope.db import Database, verify_schema
+from syncope.domain.catalog.models import AndroidMetadataMode
 from syncope.domain.devices.models import DeviceId, DeviceKind
 from syncope.domain.devices.ports import BaseDevice
-from syncope.infra.cache.workspace import cleanup_orphan_runs, ensure_outside_roots
+from syncope.infra.cache.workspace import PLAYLIST_RUN_PREFIX, cleanup_orphan_runs, ensure_outside_roots
 from syncope.infra.proc.ownership import FileExecutorOwnership, InProcessExecutorOwnership, lock_path_for_url
 from syncope.logging import LoggingRuntime, start_logging
 
@@ -75,6 +84,7 @@ class CliRuntime:
     manager: TaskManager
     device_catalog: DeviceCatalogService
     music_catalog: CatalogService
+    playlists: PlaylistService
     database: Database
     base_dir: Path
     config_path: Path
@@ -100,6 +110,7 @@ async def open_runtime(
     db_options: DatabaseOptions = database_options(runtime_config, base_dir)
     runtime_paths_config = runtime_paths(runtime_config, base_dir)
     catalog_options = catalog_policy(runtime_config)
+    playlist_options = playlist_policy(runtime_config)
 
     def build_reader(entry: DeviceEntry, device: BaseDevice) -> CatalogFileReaderProtocol:
         local_roots = tuple(Path(root.raw) for root in entry.roots if PureWindowsPath(root.raw).drive)
@@ -114,17 +125,47 @@ async def open_runtime(
             return WindowsCatalogFileReader(
                 descriptor,
                 chunk_bytes=catalog_options.hashing.read_chunk_bytes,
+                tag_mode=catalog_options.tag_mode,
             )
-        from syncope.infra.adb.catalog import AndroidCatalogFileReader
+        from syncope.infra.adb.catalog import AndroidCatalogFileReader, AndroidSliceCatalogFileReader
 
+        if catalog_options.android.metadata_mode is AndroidMetadataMode.PARTIAL:
+            return AndroidSliceCatalogFileReader(
+                device,
+                max_bytes=catalog_options.android.metadata_max_bytes,
+                chunk_bytes=catalog_options.android.metadata_chunk_bytes,
+                tag_mode=catalog_options.tag_mode,
+            )
         return AndroidCatalogFileReader(
             device,
             tmp_root=runtime_paths_config.tmp,
             max_cache_bytes=catalog_options.hashing.max_cache_bytes,
             chunk_bytes=catalog_options.hashing.read_chunk_bytes,
+            tag_mode=catalog_options.tag_mode,
         )
 
     reader_factory: CatalogReaderFactory = build_reader
+
+    def build_playlist_reader(entry: DeviceEntry, device: BaseDevice) -> PlaylistFileReaderProtocol:
+        local_roots = tuple(Path(root.raw) for root in entry.roots if PureWindowsPath(root.raw).drive)
+        if local_roots:
+            ensure_outside_roots(runtime_paths_config.tmp, local_roots)
+        if entry.kind is DeviceKind.WINDOWS:
+            from syncope.infra.fs.windows.playlists import WindowsPlaylistFileReader
+
+            descriptor = entry.device
+            if descriptor is None:
+                raise DeviceNotRunnableError(f"device {entry.device_id.value!r} has no usable descriptor")
+            return WindowsPlaylistFileReader(descriptor)
+        from syncope.infra.adb.playlists import AndroidPlaylistFileReader
+
+        return AndroidPlaylistFileReader(
+            device,
+            tmp_root=runtime_paths_config.tmp,
+            max_cache_bytes=playlist_options.max_file_bytes,
+        )
+
+    playlist_reader_factory: PlaylistReaderFactory = build_playlist_reader
 
     logging_runtime: LoggingRuntime = await start_logging(logging_options(runtime_config, base_dir))
     ownership: FileExecutorOwnership | InProcessExecutorOwnership | None = None
@@ -147,7 +188,18 @@ async def open_runtime(
             registry = _EmptyRegistry()
             provider = transports if transports is not None else _NoTransports()
         music_catalog = CatalogService(database.unit_of_work, reader_factory, catalog_options)
-        manager = TaskManager(database.unit_of_work, registry, provider, catalog=music_catalog)
+        playlists = PlaylistService(
+            cast(PlaylistUnitOfWorkFactory, database.unit_of_work),
+            playlist_reader_factory,
+            playlist_options,
+        )
+        manager = TaskManager(
+            database.unit_of_work,
+            registry,
+            provider,
+            catalog=music_catalog,
+            playlists=playlists,
+        )
         if execute:
             lock_path = lock_path_for_url(db_options.url)
             if lock_path is None:
@@ -156,6 +208,7 @@ async def open_runtime(
             try:
                 ownership.acquire()
                 cleanup_orphan_runs(runtime_paths_config.tmp)
+                cleanup_orphan_runs(runtime_paths_config.tmp, prefix=PLAYLIST_RUN_PREFIX)
                 await manager.recover()
             except ExecutorBusyError:
                 ownership.release()
@@ -168,6 +221,7 @@ async def open_runtime(
             manager=manager,
             device_catalog=device_catalog,
             music_catalog=music_catalog,
+            playlists=playlists,
             database=database,
             base_dir=base_dir,
             config_path=store.path,

@@ -16,6 +16,7 @@ from syncope.application.dto.serialization import error_to_dict, progress_to_dic
 from syncope.application.dto.tasks import (
     MAX_PAGE_SIZE,
     CatalogTaskProgress,
+    PlaylistTaskProgress,
     TaskCursor,
     TaskEvent,
     TaskEventDraft,
@@ -137,7 +138,7 @@ class SqlTaskJournalRepository:
     async def write_progress(
         self,
         task_id: TaskId,
-        progress: TaskProgress | CatalogTaskProgress,
+        progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress,
         now: datetime,
     ) -> bool:
         """Update counters only for a running task; returns whether a row changed."""

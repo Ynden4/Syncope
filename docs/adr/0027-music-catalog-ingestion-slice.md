@@ -1,8 +1,8 @@
 # ADR-0027: Music Catalog Ingestion Slice
 
-- **Status:** Accepted (implements the catalog ingestion slice; amends [ADR-0020](0020-domain-safety-and-identity.md), [ADR-0026](0026-application-tasks-device-slice.md); implements [ADR-0004](0004-sqlite-aiosqlite-sqlalchemy2.md), [ADR-0018](0018-db-top-level-layer.md), [ADR-0024](0024-database-schema-and-query-semantics.md))
+- **Status:** Accepted (implements the catalog ingestion slice; amends [ADR-0020](0020-domain-safety-and-identity.md), [ADR-0026](0026-application-tasks-device-slice.md); implements [ADR-0004](0004-sqlite-aiosqlite-sqlalchemy2.md), [ADR-0018](0018-db-top-level-layer.md), [ADR-0024](0024-database-schema-and-query-semantics.md); amended by [ADR-0028](0028-catalog-tag-modes-android-partial-reads.md))
 - **Date:** 2026-11-18
-- **Source:** agreed plan `.kilo/plans/1794932921563-music-catalog-slice.md`; current application/DB/infra/CLI implementation
+- **Source:** project decision; current application/DB/infra/CLI implementation
 
 ## Context
 
@@ -114,6 +114,25 @@ memory.
 - JSON output includes track metadata, location facts, hash availability,
   deleted state and the latest catalog task summary. Invalid input or an unknown
   track exits with code 2.
+
+### Amendment 2026-11-19 (ADR-0028)
+
+- Missing tags are now governed by `library.catalog.tag_mode`
+  (`strict | normal | lenient`). `normal` is the behavior described above;
+  `strict` treats a file with neither artist nor title as a metadata error, and
+  `lenient` preserves bounded textual raw tags without failing on invalid
+  numeric values.
+- `tracks.raw_tags` (migration `0004`) stores that bounded raw-tag JSON. Raw
+  tags never affect `meta_hash`, search or `TrackId`, and are cleared on
+  `normal`/`strict` rescans.
+- Android `library.catalog.android_metadata_mode: partial` parses metadata and
+  the fast-hash prefix through a block-cached `read_slice` range reader instead
+  of the full temporary pull. It ignores `max_file_bytes`/`max_cache_bytes`,
+  skips the optional full hash with a diagnostic, and never falls back to a
+  full pull.
+- `devices.conflict_policy` now accepts `newest`, `ask` or an enabled device id;
+  the unimplemented `prefer_windows`/`prefer_android` values were removed with an
+  explicit configuration error.
 
 ## Consequences
 

@@ -41,6 +41,7 @@ class TrackRow(Base):
     disc_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     bitrate: Mapped[int | None] = mapped_column(Integer, nullable=True)
     format: Mapped[str | None] = mapped_column(Text, nullable=True)
+    raw_tags: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     locations: Mapped[list[TrackLocationRow]] = relationship(
         back_populates="track",

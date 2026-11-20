@@ -7,12 +7,12 @@ from pathlib import Path
 
 import pytest
 
-from factories.audio import write_wav
+from factories.audio import flac_bytes, write_wav
 from syncope.application.catalog.errors import (
     CatalogOversizedFileError,
     CatalogSourceChangedError,
 )
-from syncope.domain.catalog.models import AudioFileObservation
+from syncope.domain.catalog.models import AudioFileObservation, TagMode
 from syncope.domain.devices.models import DeviceId, DeviceKind
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.snapshots.models import DeviceSnapshot, SnapshotResult, SnapshotScopeKind, TrackSnapshot
@@ -102,4 +102,26 @@ async def test_android_reader_rejects_source_changed_after_pull(tmp_path: Path) 
         async with reader.open_session(observation(len(data)), max_file_bytes=100_000):
             pass
     assert device.pulls and not device.pulls[0].exists()
+    await reader.aclose()
+
+
+async def test_android_full_reader_passes_tag_mode_to_metadata(tmp_path: Path) -> None:
+    data = flac_bytes(comments=("artist=Artist", "genre=Rock"))
+    device = FakeAndroidDevice(data)
+    reader = AndroidCatalogFileReader(
+        device,
+        tmp_root=tmp_path / "tmp",
+        max_cache_bytes=100_000,
+        tag_mode=TagMode.LENIENT,
+    )
+    flac = AudioFileObservation(
+        location=DeviceLocation(device_id=DeviceId("phone"), raw_path="/storage/emulated/0/Music/song.flac"),
+        extension="flac",
+        size=len(data),
+        modified_at=NOW,
+    )
+    async with reader.open_session(flac, max_file_bytes=100_000) as session:
+        metadata = await session.metadata()
+    assert metadata.ok and metadata.metadata is not None
+    assert dict(metadata.metadata.tags.raw_tags)["genre"] == ("Rock",)
     await reader.aclose()

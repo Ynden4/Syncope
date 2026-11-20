@@ -9,15 +9,20 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from syncope.application.errors import InvalidCursorError
-from syncope.domain.catalog.models import CatalogDiagnostic
+from syncope.domain.catalog.models import AndroidMetadataMode, CatalogDiagnostic, TagMode
 from syncope.domain.tracks.models import Track, TrackId
 from syncope.exceptions import DomainError
 
 DEFAULT_CATALOG_LIMIT = 50
 MAX_CATALOG_LIMIT = 500
+
+DEFAULT_ANDROID_METADATA_MAX_BYTES = 8 * 1024 * 1024
+DEFAULT_ANDROID_METADATA_CHUNK_BYTES = 128 * 1024
+MIN_ANDROID_METADATA_CHUNK_BYTES = 64 * 1024
+MAX_ANDROID_METADATA_CHUNK_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,12 +52,41 @@ class CatalogHashingPolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class AndroidCatalogPolicy:
+    """Effective Android metadata reader policy (ADR-0028).
+
+    In `partial` mode the reader uses a block-cached range reader bounded by
+    `metadata_max_bytes`; `max_file_bytes` and `max_cache_bytes` apply only to
+    the full-pull reader.
+    """
+
+    metadata_mode: AndroidMetadataMode = AndroidMetadataMode.FULL
+    metadata_max_bytes: int = DEFAULT_ANDROID_METADATA_MAX_BYTES
+    metadata_chunk_bytes: int = DEFAULT_ANDROID_METADATA_CHUNK_BYTES
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.metadata_mode, AndroidMetadataMode):
+            raise ValueError("android metadata mode must be an AndroidMetadataMode")
+        if type(self.metadata_max_bytes) is not int or self.metadata_max_bytes <= 0:
+            raise ValueError("android metadata max bytes must be a positive integer")
+        if (
+            type(self.metadata_chunk_bytes) is not int
+            or not MIN_ANDROID_METADATA_CHUNK_BYTES <= self.metadata_chunk_bytes <= MAX_ANDROID_METADATA_CHUNK_BYTES
+        ):
+            raise ValueError("android metadata chunk bytes must be between 64 KiB and 256 KiB")
+        if self.metadata_chunk_bytes > self.metadata_max_bytes:
+            raise ValueError("android metadata chunk bytes must not exceed the metadata byte budget")
+
+
+@dataclass(frozen=True, slots=True)
 class CatalogPolicy:
     """Frozen effective policy of one catalog run."""
 
     audio_extensions: frozenset[str]
     hashing: CatalogHashingPolicy
     batch_size: int = 100
+    tag_mode: TagMode = TagMode.NORMAL
+    android: AndroidCatalogPolicy = field(default_factory=AndroidCatalogPolicy)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "audio_extensions", frozenset(self.audio_extensions))
@@ -62,6 +96,10 @@ class CatalogPolicy:
             raise ValueError("audio extensions must be non-empty strings")
         if type(self.batch_size) is not int or not 1 <= self.batch_size <= 100:
             raise ValueError("catalog batch size must be between 1 and 100")
+        if not isinstance(self.tag_mode, TagMode):
+            raise ValueError("catalog tag mode must be a TagMode")
+        if not isinstance(self.android, AndroidCatalogPolicy):
+            raise ValueError("catalog android policy must be an AndroidCatalogPolicy")
 
 
 @dataclass(frozen=True, slots=True)

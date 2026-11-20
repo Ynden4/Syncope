@@ -36,5 +36,13 @@ class CatalogReadError(CatalogFileError):
     """A local read or metadata/hash preparation failed for one file."""
 
 
+class CatalogPartialReadLimitError(CatalogFileError):
+    """The partial Android metadata budget was exhausted for one file."""
+
+
+class CatalogPartialReadUnsupportedError(CatalogFileError):
+    """The Android transport cannot serve the range reads required in partial mode."""
+
+
 class CatalogTransportError(CatalogError):
     """The transport session itself is lost; the whole task must fail."""

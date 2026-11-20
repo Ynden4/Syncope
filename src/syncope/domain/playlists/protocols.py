@@ -3,6 +3,7 @@
 from collections.abc import Sequence
 from typing import Protocol
 
+from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.playlists.filters import PlaylistQuery
 from syncope.domain.playlists.models import Playlist, PlaylistId
 
@@ -17,6 +18,10 @@ class PlaylistRepositoryProtocol(Protocol):
 
     async def find(self, query: PlaylistQuery) -> Sequence[Playlist]:
         """Apply validated criteria; sort ties by device/location, bound regex work."""
+        ...
+
+    async def find_id_by_location(self, location: DeviceLocation) -> PlaylistId | None:
+        """Look up the stable identity of the copy at one physical location."""
         ...
 
     async def add_playlists(self, playlists: Sequence[Playlist]) -> None:

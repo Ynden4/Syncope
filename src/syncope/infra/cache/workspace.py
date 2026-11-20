@@ -18,6 +18,7 @@ from syncope.application.catalog.errors import CatalogQuotaError
 from syncope.application.errors import CatalogConfigurationError
 
 CATALOG_RUN_PREFIX = "syncope-catalog-"
+PLAYLIST_RUN_PREFIX = "syncope-playlists-"
 _STAGING_PREFIX = "stage-"
 _MAX_SUFFIX = 16
 
@@ -79,9 +80,18 @@ class CacheBudget:
 class CatalogWorkspace:
     """One private run directory plus the shared pull budget."""
 
-    def __init__(self, root: Path, *, max_cache_bytes: int) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        max_cache_bytes: int,
+        prefix: str = CATALOG_RUN_PREFIX,
+    ) -> None:
+        if not prefix or any(char in prefix for char in "\\/:*?\"<>|"):
+            raise CatalogConfigurationError("workspace prefix must be a plain non-empty name prefix")
         self._root = _checked_root(root)
         self._budget = CacheBudget(max_cache_bytes)
+        self._prefix = prefix
         self._run_dir: Path | None = None
         self._closed = False
 
@@ -102,7 +112,7 @@ class CatalogWorkspace:
         if self._run_dir is not None:
             return
         self._root.mkdir(parents=True, exist_ok=True)
-        run_dir = self._root / f"{CATALOG_RUN_PREFIX}{uuid4().hex}"
+        run_dir = self._root / f"{self._prefix}{uuid4().hex}"
         run_dir.mkdir(mode=0o700)
         with contextlib.suppress(OSError):
             os.chmod(run_dir, 0o700)
@@ -137,18 +147,20 @@ class CatalogWorkspace:
         self._closed = True
         run_dir = self._run_dir
         self._run_dir = None
-        if run_dir is None or not run_dir.name.startswith(CATALOG_RUN_PREFIX):
+        if run_dir is None or not run_dir.name.startswith(self._prefix):
             return
         shutil.rmtree(run_dir, ignore_errors=True)
 
 
-def cleanup_orphan_runs(root: Path) -> int:
-    """Remove only recognizable catalog run directories left by a lost owner."""
+def cleanup_orphan_runs(root: Path, *, prefix: str = CATALOG_RUN_PREFIX) -> int:
+    """Remove only recognizable run directories of this workspace prefix."""
+    if not prefix:
+        return 0
     if not root.is_dir():
         return 0
     removed = 0
     for entry in root.iterdir():
-        if not entry.name.startswith(CATALOG_RUN_PREFIX):
+        if not entry.name.startswith(prefix):
             continue
         if entry.is_symlink() or not entry.is_dir():
             continue
@@ -157,4 +169,11 @@ def cleanup_orphan_runs(root: Path) -> int:
     return removed
 
 
-__all__ = ["CATALOG_RUN_PREFIX", "CacheBudget", "CatalogWorkspace", "cleanup_orphan_runs", "ensure_outside_roots"]
+__all__ = [
+    "CATALOG_RUN_PREFIX",
+    "PLAYLIST_RUN_PREFIX",
+    "CacheBudget",
+    "CatalogWorkspace",
+    "cleanup_orphan_runs",
+    "ensure_outside_roots",
+]

@@ -31,9 +31,12 @@ from syncope.application.devices.ports import (
 )
 from syncope.application.dto.catalog import CatalogScanOutcome
 from syncope.application.dto.devices import DeviceEntry
+from syncope.application.dto.playlists import PlaylistScanOutcome
 from syncope.application.dto.tasks import (
     CATALOG_PAYLOAD_VERSION,
+    PLAYLIST_PAYLOAD_VERSION,
     CatalogTaskProgress,
+    PlaylistTaskProgress,
     TaskContext,
     TaskCursor,
     TaskError,
@@ -55,11 +58,14 @@ from syncope.application.errors import (
     ExecutorStateError,
     TaskJournalError,
 )
+from syncope.application.playlists.ports import PlaylistExecutorProtocol
 from syncope.application.tasks.diagnostics import (
     build_catalog_summary,
+    build_playlist_summary,
     build_summary,
     catalog_error,
     journal_error,
+    playlist_error,
     scan_error,
     transport_error,
 )
@@ -75,7 +81,7 @@ from syncope.domain.devices.scan import ScanProgress, ScanResult
 
 logger = logging.getLogger(__name__)
 
-type ProgressPresenter = Callable[[TaskProgress | CatalogTaskProgress], Awaitable[None]]
+type ProgressPresenter = Callable[[TaskProgress | CatalogTaskProgress | PlaylistTaskProgress], Awaitable[None]]
 
 
 class _TransportAcquisitionError(Exception):
@@ -95,7 +101,7 @@ class TaskOutcome:
     """
 
     record: TaskRecord
-    result: ScanResult | CatalogScanOutcome | None = None
+    result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | None = None
 
 
 @dataclass(slots=True)
@@ -109,7 +115,7 @@ class _Execution:
     journal_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     presenter_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
-    latest: TaskProgress | CatalogTaskProgress = field(default_factory=TaskProgress)
+    latest: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress = field(default_factory=TaskProgress)
     presenter: ProgressPresenter | None = None
     cancel_requested: bool = False
     finalizing: bool = False
@@ -130,6 +136,7 @@ class TaskManager:
         transports: DeviceTransportProviderProtocol,
         *,
         catalog: CatalogExecutorProtocol | None = None,
+        playlists: PlaylistExecutorProtocol | None = None,
         clock: Clock = lambda: datetime.now(UTC),
         id_factory: TaskIdFactory | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -147,6 +154,7 @@ class TaskManager:
         self._registry = registry
         self._transports = transports
         self._catalog = catalog
+        self._playlists = playlists
         self._clock = clock
         self._monotonic = monotonic
         self._progress_interval = progress_interval
@@ -339,6 +347,65 @@ class TaskManager:
         execution.task = asyncio.create_task(self._run(execution), name=f"syncope-catalog-{task_id.value}")
         return record
 
+    async def submit_playlist_scan(
+        self,
+        device_id: DeviceId,
+        *,
+        on_progress: ProgressPresenter | None = None,
+    ) -> TaskRecord:
+        """Submit a playlist import for any enabled device."""
+        async with self._submission_lock:
+            return await self._submit_playlist_scan(device_id, on_progress=on_progress)
+
+    async def _submit_playlist_scan(
+        self,
+        device_id: DeviceId,
+        *,
+        on_progress: ProgressPresenter | None = None,
+    ) -> TaskRecord:
+        if self._playlists is None:
+            raise ExecutorStateError("playlist scans are unavailable in this runtime")
+        entry = self.validate_scan(device_id)
+        now = self._clock()
+        task_id = self._id_factory()
+        context = self._playlists.context(entry)
+        record = TaskRecord(
+            task_id=task_id,
+            kind=TaskKind.PLAYLIST_SCAN,
+            device_id=entry.device_id,
+            state=TaskState.PENDING,
+            version=1,
+            created_at=now,
+            updated_at=now,
+            context=context,
+            payload_version=PLAYLIST_PAYLOAD_VERSION,
+        )
+        try:
+            async with self._uow_factory() as uow:
+                await uow.tasks.create(
+                    record,
+                    TaskEventDraft(
+                        event_type=TaskEventType.CREATED,
+                        timestamp=now,
+                        payload={"device_id": entry.device_id.value, "kind": TaskKind.PLAYLIST_SCAN.value},
+                    ),
+                )
+                await uow.commit()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise TaskJournalError(f"cannot create the task journal entry ({type(exc).__name__})") from exc
+        execution = _Execution(
+            entry=entry,
+            record=record,
+            done=asyncio.get_running_loop().create_future(),
+            latest=PlaylistTaskProgress(),
+            presenter=on_progress,
+        )
+        self._executions[task_id] = execution
+        execution.task = asyncio.create_task(self._run(execution), name=f"syncope-playlists-{task_id.value}")
+        return record
+
     # ------------------------------------------------------------- cancellation
 
     async def request_cancellation(self, task_id: TaskId) -> TaskRecord:
@@ -415,19 +482,21 @@ class TaskManager:
     # ------------------------------------------------------------------ worker
 
     async def _run(self, execution: _Execution) -> None:
-        result: ScanResult | CatalogScanOutcome | None = None
+        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | None = None
         failure: TaskError | None = None
         succeeded = False
         started = False
         cancelled = False
         catalog_task = execution.record.kind is TaskKind.CATALOG_SCAN
+        playlist_task = execution.record.kind is TaskKind.PLAYLIST_SCAN
+        managed_task = catalog_task or playlist_task
         try:
             if self._limiter is not None:
                 await self._limiter.acquire()
             try:
                 await self._mark_running(execution)
                 started = True
-                journal_pump = None if catalog_task else asyncio.create_task(self._journal_pump(execution))
+                journal_pump = None if managed_task else asyncio.create_task(self._journal_pump(execution))
                 presenter_pump = (
                     asyncio.create_task(self._presenter_pump(execution)) if execution.presenter is not None else None
                 )
@@ -448,6 +517,16 @@ class TaskManager:
                                 lease.device,
                                 task_id=execution.record.task_id,
                                 on_progress=self._catalog_progress_callback(execution),
+                                is_stopping=lambda: execution.finalizing,
+                            )
+                        elif playlist_task:
+                            if self._playlists is None:
+                                raise ExecutorStateError("playlist scans are unavailable in this runtime")
+                            result = await self._playlists.execute(
+                                execution.entry,
+                                lease.device,
+                                task_id=execution.record.task_id,
+                                on_progress=self._playlist_progress_callback(execution),
                                 is_stopping=lambda: execution.finalizing,
                             )
                         else:
@@ -484,7 +563,12 @@ class TaskManager:
         except _TransportAcquisitionError as exc:
             failure = transport_error(exc.original)
         except Exception as exc:
-            failure = catalog_error(exc) if catalog_task else scan_error(exc)
+            if catalog_task:
+                failure = catalog_error(exc)
+            elif playlist_task:
+                failure = playlist_error(exc)
+            else:
+                failure = scan_error(exc)
         execution.finalizing = True
         if execution.journal_failure is not None:
             succeeded = False
@@ -535,6 +619,15 @@ class TaskManager:
             # publishing them; the presenter is woken without awaiting.
             current = execution.latest
             execution.latest = current.merged(progress) if isinstance(current, CatalogTaskProgress) else progress
+            execution.presenter_wakeup.set()
+
+        return on_progress
+
+    def _playlist_progress_callback(self, execution: _Execution) -> Callable[[PlaylistTaskProgress], None]:
+        def on_progress(progress: PlaylistTaskProgress) -> None:
+            # The playlist service commits counters and entries atomically before
+            # publishing them; the presenter is woken without awaiting.
+            execution.latest = progress
             execution.presenter_wakeup.set()
 
         return on_progress
@@ -592,7 +685,7 @@ class TaskManager:
         succeeded: bool,
         started: bool,
         cancelled: bool,
-        result: ScanResult | CatalogScanOutcome | None,
+        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | None,
         failure: TaskError | None,
     ) -> None:
         outcome: TaskOutcome | None = None
@@ -630,7 +723,7 @@ class TaskManager:
         execution: _Execution,
         *,
         succeeded: bool,
-        result: ScanResult | CatalogScanOutcome | None,
+        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | None,
         failure: TaskError | None,
     ) -> TaskOutcome:
         now = self._clock()
@@ -641,7 +734,7 @@ class TaskManager:
             current = await journal.get(execution.record.task_id)
             if current.state.terminal:
                 return TaskOutcome(record=current, result=None)
-            outcome_result: ScanResult | CatalogScanOutcome | None = None
+            outcome_result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | None = None
             if succeeded and result is not None:
                 started_at = current.started_at or current.created_at
                 duration = (now - started_at).total_seconds()
@@ -659,6 +752,26 @@ class TaskManager:
                         "metadata_errors": catalog_summary.metadata_errors,
                         "hash_errors": catalog_summary.hash_errors,
                         "complete": catalog_summary.complete,
+                    }
+                elif isinstance(result, PlaylistScanOutcome):
+                    playlist_summary = build_playlist_summary(result, duration)
+                    latest = (
+                        execution.latest
+                        if isinstance(execution.latest, PlaylistTaskProgress)
+                        else PlaylistTaskProgress()
+                    )
+                    updated = replace(current.succeed(now, playlist_summary), progress=latest)
+                    event_type = TaskEventType.SUCCEEDED
+                    payload = {
+                        "scanned": playlist_summary.scanned,
+                        "candidates": playlist_summary.candidates,
+                        "processed": playlist_summary.processed,
+                        "created": playlist_summary.created,
+                        "updated": playlist_summary.updated,
+                        "skipped": playlist_summary.skipped,
+                        "entries_resolved": playlist_summary.entries_resolved,
+                        "entries_skipped": playlist_summary.entries_skipped,
+                        "complete": playlist_summary.complete,
                     }
                 else:
                     if not isinstance(execution.latest, TaskProgress):

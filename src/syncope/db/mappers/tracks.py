@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from syncope.db._paths import location_keys
@@ -26,6 +27,33 @@ def _fold(value: str | None) -> str | None:
     return None if value is None else value.casefold()
 
 
+def _raw_tags_json(tags: TrackTags) -> str | None:
+    """Serialize bounded raw tags; an empty tuple stays `NULL`."""
+    if not tags.raw_tags:
+        return None
+    return json.dumps({key: list(values) for key, values in tags.raw_tags}, ensure_ascii=False)
+
+
+def _raw_tags_from_json(track_id: str, value: str | None) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Decode stored raw tags; malformed or out-of-bounds values are mapping errors."""
+    if value is None:
+        return ()
+    try:
+        data = json.loads(value)
+        if not isinstance(data, dict):
+            raise ValueError("raw tags must be a JSON object")
+        items: list[tuple[str, tuple[str, ...]]] = []
+        for key, values in data.items():
+            if not isinstance(key, str) or not isinstance(values, list):
+                raise ValueError("raw tags must map string keys to string arrays")
+            if any(not isinstance(item, str) for item in values):
+                raise ValueError("raw tag values must be strings")
+            items.append((key, tuple(values)))
+        return tuple(items)
+    except (TypeError, ValueError) as exc:
+        raise DatabaseMappingError(f"track {track_id!r} has malformed raw tags") from exc
+
+
 def track_scalar_values(track: Track) -> dict[str, Any]:
     """Column values updated by `save_tracks`; identity and locations are separate."""
     tags = track.tags
@@ -48,6 +76,7 @@ def track_scalar_values(track: Track) -> dict[str, Any]:
         "disc_number": tags.disc_number,
         "bitrate": tags.bitrate,
         "format": None if tags.format is None else tags.format.value,
+        "raw_tags": _raw_tags_json(tags),
     }
 
 
@@ -189,6 +218,7 @@ def track_to_domain(row: TrackRow) -> Track:
             disc_number=row.disc_number,
             bitrate=row.bitrate,
             format=track_format,
+            raw_tags=_raw_tags_from_json(row.track_id, row.raw_tags),
         )
         return Track(
             filename=row.filename,

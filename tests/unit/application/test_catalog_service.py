@@ -10,8 +10,16 @@ from datetime import UTC, datetime
 import pytest
 
 from factories.application import make_entry
+from syncope.application.catalog.errors import (
+    CatalogPartialReadLimitError,
+    CatalogPartialReadUnsupportedError,
+)
 from syncope.application.catalog.service import CatalogService
-from syncope.application.dto.catalog import CatalogHashingPolicy, CatalogPolicy
+from syncope.application.dto.catalog import (
+    AndroidCatalogPolicy,
+    CatalogHashingPolicy,
+    CatalogPolicy,
+)
 from syncope.application.dto.tasks import (
     CATALOG_PAYLOAD_VERSION,
     CatalogTaskProgress,
@@ -25,12 +33,14 @@ from syncope.application.dto.tasks import (
 from syncope.application.errors import InvalidRequestError, UnknownTrackError
 from syncope.db.database import Database
 from syncope.domain.catalog.models import (
+    AndroidMetadataMode,
     AudioMetadata,
     CatalogDiagnostic,
     CatalogDiagnosticKind,
     HashOutcome,
     MetadataResult,
     MetadataStatus,
+    TagMode,
 )
 from syncope.domain.devices.models import DeviceId, DeviceKind
 from syncope.domain.devices.scan import ScanIssue, ScanIssueKind
@@ -106,6 +116,33 @@ class FakeReader:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+class FailingReader:
+    """One opened session whose metadata raises an expected per-file error."""
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+        self.closed = False
+
+    @asynccontextmanager
+    async def open_session(self, observation, *, max_file_bytes: int) -> AsyncIterator[FakeSession]:
+        del max_file_bytes
+        yield FailingSession(self._error)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class FailingSession:
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    async def metadata(self) -> MetadataResult:
+        raise self._error
+
+    async def hashes(self, *, fast_hash_bytes: int | None, full_hash_enabled: bool) -> HashOutcome:
+        raise AssertionError("hashes must not run after a metadata failure")
 
 
 class FakeDevice:
@@ -509,3 +546,126 @@ async def test_cancellation_keeps_committed_batch_and_progress(database: Databas
         record = await uow.tasks.get(task_id)
     assert isinstance(record.progress, CatalogTaskProgress)
     assert record.progress.created == 1 and record.progress.eligible == 2
+
+
+async def test_strict_missing_tags_skips_track_and_marks_partial(database: Database) -> None:
+    raw = r"C:\Music\untagged.mp3"
+    failure = MetadataResult(
+        status=MetadataStatus.MISSING_TAGS,
+        diagnostics=(
+            CatalogDiagnostic(
+                path=raw,
+                kind=CatalogDiagnosticKind.MISSING_TAGS,
+                message="file has neither artist nor title tag",
+            ),
+        ),
+    )
+    outcome, _, _ = await run_scan(
+        database, (snapshot_entry(DeviceKind.WINDOWS, raw),), {raw: (failure, HashOutcome())}
+    )
+    assert outcome.metadata_errors == 1 and outcome.skipped == 1
+    assert outcome.complete is False
+    assert (await all_tracks(database)).tracks == []
+    assert any(item.kind is CatalogDiagnosticKind.MISSING_TAGS for item in outcome.diagnostics)
+
+
+async def test_lenient_raw_tags_are_persisted(database: Database) -> None:
+    raw = r"C:\Music\raw-tags.mp3"
+    tags = TrackTags(
+        artist="Artist",
+        title="Title",
+        format=TrackFormat.MP3,
+        raw_tags=(("genre", ("Rock", "Pop")), ("comment", ("Hello",))),
+    )
+    result = MetadataResult(
+        status=MetadataStatus.PARSED,
+        metadata=AudioMetadata(tags=tags, duration=TrackDuration(10)),
+    )
+    outcome, _, _ = await run_scan(database, (snapshot_entry(DeviceKind.WINDOWS, raw),), {raw: (result, hashes())})
+    assert outcome.created == 1 and outcome.complete is True
+    track = (await all_tracks(database)).tracks[0]
+    assert track.tags.raw_tags == tags.raw_tags
+
+
+async def test_normal_rescan_clears_stale_raw_tags(database: Database) -> None:
+    raw = r"C:\Music\raw-tags.mp3"
+    lenient = MetadataResult(
+        status=MetadataStatus.PARSED,
+        metadata=AudioMetadata(
+            tags=TrackTags(
+                artist="Artist",
+                title="Title",
+                format=TrackFormat.MP3,
+                raw_tags=(("genre", ("Rock",)),),
+            ),
+            duration=TrackDuration(10),
+        ),
+    )
+    await run_scan(database, (snapshot_entry(DeviceKind.WINDOWS, raw),), {raw: (lenient, hashes())})
+
+    outcome, _, _ = await run_scan(
+        database,
+        (snapshot_entry(DeviceKind.WINDOWS, raw),),
+        {raw: (metadata("Title"), hashes("b" * 64))},
+    )
+    track = (await all_tracks(database)).tracks[0]
+    assert outcome.updated == 1
+    assert track.tags.raw_tags == ()
+
+
+async def test_partial_read_limit_is_a_per_file_diagnostic(database: Database) -> None:
+    raw = r"C:\Music\budget.mp3"
+    reader = FailingReader(CatalogPartialReadLimitError("metadata budget exhausted"))
+    service = CatalogService(database.unit_of_work, lambda _entry, _device: reader, policy())
+    device = FakeDevice(DeviceKind.WINDOWS, (snapshot_entry(DeviceKind.WINDOWS, raw),))
+    outcome = await service.execute(
+        make_entry("pc", kind=DeviceKind.WINDOWS),
+        device,  # type: ignore[arg-type]
+        task_id=TaskId("partial-limit"),
+        on_progress=lambda _progress: None,
+        is_stopping=lambda: False,
+    )
+    assert outcome.skipped == 1 and outcome.processing_failures == 1
+    assert any(item.kind is CatalogDiagnosticKind.PARTIAL_READ_LIMIT for item in outcome.diagnostics)
+    assert (await all_tracks(database)).tracks == []
+
+
+async def test_partial_read_unsupported_is_a_per_file_diagnostic(database: Database) -> None:
+    raw = r"C:\Music\unsupported.mp3"
+    reader = FailingReader(CatalogPartialReadUnsupportedError("device lacks dd"))
+    service = CatalogService(database.unit_of_work, lambda _entry, _device: reader, policy())
+    device = FakeDevice(DeviceKind.WINDOWS, (snapshot_entry(DeviceKind.WINDOWS, raw),))
+    outcome = await service.execute(
+        make_entry("pc", kind=DeviceKind.WINDOWS),
+        device,  # type: ignore[arg-type]
+        task_id=TaskId("partial-unsupported"),
+        on_progress=lambda _progress: None,
+        is_stopping=lambda: False,
+    )
+    assert outcome.skipped == 1 and outcome.processing_failures == 1
+    assert any(item.kind is CatalogDiagnosticKind.PARTIAL_READ_UNSUPPORTED for item in outcome.diagnostics)
+    assert (await all_tracks(database)).tracks == []
+
+
+def test_context_carries_catalog_tag_and_android_policy(database: Database) -> None:
+    service = CatalogService(database.unit_of_work, lambda _entry, _device: FakeReader({}), policy())
+    context = service.context(make_entry("pc", kind=DeviceKind.WINDOWS))
+    assert context.tag_mode is TagMode.NORMAL
+    assert context.android_metadata_mode is AndroidMetadataMode.FULL
+    assert context.android_metadata_max_bytes == 8 * 1024 * 1024
+
+    partial = CatalogPolicy(
+        audio_extensions=frozenset({"mp3"}),
+        hashing=policy().hashing,
+        tag_mode=TagMode.LENIENT,
+        android=AndroidCatalogPolicy(
+            metadata_mode=AndroidMetadataMode.PARTIAL,
+            metadata_max_bytes=1024 * 1024,
+            metadata_chunk_bytes=64 * 1024,
+        ),
+    )
+    service = CatalogService(database.unit_of_work, lambda _entry, _device: FakeReader({}), partial)
+    context = service.context(make_entry("phone", kind=DeviceKind.ANDROID))
+    assert context.tag_mode is TagMode.LENIENT
+    assert context.android_metadata_mode is AndroidMetadataMode.PARTIAL
+    assert context.android_metadata_max_bytes == 1024 * 1024

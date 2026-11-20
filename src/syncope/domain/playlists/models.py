@@ -19,6 +19,25 @@ class PlaylistFormat(StrEnum):
     FPL = "fpl"
 
 
+class PlaylistDiagnosticKind(StrEnum):
+    """Stable per-file diagnostic codes of the playlist ingestion slice."""
+
+    SCAN_ISSUE = "scan_issue"
+    CONFLICTING_OBSERVATION = "conflicting_observation"
+    UNSUPPORTED_FORMAT = "unsupported_format"
+    UNSUPPORTED_HLS = "unsupported_hls"
+    FILE_TOO_LARGE = "file_too_large"
+    TOO_MANY_ENTRIES = "too_many_entries"
+    INVALID_ENCODING = "invalid_encoding"
+    SOURCE_CHANGED = "source_changed"
+    READ_ERROR = "read_error"
+    UNSUPPORTED_REFERENCE = "unsupported_reference"
+    INVALID_PATH = "invalid_path"
+    TRACK_NOT_FOUND = "track_not_found"
+    TRACK_DELETED = "track_deleted"
+    NO_RESOLVED_ENTRIES = "no_resolved_entries"
+
+
 @dataclass(frozen=True, slots=True)
 class PlaylistId:
     """Opaque persistent identity; unrelated to the playlist name or location."""

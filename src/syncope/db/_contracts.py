@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from syncope.application.catalog.ports import CatalogRepositoryProtocol
+    from syncope.application.playlists.ports import PlaylistReadRepositoryProtocol
     from syncope.db.repositories._regex import SubprocessRegexExecutor
     from syncope.db.repositories.catalog import SqlCatalogRepository
     from syncope.db.repositories.playlists import SqlPlaylistRepository
@@ -22,6 +23,9 @@ if TYPE_CHECKING:
         return repository
 
     def _playlist_repository(repository: SqlPlaylistRepository) -> PlaylistRepositoryProtocol:
+        return repository
+
+    def _playlist_read_repository(repository: SqlPlaylistRepository) -> PlaylistReadRepositoryProtocol:
         return repository
 
     def _unit_of_work(unit: SqlUnitOfWork) -> UnitOfWorkProtocol:

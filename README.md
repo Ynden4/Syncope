@@ -4,7 +4,7 @@
 
 Local async service for cataloging, intelligent deduplication and cross-platform synchronization of a music library between a Windows PC and an Android device (via ADB), with playlist management.
 
-> **Status:** early development. The domain layer with unit tests, architecture documentation, tooling, the Windows filesystem transport, the Android ADB transport, persistence and the configuration layer are in place; application services and engines are not implemented yet.
+> **Status:** early development. Implemented: the domain layer, architecture documentation, tooling, the Windows filesystem and Android ADB transports, persistence and configuration, read-only device scans, music catalog ingestion, playlist ingestion and the durable task journal. Matching, synchronization, deletion, the Telegram UI and download plugins are not implemented yet.
 >
 > **Android completeness:** library scans are deliberately conservative. A sync `DONE` frame does not prove a successful `opendir`/`readdir`, so Android library snapshots stay partial and cannot justify automatic destructive reconciliation. Supported profiles require both `stat_v2` and `ls_v2`; the transport is a safe partial transport, not a confirmed-complete one.
 
@@ -33,6 +33,7 @@ src/syncope/
 ├── domain/        # entities, value objects, rules and ports
 ├── infra/         # adapters: adb, fs, hashing, metadata, http, cache, proc
 ├── plugins/       # extension modules: ytdlp, vk_music, shazamio, tag_organizer
+├── ui/cli/        # foreground CLI: devices, scans, catalog, playlists, tasks
 └── ui/telegram/   # bot: dialogs, keyboards, middlewares, presenters, locales
 tests/             # unit / integration / e2e + factories & fixtures
 docs/adr/          # architectural decision records (EN)
@@ -55,6 +56,23 @@ cp .env.example .env
 ```
 
 The working files are gitignored; only the examples are committed. Secrets (the Telegram token and future plugin tokens) belong in `.env`, never in YAML. Relative paths are resolved from the project root, not from the process working directory. Non-standard locations can be selected with `SYNCOPE_CONFIG`, `SYNCOPE_DIRECTORY_PAIRS` and `SYNCOPE_PLAYLIST_PAIRS`; `SYNCOPE_DATABASE_URL` and `SYNCOPE_ANDROID_SERIAL` override the database URL and the serial of the single enabled Android device at runtime without changing the file.
+
+## Foreground CLI
+
+The implemented slice is a headless foreground CLI. Apply the schema and run commands from the project root:
+
+```bash
+uv run alembic upgrade head
+uv run python -m syncope.main devices list
+uv run python -m syncope.main scan pc
+uv run python -m syncope.main catalog scan pc
+uv run python -m syncope.main catalog list --limit 50
+uv run python -m syncope.main playlists scan pc
+uv run python -m syncope.main playlists list --limit 50
+uv run python -m syncope.main tasks list
+```
+
+`scan DEVICE` takes the read-only device snapshot. `catalog scan DEVICE` parses metadata, hashes eligible audio and stores tracks. `playlists scan DEVICE` imports `.m3u8` files from the configured roots and resolves entries only against tracks already in the catalog: run `catalog scan` first; missing tracks are reported as diagnostics and are never created by playlist import. Android playlist entries written with `/sdcard`, `/storage/self/primary` or `/mnt/sdcard` are normalized to the storage path used by the configured roots before matching. Read commands do not acquire a transport or the executor lock. Add `--json` for UTF-8 JSON output. Exit codes: `0` success, `2` invalid input or unknown id, `3` partial scan, `4` transport/database/journal failure, `5` executor busy, `130` cancelled.
 
 ## Android setup
 

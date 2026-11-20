@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from factories.audio import write_wav
+from factories.audio import write_flac, write_wav
 from factories.task_runtime import cli, migrate, write_config
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows filesystem adapter")
@@ -90,3 +90,27 @@ def test_partial_rescan_keeps_existing_tracks(config_path: Path) -> None:
     assert payload["complete"] is False and payload["summary"]["scanned"] == 0
     listed = cli(path, "catalog", "list", "--json")
     assert listed.returncode == 0 and len(json.loads(listed.stdout)["items"]) == 1
+
+
+def test_lenient_raw_tags_are_visible_in_show(config_path: Path) -> None:
+    data = json.loads(config_path.read_text(encoding="utf-8"))
+    data["library"] = {"catalog": {"tag_mode": "lenient"}}
+    config_path.write_text(json.dumps(data), encoding="utf-8")
+    write_flac(
+        config_path.parent / "Music" / "tagged.flac",
+        comments=("artist=Artist", "title=Title", "genre=Rock"),
+    )
+
+    scanned = cli(config_path, "catalog", "scan", "pc", "--json")
+    assert scanned.returncode == 0, scanned.stderr
+    page = json.loads(cli(config_path, "catalog", "list", "--json").stdout)
+    track = next(item for item in page["items"] if item["filename"] == "tagged.flac")
+    assert track["raw_tags"] == {"artist": ["Artist"], "title": ["Title"], "genre": ["Rock"]}
+
+    shown = cli(config_path, "catalog", "show", track["track_id"], "--json")
+    assert shown.returncode == 0, shown.stderr
+    assert json.loads(shown.stdout)["raw_tags"]["genre"] == ["Rock"]
+
+    plain = cli(config_path, "catalog", "show", track["track_id"])
+    assert plain.returncode == 0, plain.stderr
+    assert "raw_tags:" in plain.stdout and "genre=Rock" in plain.stdout

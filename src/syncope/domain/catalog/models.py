@@ -17,6 +17,21 @@ from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.tracks.models import FileHash, TrackDuration, TrackTags
 
 
+class TagMode(StrEnum):
+    """How strictly missing and malformed tags are treated (ADR-0028)."""
+
+    STRICT = "strict"
+    NORMAL = "normal"
+    LENIENT = "lenient"
+
+
+class AndroidMetadataMode(StrEnum):
+    """How Android metadata is obtained (ADR-0028)."""
+
+    FULL = "full"
+    PARTIAL = "partial"
+
+
 class MetadataStatus(StrEnum):
     """Outcome of one metadata parse attempt."""
 
@@ -24,6 +39,7 @@ class MetadataStatus(StrEnum):
     UNSUPPORTED = "unsupported"
     NO_AUDIO_STREAM = "no_audio_stream"
     INVALID_DURATION = "invalid_duration"
+    MISSING_TAGS = "missing_tags"
     READ_ERROR = "read_error"
 
 
@@ -35,6 +51,11 @@ class CatalogDiagnosticKind(StrEnum):
     METADATA_ERROR = "metadata_error"
     INVALID_DURATION = "invalid_duration"
     INVALID_TAG = "invalid_tag"
+    MISSING_TAGS = "missing_tags"
+    RAW_TAGS_TRUNCATED = "raw_tags_truncated"
+    FULL_HASH_SKIPPED = "full_hash_skipped"
+    PARTIAL_READ_LIMIT = "partial_read_limit"
+    PARTIAL_READ_UNSUPPORTED = "partial_read_unsupported"
     HASH_ERROR = "hash_error"
     SOURCE_CHANGED = "source_changed"
     OVERSIZED_FILE = "oversized_file"
