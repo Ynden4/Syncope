@@ -252,9 +252,7 @@ async def test_partial_resolution_replaces_old_entries_and_reports_line(database
     assert outcome.updated == 1 and outcome.entries_resolved == 2 and outcome.entries_skipped == 1
     shown = await details(database, first.playlist_id)
     assert [(item.position, item.track_id.value) for item in shown.entries] == [(0, "two"), (1, "one")]
-    assert any(
-        item.code is PlaylistDiagnosticKind.TRACK_NOT_FOUND and item.line == 2 for item in outcome.diagnostics
-    )
+    assert any(item.code is PlaylistDiagnosticKind.TRACK_NOT_FOUND and item.line == 2 for item in outcome.diagnostics)
 
 
 async def test_all_entries_missing_does_not_touch_previous_copy(database: Database) -> None:
@@ -432,6 +430,7 @@ async def test_stopping_after_first_file_keeps_only_committed_progress(database:
     counters = await progress(database, task_id)
     assert counters.processed == 1 and counters.candidates == 2
 
+
 async def test_cancellation_after_first_commit_keeps_only_that_playlist(database: Database) -> None:
     import asyncio
 
@@ -465,6 +464,7 @@ async def test_cancellation_after_first_commit_keeps_only_that_playlist(database
     counters = await progress(database, task_id)
     assert counters.processed == 1 and counters.created == 1
     assert reader.closed is True
+
 
 async def test_control_character_in_a_path_line_is_a_file_diagnostic(database: Database) -> None:
     outcome, reader, _, _ = await run_scan(database, {PLAYLIST: b"song\x01.mp3\n"}, task_id=TaskId("control"))

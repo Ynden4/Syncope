@@ -245,9 +245,7 @@ def format_task(record: TaskRecord) -> str:
                 location = escape_control(playlist_item.path)
                 if playlist_item.line is not None:
                     location = f"{location}:{playlist_item.line}"
-                lines.append(
-                    f"  diagnostic [{playlist_item.code}] {location}: {escape_control(playlist_item.message)}"
-                )
+                lines.append(f"  diagnostic [{playlist_item.code}] {location}: {escape_control(playlist_item.message)}")
         else:
             label = "diagnostic" if isinstance(summary, CatalogTaskSummary) else "issue"
             for item in summary.diagnostics:

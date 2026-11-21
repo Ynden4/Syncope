@@ -159,6 +159,7 @@ def test_android_parent_traversal_above_root_is_rejected() -> None:
             playlist_location=make_location("phone", "/storage/emulated/0/Music/Mix.m3u8"),
         )
 
+
 @pytest.mark.parametrize(
     "raw",
     [

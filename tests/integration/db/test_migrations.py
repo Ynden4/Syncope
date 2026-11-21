@@ -216,6 +216,7 @@ def test_task_slice_upgrade_downgrade_preserves_catalog(tmp_path: Path) -> None:
         assert connection.execute("SELECT playlist_id FROM playlists").fetchall() == [("original-playlist",)]
         assert connection.execute("SELECT track_id FROM playlist_entries").fetchall() == [("original-track",)]
 
+
 def test_playlist_scan_kind_upgrade_preserves_events_and_downgrade_removes_only_new_history(
     tmp_path: Path,
 ) -> None:

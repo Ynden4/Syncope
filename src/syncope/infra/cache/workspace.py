@@ -87,7 +87,7 @@ class CatalogWorkspace:
         max_cache_bytes: int,
         prefix: str = CATALOG_RUN_PREFIX,
     ) -> None:
-        if not prefix or any(char in prefix for char in "\\/:*?\"<>|"):
+        if not prefix or any(char in prefix for char in '\\/:*?"<>|'):
             raise CatalogConfigurationError("workspace prefix must be a plain non-empty name prefix")
         self._root = _checked_root(root)
         self._budget = CacheBudget(max_cache_bytes)

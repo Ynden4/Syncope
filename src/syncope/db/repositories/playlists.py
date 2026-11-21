@@ -326,8 +326,7 @@ class SqlPlaylistRepository:
     async def _check_location_conflicts(self, playlists: Sequence[Playlist], *, ignored: set[str]) -> None:
         identities = list(
             dict.fromkeys(
-                (playlist.location.device_id.value, location_keys(playlist.location).path_key)
-                for playlist in playlists
+                (playlist.location.device_id.value, location_keys(playlist.location).path_key) for playlist in playlists
             )
         )
         owners: dict[tuple[str, str], str] = {}

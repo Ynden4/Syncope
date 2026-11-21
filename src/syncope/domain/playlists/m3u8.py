@@ -60,9 +60,7 @@ def parse_m3u8(data: bytes, *, max_entries: int) -> tuple[M3U8Entry, ...]:
             continue
         if stripped.startswith("#"):
             if stripped.startswith(_HLS_PREFIX):
-                raise UnsupportedHlsPlaylistError(
-                    f"HLS directive at line {line_number} is not a supported track list"
-                )
+                raise UnsupportedHlsPlaylistError(f"HLS directive at line {line_number} is not a supported track list")
             continue
         if any(ord(char) < 32 for char in line):
             raise InvalidPlaylistPathError(f"control character in playlist path at line {line_number}")

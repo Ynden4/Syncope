@@ -117,9 +117,7 @@ def test_pagination_and_unknown_filters(config_path: Path) -> None:
         cli(config_path, "playlists", "list", "--limit", "2", "--cursor", first["next_cursor"], "--json").stdout
     )
     assert len(second["items"]) == 1 and second["next_cursor"] is None
-    assert not {item["playlist_id"] for item in first["items"]} & {
-        item["playlist_id"] for item in second["items"]
-    }
+    assert not {item["playlist_id"] for item in first["items"]} & {item["playlist_id"] for item in second["items"]}
 
     unknown = json.loads(cli(config_path, "playlists", "list", "--device", "missing", "--json").stdout)
     assert unknown["items"] == [] and unknown["next_cursor"] is None
