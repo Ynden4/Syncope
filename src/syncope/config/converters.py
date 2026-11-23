@@ -13,7 +13,7 @@ from syncope.application.dto.playlists import PlaylistScanPolicy
 from syncope.config import defaults
 from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import validate_model
-from syncope.config.models import AppConfig, ConflictPolicy, DeviceConfig, MatchRuleConfig
+from syncope.config.models import AppConfig, ConflictPolicy, DeviceConfig, MatchingConfig, MatchRuleConfig
 from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, device_path, path_key
 from syncope.domain.sync.models import SyncTopology
@@ -347,6 +347,16 @@ def sync_topology(config: AppConfig) -> SyncTopology:
     return SyncTopology.MASTER_PC if selected.kind == "windows" else SyncTopology.MASTER_ANDROID
 
 
+def effective_matching_rules(config: MatchingConfig) -> tuple[MatchRuleConfig, ...]:
+    """Return enabled, positive-weight matching rules ordered by ascending priority."""
+    return tuple(
+        sorted(
+            (rule for rule in config.rules if rule.enabled and rule.weight > 0),
+            key=lambda rule: rule.priority,
+        )
+    )
+
+
 def enabled_matching_rules(config: AppConfig) -> tuple[MatchRuleConfig, ...]:
     """Return enabled matching rules ordered by ascending priority."""
     return tuple(sorted((rule for rule in config.matching.rules if rule.enabled), key=lambda rule: rule.priority))
@@ -395,6 +405,7 @@ __all__ = [
     "conflict_device_id",
     "database_options",
     "domain_devices",
+    "effective_matching_rules",
     "enabled_matching_rules",
     "hashing_policy",
     "logging_options",

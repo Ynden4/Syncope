@@ -277,3 +277,70 @@ def test_playlist_scan_kind_upgrade_preserves_events_and_downgrade_removes_only_
 
     command.upgrade(config, "head")
     command.check(config)
+
+
+def test_matching_scan_kind_upgrade_preserves_events_and_downgrade_removes_only_new_history(
+    tmp_path: Path,
+) -> None:
+    from factories.task_runtime import migrate
+
+    database = tmp_path / "matching.sqlite3"
+    config = migrate(database, "0005")
+    with sqlite3.connect(database) as connection:
+        for task_id, kind, payload_version in (
+            ("device-task", "device_scan", 1),
+            ("catalog-task", "catalog_scan", 2),
+            ("playlist-task", "playlist_scan", 1),
+        ):
+            connection.execute(
+                "INSERT INTO task_journal (task_id, kind, device_id, state, version, payload_version, "
+                "created_at, updated_at, context) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
+                (task_id, kind, "pc", "succeeded", 3, payload_version, "{}"),
+            )
+            connection.execute(
+                "INSERT INTO task_journal_events (task_id, sequence, timestamp, event_type, payload) "
+                "VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?)",
+                (task_id, 1, "created", "{}"),
+            )
+
+    command.upgrade(config, "head")
+    command.check(config)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT task_id FROM task_journal ORDER BY task_id").fetchall() == [
+            ("catalog-task",),
+            ("device-task",),
+            ("playlist-task",),
+        ]
+        assert connection.execute("SELECT task_id FROM task_journal_events ORDER BY task_id").fetchall() == [
+            ("catalog-task",),
+            ("device-task",),
+            ("playlist-task",),
+        ]
+        connection.execute(
+            "INSERT INTO task_journal (task_id, kind, device_id, state, version, payload_version, "
+            "created_at, updated_at, context) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
+            ("matching-task", "matching", "pc", "succeeded", 3, 1, "{}"),
+        )
+        connection.execute(
+            "INSERT INTO task_journal_events (task_id, sequence, timestamp, event_type, payload) "
+            "VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?)",
+            ("matching-task", 1, "created", "{}"),
+        )
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    command.downgrade(config, "0005")
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT task_id FROM task_journal ORDER BY task_id").fetchall() == [
+            ("catalog-task",),
+            ("device-task",),
+            ("playlist-task",),
+        ]
+        assert connection.execute("SELECT task_id FROM task_journal_events ORDER BY task_id").fetchall() == [
+            ("catalog-task",),
+            ("device-task",),
+            ("playlist-task",),
+        ]
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    command.upgrade(config, "head")
+    command.check(config)

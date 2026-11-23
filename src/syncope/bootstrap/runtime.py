@@ -26,6 +26,7 @@ from syncope.application.devices.ports import (
 from syncope.application.devices.service import DeviceCatalogService
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.errors import DeviceNotRunnableError, ExecutorBusyError, UnknownDeviceError
+from syncope.application.matching.service import MatchingService
 from syncope.application.playlists.ports import (
     PlaylistFileReaderProtocol,
     PlaylistReaderFactory,
@@ -38,6 +39,7 @@ from syncope.bootstrap.transports import ConfigTransportProvider
 from syncope.config import (
     ConfigStore,
     DatabaseOptions,
+    DirectoryPairsConfig,
     catalog_policy,
     database_options,
     default_config_path,
@@ -85,6 +87,7 @@ class CliRuntime:
     device_catalog: DeviceCatalogService
     music_catalog: CatalogService
     playlists: PlaylistService
+    matching: MatchingService
     database: Database
     base_dir: Path
     config_path: Path
@@ -179,6 +182,7 @@ async def open_runtime(
             echo=db_options.echo,
         )
         await verify_schema(database)
+        pairs: DirectoryPairsConfig | None = None
         if with_devices:
             files = store.config_files()
             pairs = load_directory_pairs(files.directory_pairs, base_dir=base_dir)
@@ -193,12 +197,14 @@ async def open_runtime(
             playlist_reader_factory,
             playlist_options,
         )
+        matching = MatchingService(database.unit_of_work, runtime_config.matching, pairs)
         manager = TaskManager(
             database.unit_of_work,
             registry,
             provider,
             catalog=music_catalog,
             playlists=playlists,
+            matching=matching,
         )
         if execute:
             lock_path = lock_path_for_url(db_options.url)
@@ -222,6 +228,7 @@ async def open_runtime(
             device_catalog=device_catalog,
             music_catalog=music_catalog,
             playlists=playlists,
+            matching=matching,
             database=database,
             base_dir=base_dir,
             config_path=store.path,

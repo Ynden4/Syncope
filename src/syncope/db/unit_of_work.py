@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from syncope.db.errors import DatabaseTransactionError, UnitOfWorkStateError
 from syncope.db.repositories.catalog import SqlCatalogRepository
+from syncope.db.repositories.matching import SqlMatchingReadRepository
 from syncope.db.repositories.playlists import SqlPlaylistRepository
 from syncope.db.repositories.protocols import LocationResolverProtocol, RegexExecutorProtocol
 from syncope.db.repositories.tasks import SqlTaskJournalRepository
@@ -19,6 +20,7 @@ from syncope.domain.tracks.protocols import TrackRepositoryProtocol
 
 if TYPE_CHECKING:
     from syncope.application.catalog.ports import CatalogRepositoryProtocol
+    from syncope.application.matching.ports import MatchingReadRepositoryProtocol
     from syncope.application.playlists.ports import PlaylistReadRepositoryProtocol
     from syncope.application.tasks.ports import TaskJournalProtocol
 
@@ -29,6 +31,7 @@ class SqlUnitOfWork:
     tracks: TrackRepositoryProtocol
     playlists: PlaylistRepositoryProtocol
     playlist_reads: PlaylistReadRepositoryProtocol
+    matching_reads: MatchingReadRepositoryProtocol
     tasks: TaskJournalProtocol
     catalog: CatalogRepositoryProtocol
 
@@ -60,6 +63,7 @@ class SqlUnitOfWork:
             playlist_repository = SqlPlaylistRepository(session, regex_executor=self._regex_executor)
             self.playlists = playlist_repository
             self.playlist_reads = playlist_repository
+            self.matching_reads = SqlMatchingReadRepository(session)
             self.tasks = SqlTaskJournalRepository(session)
             self.catalog = SqlCatalogRepository(session)
         except BaseException:
@@ -89,6 +93,19 @@ class SqlUnitOfWork:
                 cleanup_error = error
         if exc_type is None and cleanup_error is not None:
             raise cleanup_error
+
+    async def begin_read(self) -> None:
+        """Start an explicit read transaction so both matching sides share one snapshot.
+
+        SQLite does not begin a transaction for a plain SELECT in legacy
+        transaction mode, so a later external commit would otherwise become
+        visible to the second side.
+        """
+        session = self._session
+        if session is None:
+            raise UnitOfWorkStateError("begin_read requires an active unit of work")
+        connection = await session.connection()
+        await connection.exec_driver_sql("BEGIN")
 
     async def commit(self) -> None:
         """Commit the shared transaction; on failure roll back and re-raise."""

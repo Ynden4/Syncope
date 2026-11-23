@@ -14,6 +14,7 @@ from syncope.application.dto.tasks import (
     MAX_ERROR_MESSAGE_LENGTH,
     MAX_MESSAGE_LENGTH,
     CatalogTaskSummary,
+    MatchingTaskSummary,
     PlaylistTaskDiagnostic,
     PlaylistTaskSummary,
     TaskDiagnostic,
@@ -22,6 +23,8 @@ from syncope.application.dto.tasks import (
     TaskSummary,
     bounded_text,
 )
+from syncope.application.matching.errors import MatchingLimitExceededError
+from syncope.application.matching.ports import MatchingOutcome
 from syncope.domain.devices.scan import ScanResult
 
 
@@ -100,6 +103,23 @@ def build_playlist_summary(outcome: PlaylistScanOutcome, duration_seconds: float
     )
 
 
+def build_matching_summary(outcome: MatchingOutcome, duration_seconds: float) -> MatchingTaskSummary:
+    """Summarize a completed matching run; the candidate graph is never journaled."""
+    progress = outcome.progress
+    return MatchingTaskSummary(
+        local_loaded=progress.local_loaded,
+        remote_loaded=progress.remote_loaded,
+        rule_checks=progress.rule_checks,
+        candidate_pairs=progress.candidate_pairs,
+        accepted=progress.accepted,
+        rejected=progress.rejected,
+        unmatched_local=progress.unmatched_local,
+        unmatched_remote=progress.unmatched_remote,
+        complete=True,
+        duration_seconds=max(duration_seconds, 0.0),
+    )
+
+
 def transport_error(exc: Exception) -> TaskError:
     """Failure to obtain a transport (connection, capability, configuration)."""
     return TaskError(
@@ -128,6 +148,19 @@ def playlist_error(exc: Exception) -> TaskError:
     """Failure raised while importing playlists (transport, DB or programmer error)."""
     return TaskError(
         code="playlist_failed",
+        message=bounded_text(f"{type(exc).__name__}: {exc}", MAX_ERROR_MESSAGE_LENGTH),
+    )
+
+
+def matching_error(exc: Exception) -> TaskError:
+    """Failure raised while matching; limit violations have a stable code."""
+    if isinstance(exc, MatchingLimitExceededError):
+        return TaskError(
+            code="matching_limit_exceeded",
+            message=bounded_text(f"{type(exc).__name__}: {exc}", MAX_ERROR_MESSAGE_LENGTH),
+        )
+    return TaskError(
+        code="matching_failed",
         message=bounded_text(f"{type(exc).__name__}: {exc}", MAX_ERROR_MESSAGE_LENGTH),
     )
 

@@ -1,5 +1,6 @@
 """SQL repositories and their ports."""
 
+from syncope.db.repositories.matching import SqlMatchingReadRepository
 from syncope.db.repositories.playlists import SqlPlaylistRepository
 from syncope.db.repositories.protocols import LocationResolverProtocol, RegexExecutorProtocol
 from syncope.db.repositories.resolver import DeviceLocationResolver
@@ -10,6 +11,7 @@ __all__ = [
     "DeviceLocationResolver",
     "LocationResolverProtocol",
     "RegexExecutorProtocol",
+    "SqlMatchingReadRepository",
     "SqlPlaylistRepository",
     "SqlTaskJournalRepository",
     "SqlTrackRepository",

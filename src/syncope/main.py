@@ -22,6 +22,7 @@ from syncope.application.dto.serialization import (
 )
 from syncope.application.dto.tasks import (
     CatalogTaskProgress,
+    MatchingTaskProgress,
     PlaylistTaskProgress,
     TaskCursor,
     TaskId,
@@ -35,6 +36,7 @@ from syncope.application.errors import (
     InvalidTaskDataError,
     TaskJournalError,
 )
+from syncope.application.matching.ports import MatchingOutcome
 from syncope.bootstrap.runtime import open_runtime
 from syncope.config.errors import ConfigError
 from syncope.db.errors import DatabaseError
@@ -104,6 +106,14 @@ def build_parser() -> argparse.ArgumentParser:
     playlists_show.add_argument("playlist_id")
     playlists_show.add_argument("--json", action="store_true", help="write one JSON document to stdout")
 
+    matching = subcommands.add_parser("matching", help="match catalogued tracks between two devices")
+    matching_commands = matching.add_subparsers(dest="subcommand", required=True)
+    matching_run = matching_commands.add_parser("run", help="run one durable matching task")
+    matching_run.add_argument("--local-device", required=True, help="local device id")
+    matching_run.add_argument("--remote-device", required=True, help="remote device id")
+    matching_run.add_argument("--pair", help="restrict both sides to one directory pair")
+    matching_run.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+
     tasks = subcommands.add_parser("tasks", help="task history")
     task_commands = tasks.add_subparsers(dest="subcommand", required=True)
     task_list = task_commands.add_parser("list", help="list task history")
@@ -147,7 +157,9 @@ async def _scan(args: argparse.Namespace) -> int:
     last_print = 0.0
     task_id = ""
 
-    async def present(progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress) -> None:
+    async def present(
+        progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress,
+    ) -> None:
         nonlocal last_print
         now = asyncio.get_running_loop().time()
         if now - last_print < PRESENTER_INTERVAL:
@@ -155,6 +167,8 @@ async def _scan(args: argparse.Namespace) -> int:
         last_print = now
         if isinstance(progress, PlaylistTaskProgress):
             print(render.format_playlist_progress(task_id, progress), file=sys.stderr, flush=True)
+        elif isinstance(progress, MatchingTaskProgress):
+            print(render.format_matching_progress(task_id, progress), file=sys.stderr, flush=True)
         elif isinstance(progress, TaskProgress):
             print(render.format_progress(task_id, progress), file=sys.stderr, flush=True)
         else:
@@ -204,7 +218,9 @@ async def _catalog_scan(args: argparse.Namespace) -> int:
     last_print = 0.0
     task_id = ""
 
-    async def present(progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress) -> None:
+    async def present(
+        progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress,
+    ) -> None:
         nonlocal last_print
         now = asyncio.get_running_loop().time()
         if now - last_print < PRESENTER_INTERVAL:
@@ -214,6 +230,8 @@ async def _catalog_scan(args: argparse.Namespace) -> int:
             print(render.format_playlist_progress(task_id, progress), file=sys.stderr, flush=True)
         elif isinstance(progress, CatalogTaskProgress):
             print(render.format_catalog_progress(task_id, progress), file=sys.stderr, flush=True)
+        elif isinstance(progress, MatchingTaskProgress):
+            print(render.format_matching_progress(task_id, progress), file=sys.stderr, flush=True)
         else:
             print(render.format_progress(task_id, progress), file=sys.stderr, flush=True)
 
@@ -327,7 +345,9 @@ async def _playlists_scan(args: argparse.Namespace) -> int:
     last_print = 0.0
     task_id = ""
 
-    async def present(progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress) -> None:
+    async def present(
+        progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress,
+    ) -> None:
         nonlocal last_print
         now = asyncio.get_running_loop().time()
         if now - last_print < PRESENTER_INTERVAL:
@@ -337,6 +357,8 @@ async def _playlists_scan(args: argparse.Namespace) -> int:
             print(render.format_playlist_progress(task_id, progress), file=sys.stderr, flush=True)
         elif isinstance(progress, CatalogTaskProgress):
             print(render.format_catalog_progress(task_id, progress), file=sys.stderr, flush=True)
+        elif isinstance(progress, MatchingTaskProgress):
+            print(render.format_matching_progress(task_id, progress), file=sys.stderr, flush=True)
         else:
             print(render.format_progress(task_id, progress), file=sys.stderr, flush=True)
 
@@ -393,6 +415,65 @@ async def _playlists_show(args: argparse.Namespace) -> int:
     else:
         print(render.format_playlist(details))
     return render.EXIT_OK
+
+
+async def _matching_run(args: argparse.Namespace) -> int:
+    last_print = 0.0
+    task_id = ""
+
+    async def present(
+        progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress,
+    ) -> None:
+        nonlocal last_print
+        now = asyncio.get_running_loop().time()
+        if now - last_print < PRESENTER_INTERVAL:
+            return
+        last_print = now
+        if isinstance(progress, MatchingTaskProgress):
+            print(render.format_matching_progress(task_id, progress), file=sys.stderr, flush=True)
+        elif isinstance(progress, PlaylistTaskProgress):
+            print(render.format_playlist_progress(task_id, progress), file=sys.stderr, flush=True)
+        elif isinstance(progress, CatalogTaskProgress):
+            print(render.format_catalog_progress(task_id, progress), file=sys.stderr, flush=True)
+        else:
+            print(render.format_progress(task_id, progress), file=sys.stderr, flush=True)
+
+    async with open_runtime(config_path=args.config, execute=True) as runtime:
+        record = await runtime.manager.submit_matching(
+            _catalog_device_id(args.local_device),
+            _catalog_device_id(args.remote_device),
+            pair_id=args.pair,
+            on_progress=present,
+        )
+        task_id = record.task_id.value
+        if args.json:
+            print(f"task {task_id}", file=sys.stderr, flush=True)
+        else:
+            print(f"Task {task_id}", flush=True)
+        try:
+            outcome = await runtime.manager.await_result(record.task_id)
+        except asyncio.CancelledError:
+            cancelled = await runtime.manager.request_cancellation(record.task_id)
+            if args.json:
+                print(render.dump_json({"task": render.task_json(cancelled), "report": None}))
+            else:
+                print(f"Cancelled {task_id}")
+            return render.EXIT_CANCELLED
+        report = outcome.result if isinstance(outcome.result, MatchingOutcome) else None
+        if args.json:
+            print(
+                render.dump_json(
+                    {
+                        "task": render.task_json(outcome.record),
+                        "report": None if report is None else render.matching_report_json(report),
+                    }
+                )
+            )
+        else:
+            print(render.format_task(outcome.record))
+            if report is not None:
+                print(render.format_matching_report(report))
+        return render.scan_exit_code(outcome.record)
 
 
 async def _tasks_list(args: argparse.Namespace) -> int:
@@ -453,6 +534,7 @@ _HANDLERS = {
     ("playlists", "scan"): _playlists_scan,
     ("playlists", "list"): _playlists_list,
     ("playlists", "show"): _playlists_show,
+    ("matching", "run"): _matching_run,
     ("tasks", "list"): _tasks_list,
     ("tasks", "show"): _tasks_show,
     ("tasks", "journal"): _tasks_journal,

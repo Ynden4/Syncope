@@ -34,8 +34,10 @@ from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.playlists import PlaylistScanOutcome
 from syncope.application.dto.tasks import (
     CATALOG_PAYLOAD_VERSION,
+    MATCHING_PAYLOAD_VERSION,
     PLAYLIST_PAYLOAD_VERSION,
     CatalogTaskProgress,
+    MatchingTaskProgress,
     PlaylistTaskProgress,
     TaskContext,
     TaskCursor,
@@ -58,13 +60,20 @@ from syncope.application.errors import (
     ExecutorStateError,
     TaskJournalError,
 )
+from syncope.application.matching.ports import (
+    MatchingExecutorProtocol,
+    MatchingOutcome,
+    MatchingPreparation,
+)
 from syncope.application.playlists.ports import PlaylistExecutorProtocol
 from syncope.application.tasks.diagnostics import (
     build_catalog_summary,
+    build_matching_summary,
     build_playlist_summary,
     build_summary,
     catalog_error,
     journal_error,
+    matching_error,
     playlist_error,
     scan_error,
     transport_error,
@@ -81,7 +90,10 @@ from syncope.domain.devices.scan import ScanProgress, ScanResult
 
 logger = logging.getLogger(__name__)
 
-type ProgressPresenter = Callable[[TaskProgress | CatalogTaskProgress | PlaylistTaskProgress], Awaitable[None]]
+type ProgressPresenter = Callable[
+    [TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress],
+    Awaitable[None],
+]
 
 
 class _TransportAcquisitionError(Exception):
@@ -101,21 +113,24 @@ class TaskOutcome:
     """
 
     record: TaskRecord
-    result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | None = None
+    result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | MatchingOutcome | None = None
 
 
 @dataclass(slots=True)
 class _Execution:
     """Runtime state of one submitted task."""
 
-    entry: DeviceEntry
     record: TaskRecord
     done: asyncio.Future[TaskOutcome]
+    entry: DeviceEntry | None = None
+    matching: MatchingPreparation | None = None
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     journal_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     presenter_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
-    latest: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress = field(default_factory=TaskProgress)
+    latest: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress = field(
+        default_factory=TaskProgress
+    )
     presenter: ProgressPresenter | None = None
     cancel_requested: bool = False
     finalizing: bool = False
@@ -137,6 +152,7 @@ class TaskManager:
         *,
         catalog: CatalogExecutorProtocol | None = None,
         playlists: PlaylistExecutorProtocol | None = None,
+        matching: MatchingExecutorProtocol | None = None,
         clock: Clock = lambda: datetime.now(UTC),
         id_factory: TaskIdFactory | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -155,6 +171,7 @@ class TaskManager:
         self._transports = transports
         self._catalog = catalog
         self._playlists = playlists
+        self._matching = matching
         self._clock = clock
         self._monotonic = monotonic
         self._progress_interval = progress_interval
@@ -215,7 +232,12 @@ class TaskManager:
         if reason is not None:
             raise DeviceNotRunnableError(f"device {device_id.value!r} cannot be scanned: {reason}")
         for execution in self._executions.values():
-            if execution.entry.device_id == device_id and execution.task is not None and not execution.task.done():
+            if (
+                execution.entry is not None
+                and execution.entry.device_id == device_id
+                and execution.task is not None
+                and not execution.task.done()
+            ):
                 raise DeviceBusyError(f"a scan of device {device_id.value!r} is already running")
         return entry
 
@@ -406,6 +428,82 @@ class TaskManager:
         execution.task = asyncio.create_task(self._run(execution), name=f"syncope-playlists-{task_id.value}")
         return record
 
+    async def submit_matching(
+        self,
+        local_device_id: DeviceId,
+        remote_device_id: DeviceId,
+        *,
+        pair_id: str | None = None,
+        on_progress: ProgressPresenter | None = None,
+    ) -> TaskRecord:
+        """Submit a durable matching run without acquiring any transport."""
+        async with self._submission_lock:
+            return await self._submit_matching(
+                local_device_id,
+                remote_device_id,
+                pair_id=pair_id,
+                on_progress=on_progress,
+            )
+
+    async def _submit_matching(
+        self,
+        local_device_id: DeviceId,
+        remote_device_id: DeviceId,
+        *,
+        pair_id: str | None,
+        on_progress: ProgressPresenter | None,
+    ) -> TaskRecord:
+        if self._matching is None:
+            raise ExecutorStateError("matching is unavailable in this runtime")
+        if self._closing:
+            raise ExecutorStateError("the task manager is shutting down")
+        local = self._registry.get(local_device_id)
+        remote = self._registry.get(remote_device_id)
+        preparation = self._matching.prepare(local, remote, pair_id)
+        now = self._clock()
+        task_id = self._id_factory()
+        record = TaskRecord(
+            task_id=task_id,
+            kind=TaskKind.MATCHING,
+            device_id=local_device_id,
+            state=TaskState.PENDING,
+            version=1,
+            created_at=now,
+            updated_at=now,
+            context=preparation.context,
+            payload_version=MATCHING_PAYLOAD_VERSION,
+        )
+        try:
+            async with self._uow_factory() as uow:
+                await uow.tasks.create(
+                    record,
+                    TaskEventDraft(
+                        event_type=TaskEventType.CREATED,
+                        timestamp=now,
+                        payload={
+                            "device_id": local_device_id.value,
+                            "remote_device_id": remote_device_id.value,
+                            "kind": TaskKind.MATCHING.value,
+                            "pair_id": preparation.scope.pair_id,
+                        },
+                    ),
+                )
+                await uow.commit()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise TaskJournalError(f"cannot create the task journal entry ({type(exc).__name__})") from exc
+        execution = _Execution(
+            record=record,
+            done=asyncio.get_running_loop().create_future(),
+            matching=preparation,
+            latest=MatchingTaskProgress(),
+            presenter=on_progress,
+        )
+        self._executions[task_id] = execution
+        execution.task = asyncio.create_task(self._run(execution), name=f"syncope-matching-{task_id.value}")
+        return record
+
     # ------------------------------------------------------------- cancellation
 
     async def request_cancellation(self, task_id: TaskId) -> TaskRecord:
@@ -482,13 +580,14 @@ class TaskManager:
     # ------------------------------------------------------------------ worker
 
     async def _run(self, execution: _Execution) -> None:
-        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | None = None
+        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | MatchingOutcome | None = None
         failure: TaskError | None = None
         succeeded = False
         started = False
         cancelled = False
         catalog_task = execution.record.kind is TaskKind.CATALOG_SCAN
         playlist_task = execution.record.kind is TaskKind.PLAYLIST_SCAN
+        matching_task = execution.record.kind is TaskKind.MATCHING
         managed_task = catalog_task or playlist_task
         try:
             if self._limiter is not None:
@@ -500,48 +599,63 @@ class TaskManager:
                 presenter_pump = (
                     asyncio.create_task(self._presenter_pump(execution)) if execution.presenter is not None else None
                 )
-                lease: TransportLeaseProtocol | None = None
                 try:
-                    try:
-                        lease = await self._transports.acquire(execution.entry)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        raise _TransportAcquisitionError(exc) from exc
-                    try:
-                        if catalog_task:
-                            if self._catalog is None:
-                                raise ExecutorStateError("catalog scans are unavailable in this runtime")
-                            result = await self._catalog.execute(
-                                execution.entry,
-                                lease.device,
-                                task_id=execution.record.task_id,
-                                on_progress=self._catalog_progress_callback(execution),
-                                is_stopping=lambda: execution.finalizing,
-                            )
-                        elif playlist_task:
-                            if self._playlists is None:
-                                raise ExecutorStateError("playlist scans are unavailable in this runtime")
-                            result = await self._playlists.execute(
-                                execution.entry,
-                                lease.device,
-                                task_id=execution.record.task_id,
-                                on_progress=self._playlist_progress_callback(execution),
-                                is_stopping=lambda: execution.finalizing,
-                            )
-                        else:
-                            result = await lease.device.full_scan(on_progress=self._progress_callback(execution))
+                    if matching_task:
+                        if self._matching is None or execution.matching is None:
+                            raise ExecutorStateError("matching is unavailable in this runtime")
+                        result = await self._matching.execute(
+                            execution.matching,
+                            task_id=execution.record.task_id,
+                            on_progress=self._matching_progress_callback(execution),
+                            is_stopping=lambda: execution.finalizing,
+                        )
                         succeeded = True
-                        # No await between the transport return and this flag:
-                        # a later cancellation request cannot undo the result.
                         execution.finalizing = True
-                    finally:
+                    else:
+                        entry = execution.entry
+                        if entry is None:
+                            raise ExecutorStateError("device tasks require a registry entry")
+                        lease: TransportLeaseProtocol
                         try:
-                            await self._protected(lease.aclose())
+                            lease = await self._transports.acquire(entry)
                         except asyncio.CancelledError:
                             raise
-                        except Exception:
-                            logger.exception("cannot close the transport for %s", execution.record.task_id.value)
+                        except Exception as exc:
+                            raise _TransportAcquisitionError(exc) from exc
+                        try:
+                            if catalog_task:
+                                if self._catalog is None:
+                                    raise ExecutorStateError("catalog scans are unavailable in this runtime")
+                                result = await self._catalog.execute(
+                                    entry,
+                                    lease.device,
+                                    task_id=execution.record.task_id,
+                                    on_progress=self._catalog_progress_callback(execution),
+                                    is_stopping=lambda: execution.finalizing,
+                                )
+                            elif playlist_task:
+                                if self._playlists is None:
+                                    raise ExecutorStateError("playlist scans are unavailable in this runtime")
+                                result = await self._playlists.execute(
+                                    entry,
+                                    lease.device,
+                                    task_id=execution.record.task_id,
+                                    on_progress=self._playlist_progress_callback(execution),
+                                    is_stopping=lambda: execution.finalizing,
+                                )
+                            else:
+                                result = await lease.device.full_scan(on_progress=self._progress_callback(execution))
+                            succeeded = True
+                            # No await between the transport return and this flag:
+                            # a later cancellation request cannot undo the result.
+                            execution.finalizing = True
+                        finally:
+                            try:
+                                await self._protected(lease.aclose())
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:
+                                logger.exception("cannot close the transport for %s", execution.record.task_id.value)
                 finally:
                     execution.finalizing = True
                     if journal_pump is not None:
@@ -567,6 +681,8 @@ class TaskManager:
                 failure = catalog_error(exc)
             elif playlist_task:
                 failure = playlist_error(exc)
+            elif matching_task:
+                failure = matching_error(exc)
             else:
                 failure = scan_error(exc)
         execution.finalizing = True
@@ -632,6 +748,16 @@ class TaskManager:
 
         return on_progress
 
+    def _matching_progress_callback(self, execution: _Execution) -> Callable[[MatchingTaskProgress], None]:
+        def on_progress(progress: MatchingTaskProgress) -> None:
+            # Matching is read-only; the journal pump persists the latest counters.
+            current = execution.latest
+            execution.latest = current.merged(progress) if isinstance(current, MatchingTaskProgress) else progress
+            execution.journal_wakeup.set()
+            execution.presenter_wakeup.set()
+
+        return on_progress
+
     async def _journal_pump(self, execution: _Execution) -> None:
         last_write = self._monotonic() - self._progress_interval
         while True:
@@ -685,7 +811,7 @@ class TaskManager:
         succeeded: bool,
         started: bool,
         cancelled: bool,
-        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | None,
+        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | MatchingOutcome | None,
         failure: TaskError | None,
     ) -> None:
         outcome: TaskOutcome | None = None
@@ -723,7 +849,7 @@ class TaskManager:
         execution: _Execution,
         *,
         succeeded: bool,
-        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | None,
+        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | MatchingOutcome | None,
         failure: TaskError | None,
     ) -> TaskOutcome:
         now = self._clock()
@@ -734,15 +860,33 @@ class TaskManager:
             current = await journal.get(execution.record.task_id)
             if current.state.terminal:
                 return TaskOutcome(record=current, result=None)
-            outcome_result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | None = None
+            outcome_result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | MatchingOutcome | None = None
             if succeeded and result is not None:
                 started_at = current.started_at or current.created_at
                 duration = (now - started_at).total_seconds()
-                if isinstance(result, CatalogScanOutcome):
+                if isinstance(result, MatchingOutcome):
+                    matching_summary = build_matching_summary(result, duration)
+                    matching_latest = (
+                        execution.latest if isinstance(execution.latest, MatchingTaskProgress) else result.progress
+                    )
+                    updated = replace(current.succeed(now, matching_summary), progress=matching_latest)
+                    event_type = TaskEventType.SUCCEEDED
+                    payload: dict[str, Any] = {
+                        "local_loaded": matching_summary.local_loaded,
+                        "remote_loaded": matching_summary.remote_loaded,
+                        "rule_checks": matching_summary.rule_checks,
+                        "candidate_pairs": matching_summary.candidate_pairs,
+                        "accepted": matching_summary.accepted,
+                        "rejected": matching_summary.rejected,
+                        "unmatched_local": matching_summary.unmatched_local,
+                        "unmatched_remote": matching_summary.unmatched_remote,
+                        "complete": matching_summary.complete,
+                    }
+                elif isinstance(result, CatalogScanOutcome):
                     catalog_summary = build_catalog_summary(result, duration)
                     updated = replace(current.succeed(now, catalog_summary), progress=execution.latest)
                     event_type = TaskEventType.SUCCEEDED
-                    payload: dict[str, Any] = {
+                    payload = {
                         "scanned": catalog_summary.scanned,
                         "eligible": catalog_summary.eligible,
                         "processed": catalog_summary.processed,
@@ -755,12 +899,12 @@ class TaskManager:
                     }
                 elif isinstance(result, PlaylistScanOutcome):
                     playlist_summary = build_playlist_summary(result, duration)
-                    latest = (
+                    playlist_latest = (
                         execution.latest
                         if isinstance(execution.latest, PlaylistTaskProgress)
                         else PlaylistTaskProgress()
                     )
-                    updated = replace(current.succeed(now, playlist_summary), progress=latest)
+                    updated = replace(current.succeed(now, playlist_summary), progress=playlist_latest)
                     event_type = TaskEventType.SUCCEEDED
                     payload = {
                         "scanned": playlist_summary.scanned,

@@ -18,11 +18,15 @@ from syncope.application.dto.playlists import (
 )
 from syncope.application.dto.tasks import (
     CATALOG_PAYLOAD_VERSION,
+    MATCHING_PAYLOAD_VERSION,
     PAYLOAD_VERSION,
     PLAYLIST_PAYLOAD_VERSION,
     CatalogTaskContext,
     CatalogTaskProgress,
     CatalogTaskSummary,
+    MatchingTaskContext,
+    MatchingTaskProgress,
+    MatchingTaskSummary,
     PlaylistTaskContext,
     PlaylistTaskDiagnostic,
     PlaylistTaskProgress,
@@ -94,8 +98,26 @@ def options_from_dict(data: dict[str, Any]) -> ScanOptions:
     )
 
 
-def context_to_dict(context: TaskContext | CatalogTaskContext | PlaylistTaskContext) -> dict[str, Any]:
+def context_to_dict(
+    context: TaskContext | CatalogTaskContext | PlaylistTaskContext | MatchingTaskContext,
+) -> dict[str, Any]:
     """Request context: device, root mapping, options and config fingerprint."""
+    if isinstance(context, MatchingTaskContext):
+        return {
+            "v": MATCHING_PAYLOAD_VERSION,
+            "local_device_id": context.local_device_id.value,
+            "remote_device_id": context.remote_device_id.value,
+            "local_kind": context.local_kind.value,
+            "remote_kind": context.remote_kind.value,
+            "pair_id": context.pair_id,
+            "pair_slot": context.pair_slot,
+            "scope_fingerprint": context.scope_fingerprint,
+            "policy_fingerprint": context.policy_fingerprint,
+            "accept_score": context.accept_score,
+            "active_rule_count": context.active_rule_count,
+            "algorithm_version": context.algorithm_version,
+            "scope": context.scope,
+        }
     if isinstance(context, PlaylistTaskContext):
         return {
             "v": PLAYLIST_PAYLOAD_VERSION,
@@ -147,9 +169,40 @@ def context_from_dict(
     data: dict[str, Any],
     *,
     kind: TaskKind,
-) -> TaskContext | CatalogTaskContext | PlaylistTaskContext:
+) -> TaskContext | CatalogTaskContext | PlaylistTaskContext | MatchingTaskContext:
     """Rebuild the stored request context using the task kind and payload version."""
     version = data.get("v")
+    if kind is TaskKind.MATCHING:
+        required = {
+            "local_device_id",
+            "remote_device_id",
+            "local_kind",
+            "remote_kind",
+            "pair_id",
+            "pair_slot",
+            "scope_fingerprint",
+            "policy_fingerprint",
+            "accept_score",
+            "active_rule_count",
+            "algorithm_version",
+            "scope",
+        }
+        if version != MATCHING_PAYLOAD_VERSION or not required <= data.keys():
+            raise InvalidTaskDataError(f"unsupported matching task payload version: {version!r}")
+        return MatchingTaskContext(
+            local_device_id=DeviceId(data["local_device_id"]),
+            remote_device_id=DeviceId(data["remote_device_id"]),
+            local_kind=DeviceKind(data["local_kind"]),
+            remote_kind=DeviceKind(data["remote_kind"]),
+            pair_id=data["pair_id"],
+            pair_slot=data["pair_slot"],
+            scope_fingerprint=data["scope_fingerprint"],
+            policy_fingerprint=data["policy_fingerprint"],
+            accept_score=data["accept_score"],
+            active_rule_count=data["active_rule_count"],
+            algorithm_version=data["algorithm_version"],
+            scope=data["scope"],
+        )
     if kind is TaskKind.PLAYLIST_SCAN:
         if version != PLAYLIST_PAYLOAD_VERSION or "extensions" not in data:
             raise InvalidTaskDataError(f"unsupported playlist task payload version: {version!r}")
@@ -207,9 +260,21 @@ def context_from_dict(
 
 
 def progress_to_dict(
-    progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress,
+    progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress,
 ) -> dict[str, Any]:
     """Monotonic counters and the last observed path."""
+    if isinstance(progress, MatchingTaskProgress):
+        return {
+            "v": MATCHING_PAYLOAD_VERSION,
+            "local_loaded": progress.local_loaded,
+            "remote_loaded": progress.remote_loaded,
+            "rule_checks": progress.rule_checks,
+            "candidate_pairs": progress.candidate_pairs,
+            "accepted": progress.accepted,
+            "rejected": progress.rejected,
+            "unmatched_local": progress.unmatched_local,
+            "unmatched_remote": progress.unmatched_remote,
+        }
     if isinstance(progress, PlaylistTaskProgress):
         return {
             "v": PLAYLIST_PAYLOAD_VERSION,
@@ -250,9 +315,32 @@ def progress_from_dict(
     data: dict[str, Any],
     *,
     kind: TaskKind,
-) -> TaskProgress | CatalogTaskProgress | PlaylistTaskProgress:
+) -> TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress:
     """Rebuild a progress payload using the task kind and payload version."""
     version = data.get("v")
+    if kind is TaskKind.MATCHING:
+        required = {
+            "local_loaded",
+            "remote_loaded",
+            "rule_checks",
+            "candidate_pairs",
+            "accepted",
+            "rejected",
+            "unmatched_local",
+            "unmatched_remote",
+        }
+        if version != MATCHING_PAYLOAD_VERSION or not required <= data.keys():
+            raise InvalidTaskDataError(f"unsupported matching task payload version: {version!r}")
+        return MatchingTaskProgress(
+            local_loaded=data["local_loaded"],
+            remote_loaded=data["remote_loaded"],
+            rule_checks=data["rule_checks"],
+            candidate_pairs=data["candidate_pairs"],
+            accepted=data["accepted"],
+            rejected=data["rejected"],
+            unmatched_local=data["unmatched_local"],
+            unmatched_remote=data["unmatched_remote"],
+        )
     if kind is TaskKind.PLAYLIST_SCAN:
         if version != PLAYLIST_PAYLOAD_VERSION or "candidates" not in data:
             raise InvalidTaskDataError(f"unsupported playlist task payload version: {version!r}")
@@ -294,9 +382,27 @@ def progress_from_dict(
 
 
 def summary_to_dict(
-    summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary,
+    summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary,
 ) -> dict[str, Any]:
     """Final counters with bounded diagnostics."""
+    if isinstance(summary, MatchingTaskSummary):
+        return {
+            "v": MATCHING_PAYLOAD_VERSION,
+            "local_loaded": summary.local_loaded,
+            "remote_loaded": summary.remote_loaded,
+            "rule_checks": summary.rule_checks,
+            "candidate_pairs": summary.candidate_pairs,
+            "accepted": summary.accepted,
+            "rejected": summary.rejected,
+            "unmatched_local": summary.unmatched_local,
+            "unmatched_remote": summary.unmatched_remote,
+            "complete": summary.complete,
+            "duration_seconds": summary.duration_seconds,
+            "dropped_diagnostics": summary.dropped_diagnostics,
+            "diagnostics": [
+                {"path": item.path, "kind": item.kind, "message": item.message} for item in summary.diagnostics
+            ],
+        }
     if isinstance(summary, PlaylistTaskSummary):
         return {
             "v": PLAYLIST_PAYLOAD_VERSION,
@@ -358,9 +464,43 @@ def summary_from_dict(
     data: dict[str, Any],
     *,
     kind: TaskKind,
-) -> TaskSummary | CatalogTaskSummary | PlaylistTaskSummary:
+) -> TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary:
     """Rebuild a summary payload using the task kind and payload version."""
     version = data.get("v")
+    if kind is TaskKind.MATCHING:
+        required = {
+            "local_loaded",
+            "remote_loaded",
+            "rule_checks",
+            "candidate_pairs",
+            "accepted",
+            "rejected",
+            "unmatched_local",
+            "unmatched_remote",
+            "complete",
+            "duration_seconds",
+            "dropped_diagnostics",
+            "diagnostics",
+        }
+        if version != MATCHING_PAYLOAD_VERSION or not required <= data.keys():
+            raise InvalidTaskDataError(f"unsupported matching task payload version: {version!r}")
+        return MatchingTaskSummary(
+            local_loaded=data["local_loaded"],
+            remote_loaded=data["remote_loaded"],
+            rule_checks=data["rule_checks"],
+            candidate_pairs=data["candidate_pairs"],
+            accepted=data["accepted"],
+            rejected=data["rejected"],
+            unmatched_local=data["unmatched_local"],
+            unmatched_remote=data["unmatched_remote"],
+            complete=data["complete"],
+            duration_seconds=data["duration_seconds"],
+            dropped_diagnostics=data["dropped_diagnostics"],
+            diagnostics=tuple(
+                TaskDiagnostic(path=item["path"], kind=item["kind"], message=item["message"])
+                for item in data["diagnostics"]
+            ),
+        )
     if kind is TaskKind.PLAYLIST_SCAN:
         if version != PLAYLIST_PAYLOAD_VERSION or "candidates" not in data:
             raise InvalidTaskDataError(f"unsupported playlist task payload version: {version!r}")
