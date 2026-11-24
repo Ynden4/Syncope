@@ -53,6 +53,10 @@ class SyncAction:
     expected_modified_at: datetime | None = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.kind, SyncActionKind):
+            raise InvalidSyncActionError("invalid sync action kind")
+        if not isinstance(self.path, CanonicalPath) or not isinstance(self.target, DeviceLocation):
+            raise InvalidSyncActionError("sync action requires a canonical path and target location")
         if not self.path.path.value.parts:
             raise InvalidSyncActionError("file action cannot operate on a library root")
         if self.kind is SyncActionKind.COPY:
@@ -65,8 +69,12 @@ class SyncAction:
         if self.kind is not SyncActionKind.SKIP:
             if self.expected_size is None or self.expected_modified_at is None:
                 raise InvalidSyncActionError("file operations require observed size and modification time")
-            if self.expected_size < 0 or self.expected_modified_at.utcoffset() is None:
+            if type(self.expected_size) is not int or self.expected_size < 0:
                 raise InvalidSyncActionError("invalid file preconditions")
+            if not isinstance(self.expected_modified_at, datetime) or self.expected_modified_at.utcoffset() is None:
+                raise InvalidSyncActionError("invalid file preconditions")
+        elif self.expected_size is not None or self.expected_modified_at is not None:
+            raise InvalidSyncActionError("skip actions must not carry file preconditions")
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +88,33 @@ class SyncConflict:
     path: CanonicalPath
     left: DeviceId
     right: DeviceId
+    left_location: DeviceLocation | None = None
+    right_location: DeviceLocation | None = None
+    left_size: int | None = None
+    right_size: int | None = None
+    left_modified_at: datetime | None = None
+    right_modified_at: datetime | None = None
+    reason: str = "state_mismatch"
+    resolution: str = "unresolved"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, CanonicalPath) or not isinstance(self.left, DeviceId) or not isinstance(self.right, DeviceId):
+            raise InvalidSyncActionError("invalid sync conflict identity")
+        if self.left == self.right:
+            raise InvalidSyncActionError("sync conflict sides must use different devices")
+        if not self.reason.strip() or not self.resolution.strip():
+            raise InvalidSyncActionError("sync conflict reason and resolution must not be empty")
+        for name, size_value in (("left_size", self.left_size), ("right_size", self.right_size)):
+            if size_value is not None and (type(size_value) is not int or size_value < 0):
+                raise InvalidSyncActionError(f"{name} must be a non-negative integer")
+        for name, timestamp_value in (
+            ("left_modified_at", self.left_modified_at),
+            ("right_modified_at", self.right_modified_at),
+        ):
+            if timestamp_value is not None and (
+                not isinstance(timestamp_value, datetime) or timestamp_value.utcoffset() is None
+            ):
+                raise InvalidSyncActionError(f"{name} must be timezone-aware")
 
 
 @dataclass(slots=True)
@@ -89,6 +124,62 @@ class SyncPlan:
     topology: SyncTopology
     actions: list[SyncAction] = field(default_factory=list)
     conflicts: list[SyncConflict] = field(default_factory=list)
+    plan_id: str = ""
+    created_at: datetime | None = None
+    leader_device_id: DeviceId | None = None
+    structure_mode: FileStructureMode = FileStructureMode.PRESERVE_TREE
+    scope_pair_id: str | None = None
+    scope_slot: str | None = None
+    source_fingerprint: str = ""
+    target_fingerprint: str = ""
+    config_fingerprint: str = ""
+    algorithm_version: int = 1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.topology, SyncTopology):
+            raise InvalidSyncActionError("invalid sync topology")
+        if not isinstance(self.structure_mode, FileStructureMode):
+            raise InvalidSyncActionError("invalid file structure mode")
+        if self.created_at is not None and self.created_at.utcoffset() is None:
+            raise InvalidSyncActionError("plan timestamp must be timezone-aware")
+        if self.algorithm_version < 1 or type(self.algorithm_version) is not int:
+            raise InvalidSyncActionError("plan algorithm version must be a positive integer")
+        if self.scope_pair_id is not None and not self.scope_pair_id.strip():
+            raise InvalidSyncActionError("plan pair scope must not be empty")
+        if self.scope_slot is not None and not self.scope_slot.strip():
+            raise InvalidSyncActionError("plan slot scope must not be empty")
+        if any(not isinstance(action, SyncAction) for action in self.actions):
+            raise InvalidSyncActionError("plan actions must be SyncAction values")
+        if any(not isinstance(conflict, SyncConflict) for conflict in self.conflicts):
+            raise InvalidSyncActionError("plan conflicts must be SyncConflict values")
+
+    @property
+    def sealed_actions(self) -> tuple[SyncAction, ...]:
+        """Immutable action projection used by executors and persistence."""
+        return tuple(self.actions)
+
+    @property
+    def sealed_conflicts(self) -> tuple[SyncConflict, ...]:
+        """Immutable conflict projection used by executors and persistence."""
+        return tuple(self.conflicts)
+
+    def seal(self) -> "FrozenSyncPlan":
+        """Create an immutable execution projection of the current plan."""
+        return FrozenSyncPlan(
+            topology=self.topology,
+            actions=self.sealed_actions,
+            conflicts=self.sealed_conflicts,
+            plan_id=self.plan_id,
+            created_at=self.created_at,
+            leader_device_id=self.leader_device_id,
+            structure_mode=self.structure_mode,
+            scope_pair_id=self.scope_pair_id,
+            scope_slot=self.scope_slot,
+            source_fingerprint=self.source_fingerprint,
+            target_fingerprint=self.target_fingerprint,
+            config_fingerprint=self.config_fingerprint,
+            algorithm_version=self.algorithm_version,
+        )
 
     def validate_for_execution(self, devices: Sequence[Device]) -> None:
         """Refuse unresolved conflicts, duplicate destinations and unsafe lifetimes.
@@ -109,6 +200,13 @@ class SyncPlan:
         by_id = {device.device_id: device for device in devices}
         if len(by_id) != len(devices):
             raise InvalidSyncActionError("device descriptors must have unique IDs")
+        if self.leader_device_id is not None:
+            leader = by_id.get(self.leader_device_id)
+            if leader is None:
+                raise InvalidSyncActionError("plan references an unknown leader device")
+            expected_kind = DeviceKind.WINDOWS if self.topology is SyncTopology.MASTER_PC else DeviceKind.ANDROID
+            if self.topology is not SyncTopology.BIDIRECTIONAL and leader.kind is not expected_kind:
+                raise InvalidSyncActionError("leader device kind does not match plan topology")
 
         def device_for(location: DeviceLocation) -> Device:
             device = by_id.get(location.device_id)
@@ -150,6 +248,16 @@ class SyncPlan:
                 assert target_canonical is not None
                 if target_canonical.slot != action.path.slot:
                     raise InvalidSyncActionError("copy target must stay in the action's library slot")
+                if self.leader_device_id is not None and self.topology is SyncTopology.MASTER_PC:
+                    if source_device.kind is not DeviceKind.WINDOWS or target_device.kind is not DeviceKind.ANDROID:
+                        raise InvalidSyncActionError("master_pc plans may copy only Windows to Android")
+                    if self.leader_device_id is not None and source_device.device_id != self.leader_device_id:
+                        raise InvalidSyncActionError("copy source must be the configured master device")
+                elif self.leader_device_id is not None and self.topology is SyncTopology.MASTER_ANDROID:
+                    if source_device.kind is not DeviceKind.ANDROID or target_device.kind is not DeviceKind.WINDOWS:
+                        raise InvalidSyncActionError("master_android plans may copy only Android to Windows")
+                    if self.leader_device_id is not None and source_device.device_id != self.leader_device_id:
+                        raise InvalidSyncActionError("copy source must be the configured master device")
                 copies.append((index, source_device, action.source))
                 target_key = key(target_device, action.target)
                 copy_targets.add(target_key)
@@ -157,6 +265,16 @@ class SyncPlan:
             elif action.kind is SyncActionKind.DELETE:
                 if not matches(action.target, target_device, action.path):
                     raise InvalidSyncActionError("delete action path must match its target location")
+                if self.leader_device_id is not None and self.topology is SyncTopology.MASTER_PC:
+                    if target_device.kind is not DeviceKind.ANDROID:
+                        raise InvalidSyncActionError("master_pc plans may delete only Android files")
+                    if self.leader_device_id is not None and target_device.device_id == self.leader_device_id:
+                        raise InvalidSyncActionError("master device files cannot be deleted")
+                elif self.leader_device_id is not None and self.topology is SyncTopology.MASTER_ANDROID:
+                    if target_device.kind is not DeviceKind.WINDOWS:
+                        raise InvalidSyncActionError("master_android plans may delete only Windows files")
+                    if self.leader_device_id is not None and target_device.device_id == self.leader_device_id:
+                        raise InvalidSyncActionError("master device files cannot be deleted")
                 delete_positions[key(target_device, action.target)] = index
                 targets.append(key(target_device, action.target))
         if len(targets) != len(set(targets)):
@@ -169,3 +287,40 @@ class SyncPlan:
             delete_index = delete_positions.get(source_key)
             if delete_index is not None and delete_index < index:
                 raise InvalidSyncActionError("copy source is deleted earlier in the same plan")
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenSyncPlan:
+    """Immutable plan projection safe to persist and execute."""
+
+    topology: SyncTopology
+    actions: tuple[SyncAction, ...]
+    conflicts: tuple[SyncConflict, ...]
+    plan_id: str = ""
+    created_at: datetime | None = None
+    leader_device_id: DeviceId | None = None
+    structure_mode: FileStructureMode = FileStructureMode.PRESERVE_TREE
+    scope_pair_id: str | None = None
+    scope_slot: str | None = None
+    source_fingerprint: str = ""
+    target_fingerprint: str = ""
+    config_fingerprint: str = ""
+    algorithm_version: int = 1
+
+    def validate_for_execution(self, devices: Sequence[Device]) -> None:
+        """Validate the immutable projection with the same domain guards."""
+        SyncPlan(
+            topology=self.topology,
+            actions=list(self.actions),
+            conflicts=list(self.conflicts),
+            plan_id=self.plan_id,
+            created_at=self.created_at,
+            leader_device_id=self.leader_device_id,
+            structure_mode=self.structure_mode,
+            scope_pair_id=self.scope_pair_id,
+            scope_slot=self.scope_slot,
+            source_fingerprint=self.source_fingerprint,
+            target_fingerprint=self.target_fingerprint,
+            config_fingerprint=self.config_fingerprint,
+            algorithm_version=self.algorithm_version,
+        ).validate_for_execution(devices)

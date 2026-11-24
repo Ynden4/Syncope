@@ -10,6 +10,7 @@ they can observe a live task owned by another process.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ from syncope.application.playlists.ports import (
     PlaylistUnitOfWorkFactory,
 )
 from syncope.application.playlists.service import PlaylistService
+from syncope.application.sync.service import SyncPlanner, SyncService
 from syncope.application.tasks.manager import TaskManager
 from syncope.bootstrap.registry import YamlDeviceRegistry
 from syncope.bootstrap.transports import ConfigTransportProvider
@@ -47,6 +49,7 @@ from syncope.config import (
     logging_options,
     playlist_policy,
     runtime_paths,
+    sync_topology,
 )
 from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import infer_base_dir
@@ -88,6 +91,7 @@ class CliRuntime:
     music_catalog: CatalogService
     playlists: PlaylistService
     matching: MatchingService
+    sync: SyncService
     database: Database
     base_dir: Path
     config_path: Path
@@ -198,6 +202,21 @@ async def open_runtime(
             playlist_options,
         )
         matching = MatchingService(database.unit_of_work, runtime_config.matching, pairs)
+        topology = sync_topology(runtime_config)
+        leader = None if topology.value == "bidirectional" else DeviceId(runtime_config.devices.master)
+        config_fingerprint = hashlib.sha256(runtime_config.model_dump_json().encode("utf-8")).hexdigest()
+        sync = SyncService(
+            registry,
+            provider,
+            SyncPlanner(
+                topology=topology,
+                structure_mode=runtime_config.file_structure.mode,
+                leader_device_id=leader,
+                conflict_policy=runtime_config.devices.conflict_policy,
+                config_fingerprint=config_fingerprint,
+                audio_extensions=tuple(extension.value for extension in runtime_config.library.audio_extensions),
+            ),
+        )
         manager = TaskManager(
             database.unit_of_work,
             registry,
@@ -229,6 +248,7 @@ async def open_runtime(
             music_catalog=music_catalog,
             playlists=playlists,
             matching=matching,
+            sync=sync,
             database=database,
             base_dir=base_dir,
             config_path=store.path,

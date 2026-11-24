@@ -106,6 +106,7 @@ uv run pytest           # тесты
 
 ## Документация
 
+- Карта проекта (EN): [`docs/project-map.md`](docs/project-map.md)
 - Базовая концепция (RU): [`docs/базовая концепция.txt`](docs/%D0%B1%D0%B0%D0%B7%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BA%D0%BE%D0%BD%D1%86%D0%B5%D0%BF%D1%86%D0%B8%D1%8F.txt)
 - ADR (EN): [`docs/adr/README.md`](docs/adr/README.md)
 

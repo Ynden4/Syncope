@@ -42,6 +42,9 @@ PLAYLIST_PAYLOAD_VERSION = 1
 MATCHING_PAYLOAD_VERSION = 1
 """Version of the serialized `matching` payloads."""
 
+SYNC_PAYLOAD_VERSION = 1
+"""Version of dry/apply synchronization payloads."""
+
 MAX_DIAGNOSTICS = 100
 MAX_MESSAGE_LENGTH = 300
 MAX_ERROR_MESSAGE_LENGTH = 500
@@ -103,6 +106,8 @@ class TaskKind(StrEnum):
     CATALOG_SCAN = "catalog_scan"
     PLAYLIST_SCAN = "playlist_scan"
     MATCHING = "matching"
+    SYNC_PLAN = "sync_plan"
+    SYNC_APPLY = "sync_apply"
 
     @property
     def payload_version(self) -> int:
@@ -113,6 +118,8 @@ class TaskKind(StrEnum):
             return PLAYLIST_PAYLOAD_VERSION
         if self is TaskKind.MATCHING:
             return MATCHING_PAYLOAD_VERSION
+        if self in (TaskKind.SYNC_PLAN, TaskKind.SYNC_APPLY):
+            return SYNC_PAYLOAD_VERSION
         return PAYLOAD_VERSION
 
 
@@ -552,6 +559,85 @@ _MATCHING_COUNTERS = (
 
 
 @dataclass(frozen=True, slots=True)
+class SyncTaskContext:
+    """Frozen two-device request and plan fingerprints."""
+
+    left_device_id: DeviceId
+    right_device_id: DeviceId
+    topology: str
+    structure_mode: str
+    leader_device_id: DeviceId | None
+    pair_id: str | None
+    slot: str | None
+    plan_id: str
+    source_fingerprint: str
+    target_fingerprint: str
+    config_fingerprint: str
+    algorithm_version: int = 1
+
+    def __post_init__(self) -> None:
+        if self.left_device_id == self.right_device_id:
+            raise InvalidTaskDataError("sync requires two different devices")
+        for name, value in (
+            ("topology", self.topology),
+            ("structure_mode", self.structure_mode),
+            ("plan_id", self.plan_id),
+            ("source_fingerprint", self.source_fingerprint),
+            ("target_fingerprint", self.target_fingerprint),
+            ("config_fingerprint", self.config_fingerprint),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise InvalidTaskDataError(f"sync {name} must be non-empty")
+        if type(self.algorithm_version) is not int or self.algorithm_version < 1:
+            raise InvalidTaskDataError("sync algorithm version must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class SyncTaskProgress:
+    """Monotonic physical action counters."""
+
+    actions_total: int = 0
+    completed: int = 0
+    failed: int = 0
+    uncertain: int = 0
+    conflicts: int = 0
+
+    def __post_init__(self) -> None:
+        values = (self.actions_total, self.completed, self.failed, self.uncertain, self.conflicts)
+        if any(type(value) is not int or value < 0 for value in values):
+            raise InvalidTaskDataError("sync progress counters must be non-negative integers")
+        if self.completed + self.failed + self.uncertain > self.actions_total:
+            raise InvalidTaskDataError("sync action counters exceed total")
+
+
+@dataclass(frozen=True, slots=True)
+class SyncTaskSummary:
+    """Final dry/apply action counters."""
+
+    actions_total: int
+    completed: int
+    failed: int
+    uncertain: int
+    conflicts: int
+    complete: bool
+    duration_seconds: float
+    diagnostics: tuple[TaskDiagnostic, ...] = ()
+    dropped_diagnostics: int = 0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
+        values = (self.actions_total, self.completed, self.failed, self.uncertain, self.conflicts)
+        if any(type(value) is not int or value < 0 for value in values):
+            raise InvalidTaskDataError("sync summary counters must be non-negative integers")
+        if self.completed + self.failed + self.uncertain > self.actions_total:
+            raise InvalidTaskDataError("sync action counters exceed total")
+        if not isinstance(self.complete, bool) or self.duration_seconds < 0 or not math.isfinite(self.duration_seconds):
+            raise InvalidTaskDataError("sync summary completeness and duration are invalid")
+        if type(self.dropped_diagnostics) is not int or self.dropped_diagnostics < 0:
+            raise InvalidTaskDataError("sync dropped diagnostics must be non-negative")
+
+
+@dataclass(frozen=True, slots=True)
 class MatchingTaskProgress:
     """Monotonic matching counters; accepted/rejected may lag candidate_pairs."""
 
@@ -643,11 +729,11 @@ class TaskRecord:
     version: int
     created_at: datetime
     updated_at: datetime
-    context: TaskContext | CatalogTaskContext | PlaylistTaskContext | MatchingTaskContext
+    context: TaskContext | CatalogTaskContext | PlaylistTaskContext | MatchingTaskContext | SyncTaskContext
     started_at: datetime | None = None
     finished_at: datetime | None = None
-    progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | None = None
-    summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary | None = None
+    progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress | None = None
+    summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary | SyncTaskSummary | None = None
     error: TaskError | None = None
     payload_version: int = PAYLOAD_VERSION
 
@@ -677,6 +763,13 @@ class TaskRecord:
                 raise InvalidTaskDataError("matching tasks require matching progress")
             if self.summary is not None and not isinstance(self.summary, MatchingTaskSummary):
                 raise InvalidTaskDataError("matching tasks require a matching summary")
+        elif self.kind in (TaskKind.SYNC_PLAN, TaskKind.SYNC_APPLY):
+            if not isinstance(self.context, SyncTaskContext):
+                raise InvalidTaskDataError("sync tasks require a sync context")
+            if self.progress is not None and not isinstance(self.progress, SyncTaskProgress):
+                raise InvalidTaskDataError("sync tasks require sync progress")
+            if self.summary is not None and not isinstance(self.summary, SyncTaskSummary):
+                raise InvalidTaskDataError("sync tasks require sync summary")
         else:
             if not isinstance(self.context, TaskContext):
                 raise InvalidTaskDataError("device scans require a scan context")

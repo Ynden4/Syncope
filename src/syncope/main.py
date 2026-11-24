@@ -37,6 +37,7 @@ from syncope.application.errors import (
     TaskJournalError,
 )
 from syncope.application.matching.ports import MatchingOutcome
+from syncope.application.sync.service import plan_to_dict
 from syncope.bootstrap.runtime import open_runtime
 from syncope.config.errors import ConfigError
 from syncope.db.errors import DatabaseError
@@ -113,6 +114,14 @@ def build_parser() -> argparse.ArgumentParser:
     matching_run.add_argument("--remote-device", required=True, help="remote device id")
     matching_run.add_argument("--pair", help="restrict both sides to one directory pair")
     matching_run.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+
+    sync = subcommands.add_parser("sync", help="build a dry synchronization plan")
+    sync_commands = sync.add_subparsers(dest="subcommand", required=True)
+    sync_plan = sync_commands.add_parser("plan", help="observe two devices and print a dry plan")
+    sync_plan.add_argument("--left-device", required=True, help="first device id")
+    sync_plan.add_argument("--right-device", required=True, help="second device id")
+    sync_plan.add_argument("--slot", help="restrict the plan to one library slot")
+    sync_plan.add_argument("--json", action="store_true", help="write one JSON document to stdout")
 
     tasks = subcommands.add_parser("tasks", help="task history")
     task_commands = tasks.add_subparsers(dest="subcommand", required=True)
@@ -498,6 +507,28 @@ async def _tasks_list(args: argparse.Namespace) -> int:
     return render.EXIT_OK
 
 
+async def _sync_plan(args: argparse.Namespace) -> int:
+    async with open_runtime(config_path=args.config, execute=True) as runtime:
+        plan = await runtime.sync.plan(
+            DeviceId(args.left_device),
+            DeviceId(args.right_device),
+            slot=args.slot,
+        )
+    payload = plan_to_dict(plan)
+    if args.json:
+        print(render.dump_json(payload))
+    else:
+        print(
+            f"plan={plan.plan_id} topology={plan.topology.value} structure={plan.structure_mode.value} "
+            f"slot={plan.scope_slot or 'all'} actions={len(plan.actions)} conflicts={len(plan.conflicts)}"
+        )
+        for action in plan.actions:
+            print(f"{action.kind.value} {action.path.slot}/{action.path.path.value} -> {action.target.raw_path}")
+        for conflict in plan.conflicts:
+            print(f"conflict {conflict.path.slot}/{conflict.path.path.value} reason={conflict.reason}")
+    return render.EXIT_PARTIAL if plan.conflicts else render.EXIT_OK
+
+
 async def _tasks_show(args: argparse.Namespace) -> int:
     async with open_runtime(config_path=args.config, with_devices=False) as runtime:
         record = await runtime.manager.get(TaskId(args.task_id))
@@ -535,6 +566,7 @@ _HANDLERS = {
     ("playlists", "list"): _playlists_list,
     ("playlists", "show"): _playlists_show,
     ("matching", "run"): _matching_run,
+    ("sync", "plan"): _sync_plan,
     ("tasks", "list"): _tasks_list,
     ("tasks", "show"): _tasks_show,
     ("tasks", "journal"): _tasks_journal,

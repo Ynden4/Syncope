@@ -40,7 +40,10 @@ class TaskJournalRow(Base):
             "state IN ('pending', 'running', 'succeeded', 'failed', 'cancelled', 'interrupted')",
             name="state_valid",
         ),
-        CheckConstraint("kind IN ('device_scan', 'catalog_scan', 'playlist_scan', 'matching')", name="kind_valid"),
+        CheckConstraint(
+            "kind IN ('device_scan', 'catalog_scan', 'playlist_scan', 'matching', 'sync_plan', 'sync_apply')",
+            name="kind_valid",
+        ),
         CheckConstraint("version >= 1", name="version_positive"),
         Index("ix_task_journal_created_id", "created_at", "task_id"),
         Index("ix_task_journal_state", "state"),

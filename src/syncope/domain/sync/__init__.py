@@ -6,6 +6,7 @@ Domain errors are intentionally not re-exported; import them from
 
 from syncope.domain.sync.models import (
     FileStructureMode,
+    FrozenSyncPlan,
     SyncAction,
     SyncActionKind,
     SyncConflict,
@@ -15,6 +16,7 @@ from syncope.domain.sync.models import (
 
 __all__ = [
     "FileStructureMode",
+    "FrozenSyncPlan",
     "SyncAction",
     "SyncActionKind",
     "SyncConflict",

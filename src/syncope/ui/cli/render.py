@@ -20,6 +20,8 @@ from syncope.application.dto.tasks import (
     MatchingTaskSummary,
     PlaylistTaskProgress,
     PlaylistTaskSummary,
+    SyncTaskProgress,
+    SyncTaskSummary,
     TaskEvent,
     TaskProgress,
     TaskRecord,
@@ -284,6 +286,11 @@ def format_task_line(record: TaskRecord) -> str:
             f"updated={summary.updated} skipped={summary.skipped} "
             f"entries={summary.entries_resolved}/{summary.entries_resolved + summary.entries_skipped}"
         )
+    elif isinstance(summary, SyncTaskSummary):
+        counters = (
+            f"actions={summary.actions_total} completed={summary.completed} failed={summary.failed} "
+            f"uncertain={summary.uncertain} conflicts={summary.conflicts}"
+        )
     else:
         counters = (
             "-" if summary is None else f"files={summary.files} dirs={summary.directories} issues={summary.issues}"
@@ -315,6 +322,12 @@ def format_task(record: TaskRecord) -> str:
         elif isinstance(record.progress, CatalogTaskProgress):
             lines.append(
                 "progress: " + format_catalog_progress(record.task_id.value, record.progress).split("] ", 1)[-1]
+            )
+        elif isinstance(record.progress, SyncTaskProgress):
+            lines.append(
+                f"progress: actions={record.progress.actions_total} completed={record.progress.completed} "
+                f"failed={record.progress.failed} uncertain={record.progress.uncertain} "
+                f"conflicts={record.progress.conflicts}"
             )
         else:
             lines.append("progress: " + format_progress(record.task_id.value, record.progress).split("] ", 1)[-1])

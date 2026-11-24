@@ -21,6 +21,7 @@ from syncope.application.dto.tasks import (
     MATCHING_PAYLOAD_VERSION,
     PAYLOAD_VERSION,
     PLAYLIST_PAYLOAD_VERSION,
+    SYNC_PAYLOAD_VERSION,
     CatalogTaskContext,
     CatalogTaskProgress,
     CatalogTaskSummary,
@@ -31,6 +32,9 @@ from syncope.application.dto.tasks import (
     PlaylistTaskDiagnostic,
     PlaylistTaskProgress,
     PlaylistTaskSummary,
+    SyncTaskContext,
+    SyncTaskProgress,
+    SyncTaskSummary,
     TaskContext,
     TaskDiagnostic,
     TaskError,
@@ -99,7 +103,7 @@ def options_from_dict(data: dict[str, Any]) -> ScanOptions:
 
 
 def context_to_dict(
-    context: TaskContext | CatalogTaskContext | PlaylistTaskContext | MatchingTaskContext,
+    context: TaskContext | CatalogTaskContext | PlaylistTaskContext | MatchingTaskContext | SyncTaskContext,
 ) -> dict[str, Any]:
     """Request context: device, root mapping, options and config fingerprint."""
     if isinstance(context, MatchingTaskContext):
@@ -117,6 +121,22 @@ def context_to_dict(
             "active_rule_count": context.active_rule_count,
             "algorithm_version": context.algorithm_version,
             "scope": context.scope,
+        }
+    if isinstance(context, SyncTaskContext):
+        return {
+            "v": SYNC_PAYLOAD_VERSION,
+            "left_device_id": context.left_device_id.value,
+            "right_device_id": context.right_device_id.value,
+            "topology": context.topology,
+            "structure_mode": context.structure_mode,
+            "leader_device_id": None if context.leader_device_id is None else context.leader_device_id.value,
+            "pair_id": context.pair_id,
+            "slot": context.slot,
+            "plan_id": context.plan_id,
+            "source_fingerprint": context.source_fingerprint,
+            "target_fingerprint": context.target_fingerprint,
+            "config_fingerprint": context.config_fingerprint,
+            "algorithm_version": context.algorithm_version,
         }
     if isinstance(context, PlaylistTaskContext):
         return {
@@ -169,7 +189,7 @@ def context_from_dict(
     data: dict[str, Any],
     *,
     kind: TaskKind,
-) -> TaskContext | CatalogTaskContext | PlaylistTaskContext | MatchingTaskContext:
+) -> TaskContext | CatalogTaskContext | PlaylistTaskContext | MatchingTaskContext | SyncTaskContext:
     """Rebuild the stored request context using the task kind and payload version."""
     version = data.get("v")
     if kind is TaskKind.MATCHING:
@@ -202,6 +222,28 @@ def context_from_dict(
             active_rule_count=data["active_rule_count"],
             algorithm_version=data["algorithm_version"],
             scope=data["scope"],
+        )
+    if kind in (TaskKind.SYNC_PLAN, TaskKind.SYNC_APPLY):
+        required = {
+            "left_device_id", "right_device_id", "topology", "structure_mode", "leader_device_id",
+            "pair_id", "slot", "plan_id", "source_fingerprint", "target_fingerprint",
+            "config_fingerprint", "algorithm_version",
+        }
+        if version != SYNC_PAYLOAD_VERSION or not required <= data.keys():
+            raise InvalidTaskDataError(f"unsupported sync task payload version: {version!r}")
+        return SyncTaskContext(
+            left_device_id=DeviceId(data["left_device_id"]),
+            right_device_id=DeviceId(data["right_device_id"]),
+            topology=data["topology"],
+            structure_mode=data["structure_mode"],
+            leader_device_id=None if data["leader_device_id"] is None else DeviceId(data["leader_device_id"]),
+            pair_id=data["pair_id"],
+            slot=data["slot"],
+            plan_id=data["plan_id"],
+            source_fingerprint=data["source_fingerprint"],
+            target_fingerprint=data["target_fingerprint"],
+            config_fingerprint=data["config_fingerprint"],
+            algorithm_version=data["algorithm_version"],
         )
     if kind is TaskKind.PLAYLIST_SCAN:
         if version != PLAYLIST_PAYLOAD_VERSION or "extensions" not in data:
@@ -260,7 +302,7 @@ def context_from_dict(
 
 
 def progress_to_dict(
-    progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress,
+    progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress,
 ) -> dict[str, Any]:
     """Monotonic counters and the last observed path."""
     if isinstance(progress, MatchingTaskProgress):
@@ -274,6 +316,15 @@ def progress_to_dict(
             "rejected": progress.rejected,
             "unmatched_local": progress.unmatched_local,
             "unmatched_remote": progress.unmatched_remote,
+        }
+    if isinstance(progress, SyncTaskProgress):
+        return {
+            "v": SYNC_PAYLOAD_VERSION,
+            "actions_total": progress.actions_total,
+            "completed": progress.completed,
+            "failed": progress.failed,
+            "uncertain": progress.uncertain,
+            "conflicts": progress.conflicts,
         }
     if isinstance(progress, PlaylistTaskProgress):
         return {
@@ -315,7 +366,7 @@ def progress_from_dict(
     data: dict[str, Any],
     *,
     kind: TaskKind,
-) -> TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress:
+) -> TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress:
     """Rebuild a progress payload using the task kind and payload version."""
     version = data.get("v")
     if kind is TaskKind.MATCHING:
@@ -340,6 +391,16 @@ def progress_from_dict(
             rejected=data["rejected"],
             unmatched_local=data["unmatched_local"],
             unmatched_remote=data["unmatched_remote"],
+        )
+    if kind in (TaskKind.SYNC_PLAN, TaskKind.SYNC_APPLY):
+        if version != SYNC_PAYLOAD_VERSION:
+            raise InvalidTaskDataError(f"unsupported sync task payload version: {version!r}")
+        return SyncTaskProgress(
+            actions_total=data["actions_total"],
+            completed=data["completed"],
+            failed=data["failed"],
+            uncertain=data["uncertain"],
+            conflicts=data["conflicts"],
         )
     if kind is TaskKind.PLAYLIST_SCAN:
         if version != PLAYLIST_PAYLOAD_VERSION or "candidates" not in data:
@@ -382,7 +443,7 @@ def progress_from_dict(
 
 
 def summary_to_dict(
-    summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary,
+    summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary | SyncTaskSummary,
 ) -> dict[str, Any]:
     """Final counters with bounded diagnostics."""
     if isinstance(summary, MatchingTaskSummary):
@@ -402,6 +463,19 @@ def summary_to_dict(
             "diagnostics": [
                 {"path": item.path, "kind": item.kind, "message": item.message} for item in summary.diagnostics
             ],
+        }
+    if isinstance(summary, SyncTaskSummary):
+        return {
+            "v": SYNC_PAYLOAD_VERSION,
+            "actions_total": summary.actions_total,
+            "completed": summary.completed,
+            "failed": summary.failed,
+            "uncertain": summary.uncertain,
+            "conflicts": summary.conflicts,
+            "complete": summary.complete,
+            "duration_seconds": summary.duration_seconds,
+            "dropped_diagnostics": summary.dropped_diagnostics,
+            "diagnostics": [{"path": item.path, "kind": item.kind, "message": item.message} for item in summary.diagnostics],
         }
     if isinstance(summary, PlaylistTaskSummary):
         return {
@@ -464,7 +538,7 @@ def summary_from_dict(
     data: dict[str, Any],
     *,
     kind: TaskKind,
-) -> TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary:
+) -> TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary | SyncTaskSummary:
     """Rebuild a summary payload using the task kind and payload version."""
     version = data.get("v")
     if kind is TaskKind.MATCHING:
@@ -496,6 +570,23 @@ def summary_from_dict(
             complete=data["complete"],
             duration_seconds=data["duration_seconds"],
             dropped_diagnostics=data["dropped_diagnostics"],
+            diagnostics=tuple(
+                TaskDiagnostic(path=item["path"], kind=item["kind"], message=item["message"])
+                for item in data["diagnostics"]
+            ),
+        )
+    if kind in (TaskKind.SYNC_PLAN, TaskKind.SYNC_APPLY):
+        if version != SYNC_PAYLOAD_VERSION:
+            raise InvalidTaskDataError(f"unsupported sync task payload version: {version!r}")
+        return SyncTaskSummary(
+            actions_total=data["actions_total"],
+            completed=data["completed"],
+            failed=data["failed"],
+            uncertain=data["uncertain"],
+            conflicts=data["conflicts"],
+            complete=data["complete"],
+            duration_seconds=data["duration_seconds"],
+            dropped_diagnostics=data.get("dropped_diagnostics", 0),
             diagnostics=tuple(
                 TaskDiagnostic(path=item["path"], kind=item["kind"], message=item["message"])
                 for item in data["diagnostics"]
