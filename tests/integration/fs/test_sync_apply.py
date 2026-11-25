@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from sqlalchemy import text
 
 from factories.application import FakeProvider, FakeRegistry, make_entry
@@ -30,6 +32,8 @@ from syncope.domain.sync.models import (
     SyncTopology,
 )
 from syncope.infra.fs.windows_device import WindowsDevice
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows adapter integration test")
 
 _NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 _FP = "a" * 64

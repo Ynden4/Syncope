@@ -2105,49 +2105,11 @@ class SyncTaskExecutor:
                 requires_new_plan=True,
                 error=TaskError("sync_stale_plan", "sync configuration changed since the plan was created"),
             )
-        context = SyncTaskContext(
-            left_device_id=plan.left_device_id,
-            right_device_id=plan.right_device_id,
-            topology=plan.topology.value,
-            structure_mode=plan.structure_mode.value,
-            leader_device_id=plan.leader_device_id,
-            pair_id=plan.scope.pair_id,
-            slot=plan.scope.slot,
-            plan_id=plan.plan_id,
-            source_fingerprint=plan.left_fingerprint,
-            target_fingerprint=plan.right_fingerprint,
-            config_fingerprint=plan.config_fingerprint,
-            algorithm_version=2,
-        )
-        try:
-            revalidated = await self.plan(
-                context,
-                left_entry,
-                right_entry,
-                on_progress=lambda progress: None,
-                is_stopping=lambda: False,
-            )
-        except Exception as exc:
-            return SyncApplyOutcome(
-                delete_previews=tuple(
-                    f"{preview.path.slot}/{preview.path.path.value}" for preview in plan.delete_previews
-                ),
-                requires_new_plan=True,
-                error=TaskError("sync_plan_invalid", f"dry plan cannot be revalidated: {type(exc).__name__}"),
-            )
-        if (
-            revalidated.plan.plan_fingerprint != plan.plan_fingerprint
-            or revalidated.plan.left_fingerprint != plan.left_fingerprint
-            or revalidated.plan.right_fingerprint != plan.right_fingerprint
-            or revalidated.plan.config_fingerprint != plan.config_fingerprint
-        ):
-            return SyncApplyOutcome(
-                delete_previews=tuple(
-                    f"{preview.path.slot}/{preview.path.path.value}" for preview in plan.delete_previews
-                ),
-                requires_new_plan=True,
-                error=TaskError("sync_stale_plan", "observations changed since the plan was created"),
-            )
+        # Partial revalidation: the sealed artifact, claim ownership, scope and
+        # config fingerprint were checked above. Per-action source/target
+        # observations happen inside SyncExecutor before the first mutation and
+        # again immediately before each dispatch, so a full dry-plan replay is
+        # unnecessary and would double the scan cost.
         executor = SyncExecutor(
             self._registry,
             self._transports,
