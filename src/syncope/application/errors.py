@@ -65,3 +65,21 @@ class ExecutorBusyError(ApplicationError):
 
 class ExecutorStateError(ApplicationError):
     """Raised when an executor operation is used in the wrong lifecycle state."""
+
+
+class SyncPlanNotFoundError(TaskNotFoundError):
+    """Raised when a sealed sync plan id is not present in the ledger."""
+
+
+class SyncPlanConsumedError(ApplicationError):
+    """Raised when a plan already has a claimed apply task."""
+
+    code = "sync_plan_consumed"
+
+
+class SyncPlanStorageError(ApplicationError):
+    """Raised when a stored plan artifact is corrupt or no longer usable."""
+
+
+class SyncStepTransitionError(ApplicationError):
+    """Raised when a conditional step transition no longer matches the ledger."""

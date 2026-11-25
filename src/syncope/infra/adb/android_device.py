@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
-from syncope.domain.devices.models import Device, DeviceId, DeviceKind, device_path
+from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, device_path
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition, ScanProgressCallback, ScanResult
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation
@@ -18,7 +18,7 @@ from syncope.domain.snapshots.models import (
     SnapshotScopeKind,
     TrackSnapshot,
 )
-from syncope.infra.adb import _operations
+from syncope.infra.adb import _flat_evidence, _operations
 from syncope.infra.adb._capabilities import CapabilityProbe
 from syncope.infra.adb._client import AdbGateway, AsyncAdbGateway
 from syncope.infra.adb._paths import (
@@ -248,6 +248,25 @@ class AndroidDevice(BaseDevice):
                 self._local,
             )
 
+    async def link(
+        self,
+        source: DeviceLocation,
+        target: DeviceLocation,
+        expected: FilePrecondition,
+    ) -> None:
+        """Create a verified hard link between two configured Android paths."""
+        self._ensure_open()
+        async with self._coordination:
+            await _operations.link(
+                self._gateway,
+                self.device,
+                self._path_map,
+                source,
+                target,
+                expected,
+                self._probe,
+            )
+
     async def remove(self, location: DeviceLocation, *, expected: FilePrecondition) -> None:
         """Delete a regular file if it still matches the observed target state."""
         self._ensure_open()
@@ -349,6 +368,18 @@ class AndroidDevice(BaseDevice):
                 complete=not outcome.issues,
             )
             return SnapshotResult(snapshot=snapshot, issues=outcome.issues)
+
+    async def take_flat_proof(self, roots: tuple[DeviceRoot, ...]) -> SnapshotResult:
+        """Prove one flat basename space with bounded recursive listings."""
+        self._ensure_open()
+        async with self._coordination:
+            await self._probe.base()
+            return await _flat_evidence.take_flat_proof(
+                self._gateway,
+                self.device,
+                self._path_map,
+                roots,
+            )
 
     def _snapshot_entry(self, fact: FileFact) -> TrackSnapshot:
         """Build one snapshot entry from an observed file fact."""

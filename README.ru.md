@@ -4,9 +4,9 @@
 
 Локальный асинхронный сервис для каталогизации, интеллектуальной дедупликации и кроссплатформенной синхронизации музыкальной медиатеки между ПК (Windows) и Android-устройством (через ADB), а также управления плейлистами.
 
-> **Статус:** ранняя стадия разработки. Реализованы: доменный слой, архитектурная документация, инструменты, Windows- и Android ADB-транспорты, персистентность и конфигурация, read-only сканирование устройств, приём музыкального каталога, приём плейлистов и долговечный журнал задач. Матчинг, синхронизация, удаление, Telegram UI и плагины загрузок ещё не реализованы.
+> **Статус:** ранняя стадия разработки. Реализованы: доменный слой, архитектурная документация, инструменты, Windows- и Android ADB-транспорты, персистентность и конфигурация, read-only сканирование устройств, приём музыкального каталога, приём плейлистов, matching, долговечный журнал задач, а также sealed create-only синхронизация (`sync plan`/`apply`/`inspect`) с inspectable step ledger. Удаление, Telegram UI и плагины загрузок ещё не реализованы.
 >
-> **Полнота Android:** сканирование библиотеки намеренно консервативно. Кадр sync `DONE` не доказывает успешный `opendir`/`readdir`, поэтому LIBRARY-снапшоты Android остаются частичными и не могут служить основанием для автоматического destructive reconciliation. Поддерживаемый профиль требует одновременно `stat_v2` и `ls_v2`; это безопасный partial transport, а не подтверждённо-полный.
+> **Полнота Android:** сканирование библиотеки намеренно консервативно. Кадр sync `DONE` не доказывает успешный `opendir`/`readdir`, поэтому LIBRARY-снапшоты Android остаются частичными и не могут служить основанием для автоматического destructive reconciliation. Для `preserve_tree` отсутствие проверяется точечным `stat` по всем выбранным roots; для `flat` используется bounded recursive proof с `find -print0`, `stat_v2` и проверкой идентичности каталогов. Любая ошибка, тайм-аут или symlink дают явный issue/conflict, а не absence.
 
 ## Ключевые идеи
 
@@ -69,10 +69,16 @@ uv run python -m syncope.main catalog scan pc
 uv run python -m syncope.main catalog list --limit 50
 uv run python -m syncope.main playlists scan pc
 uv run python -m syncope.main playlists list --limit 50
+uv run python -m syncope.main matching run --local-device pc --remote-device phone
+uv run python -m syncope.main sync plan --left-device pc --right-device phone --slot music
+uv run python -m syncope.main sync apply --plan-id <32 hex> --json
+uv run python -m syncope.main sync inspect --plan-id <32 hex> --json
 uv run python -m syncope.main tasks list
 ```
 
 `scan DEVICE` снимает read-only снапшот устройства. `catalog scan DEVICE` читает метаданные, хеширует подходящее аудио и сохраняет треки. `playlists scan DEVICE` импортирует `.m3u8` из настроенных корней и сопоставляет записи только с уже существующими треками каталога: сначала выполните `catalog scan`; отсутствующие треки попадают в диагностику и никогда не создаются импортом плейлистов. Android-записи с `/sdcard`, `/storage/self/primary` или `/mnt/sdcard` перед сопоставлением приводятся к тому варианту storage-пути, который используют настроенные корни. Read-команды не захватывают транспорт и executor lock. Добавьте `--json` для UTF-8 JSON. Коды выхода: `0` успех, `2` неверный ввод или неизвестный id, `3` частичный скан, `4` сбой транспорта/БД/журнала, `5` executor занят, `130` отменено.
+
+`sync plan` создаёт durable задачу `sync_plan`, наблюдает обе стороны и сохраняет sealed JSON-план в `sync_plans`; `plan_id` выделяется до I/O. `--slot` и `--pair` взаимоисключающие: `--pair` берёт ровно два физических root одного pair, без остальных зеркал слота. `sync apply` принимает только `plan_id` (позиционно или через `--plan-id`), перед первой записью заново проверяет sealed plan, конфигурацию, source facts и отсутствие target, затем выполняет только COPY через ledger `pending -> running -> done|failed|uncertain`; удаления не выполняются, а `delete_previews` печатаются как `would delete ... (not executed)`. `sync inspect` читает `sync_plans`/`sync_steps` без устройств и транспортов. Повторный apply того же плана — ошибка `sync_plan_consumed`.
 
 ## Подключение Android
 

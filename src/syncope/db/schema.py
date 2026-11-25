@@ -37,7 +37,15 @@ async def verify_schema(database: Database) -> None:
     async with database.engine.connect() as connection:
         rows = await connection.execute(text("SELECT name FROM sqlite_master WHERE type = 'table'"))
         tables = {row[0] for row in rows}
-        required = {"alembic_version", "task_journal", "task_journal_events", "tracks", "playlists"}
+        required = {
+            "alembic_version",
+            "task_journal",
+            "task_journal_events",
+            "tracks",
+            "playlists",
+            "sync_plans",
+            "sync_steps",
+        }
         if not required <= tables:
             raise SchemaMismatchError(
                 "the database is missing required schema tables; run `alembic upgrade head` before starting Syncope"

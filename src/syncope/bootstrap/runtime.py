@@ -1,8 +1,8 @@
 """Composition root and lifecycle for the CLI (ADR-0026).
 
-Order: load frozen config/options → logging → Database + schema check → for
-execution only: OS lock + recovery → registry/factories/manager → command →
-shutdown workers → release the lock → close Database and logging.
+Order: load frozen config/options -> logging -> Database + schema check -> for
+execution only: OS lock + recovery -> registry/factories/manager -> command ->
+shutdown workers -> release the lock -> close Database and logging.
 
 Read-only commands never acquire the executor lock and never run recovery, so
 they can observe a live task owned by another process.
@@ -10,7 +10,6 @@ they can observe a live task owned by another process.
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -34,7 +33,7 @@ from syncope.application.playlists.ports import (
     PlaylistUnitOfWorkFactory,
 )
 from syncope.application.playlists.service import PlaylistService
-from syncope.application.sync.service import SyncPlanner, SyncService
+from syncope.application.sync.service import SyncTaskExecutor
 from syncope.application.tasks.manager import TaskManager
 from syncope.bootstrap.registry import YamlDeviceRegistry
 from syncope.bootstrap.transports import ConfigTransportProvider
@@ -91,7 +90,7 @@ class CliRuntime:
     music_catalog: CatalogService
     playlists: PlaylistService
     matching: MatchingService
-    sync: SyncService
+    sync: SyncTaskExecutor | None
     database: Database
     base_dir: Path
     config_path: Path
@@ -204,19 +203,21 @@ async def open_runtime(
         matching = MatchingService(database.unit_of_work, runtime_config.matching, pairs)
         topology = sync_topology(runtime_config)
         leader = None if topology.value == "bidirectional" else DeviceId(runtime_config.devices.master)
-        config_fingerprint = hashlib.sha256(runtime_config.model_dump_json().encode("utf-8")).hexdigest()
-        sync = SyncService(
-            registry,
-            provider,
-            SyncPlanner(
+        sync: SyncTaskExecutor | None = None
+        if pairs is not None:
+            sync = SyncTaskExecutor(
+                registry,
+                provider,
+                pairs,
+                database.unit_of_work,
                 topology=topology,
                 structure_mode=runtime_config.file_structure.mode,
                 leader_device_id=leader,
                 conflict_policy=runtime_config.devices.conflict_policy,
-                config_fingerprint=config_fingerprint,
-                audio_extensions=tuple(extension.value for extension in runtime_config.library.audio_extensions),
-            ),
-        )
+                audio_extensions=frozenset(extension.value for extension in runtime_config.library.audio_extensions),
+                temp_root=runtime_paths_config.tmp,
+                max_cache_bytes=catalog_options.hashing.max_cache_bytes,
+            )
         manager = TaskManager(
             database.unit_of_work,
             registry,
@@ -224,6 +225,7 @@ async def open_runtime(
             catalog=music_catalog,
             playlists=playlists,
             matching=matching,
+            sync=sync,
         )
         if execute:
             lock_path = lock_path_for_url(db_options.url)

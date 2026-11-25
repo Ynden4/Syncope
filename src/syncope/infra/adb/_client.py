@@ -134,6 +134,15 @@ class AdbGateway(Protocol):
     async def send(self, path: str, chunks: AsyncIterable[bytes], *, mode: int, mtime: int) -> None:
         """Stream bytes to a remote path with an explicit timestamp."""
 
+    async def shell_bounded(
+        self,
+        command: str,
+        *,
+        timeout: float,
+        max_bytes: int,
+    ) -> ShellResult:
+        """Run one bounded shell command and parse its exit status."""
+
     async def shell(
         self,
         command: str,
@@ -555,6 +564,65 @@ class AsyncAdbGateway:
                 message = await self._read_fail(connection)
                 raise _remote_failure(message, path)
             raise AdbProtocolError(f"unexpected sync SEND acknowledgement: {tag!r}")
+
+    async def shell_bounded(
+        self,
+        command: str,
+        *,
+        timeout: float,
+        max_bytes: int,
+    ) -> ShellResult:
+        """Run a shell command and read its output with strict bounds.
+
+        The same status postfix as :meth:`shell` is used. Output is read in
+        bounded chunks until EOF; overflow, a missing status marker or a
+        malformed status is a protocol error. A partial result is never
+        returned as evidence.
+        """
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise AdbConfigurationError("bounded shell timeout must be positive")
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise AdbConfigurationError("bounded shell byte limit must be a positive integer")
+        script = f"{command}; printf '\\036SYNCOPE_STATUS:%s' \"$?\""
+        async with self._session("shell:" + script) as connection:
+            connection.settimeout(float(timeout))
+            chunks: list[bytes] = []
+            total = 0
+            try:
+                async with asyncio.timeout(timeout):
+                    while True:
+                        try:
+                            chunk = await connection.read(64 * 1024)
+                        except asyncio.IncompleteReadError as error:
+                            chunk = error.partial
+                            if chunk:
+                                total += len(chunk)
+                                if total > max_bytes:
+                                    raise AdbProtocolError("bounded shell output exceeds its byte limit") from error
+                                chunks.append(chunk)
+                            break
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise AdbProtocolError("bounded shell output exceeds its byte limit")
+                        chunks.append(chunk)
+            except TimeoutError as error:
+                raise AdbTimeoutError("bounded shell command exceeded its time budget") from error
+            except AdbTimeout as error:
+                raise AdbTimeoutError("timed out reading bounded shell output") from error
+            except OSError as error:
+                raise AdbTransportError(f"ADB bounded shell read failed: {error}") from error
+        raw = b"".join(chunks)
+        index = raw.rfind(_STATUS_MARKER)
+        if index < 0:
+            raise AdbProtocolError("bounded shell command did not return an exit status")
+        status_text = raw[index + len(_STATUS_MARKER) :]
+        try:
+            status = int(status_text)
+        except ValueError as error:
+            raise AdbProtocolError(f"malformed bounded shell exit status: {status_text!r}") from error
+        return ShellResult(output=raw[:index], status=status)
 
     async def shell(
         self,

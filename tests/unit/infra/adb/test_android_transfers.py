@@ -386,3 +386,15 @@ def test_cancelled_staging_creation_removes_its_own_directory() -> None:
         asyncio.run(_create_staging_directory(gateway, PurePosixPath(PHYSICAL)))
 
     assert not any(".syncope-" in path for path in gateway.nodes)
+
+
+def test_hardlink_uses_exact_target_semantics() -> None:
+    from syncope.infra.adb._shell import hardlink
+
+    async def scenario() -> None:
+        gateway = make_gateway()
+        await hardlink(gateway, "/sdcard/a", "/sdcard/b")
+        assert gateway.shell_calls
+        assert "ln -T" in gateway.shell_calls[-1]
+
+    asyncio.run(scenario())

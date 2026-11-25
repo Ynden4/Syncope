@@ -383,6 +383,22 @@ async def _publish_push(
         combined = linked.output.decode("utf-8", "replace").casefold()
         if "file exists" in combined or "already exists" in combined:
             raise AdbAlreadyExistsError(f"target already exists: {target}")
+        unsupported = any(
+            marker in combined
+            for marker in (
+                "cross-device link",
+                "not supported",
+                "operation not permitted",
+                "invalid cross-device",
+            )
+        )
+        if not unsupported:
+            raise AdbUncertainMutationError(
+                f"hard-link publication failed ambiguously: {target}",
+                operation="push",
+                path=str(target),
+                stage="hardlink-publish",
+            )
         if not capabilities.exclusive_ok:
             raise AdbIOError(f"hard-link publication failed: {combined.strip() or 'unknown error'}")
     if not capabilities.exclusive_ok:
@@ -553,5 +569,77 @@ async def remove(
             f"deleted file is still present: {configured}",
             operation="remove",
             path=str(physical),
+            stage="verify",
+        )
+
+
+async def link(
+    gateway: AdbGateway,
+    device: Device,
+    path_map: AndroidPathMap,
+    source: DeviceLocation,
+    target: DeviceLocation,
+    expected: FilePrecondition,
+    probe: CapabilityProbe,
+) -> None:
+    """Create a hard link between two configured Android locations.
+
+    Both sides are validated against the same configured roots. The source is
+    re-checked against its observation and the target must be absent. A failed
+    link after the shell request was sent is an uncertain mutation; an
+    unsupported filesystem is a typed capability error.
+    """
+    if source.device_id != device.device_id or target.device_id != device.device_id:
+        raise AdbConfigurationError("hard-link endpoints must belong to the selected device")
+    if source == target:
+        raise AdbConfigurationError("hard-link source and target must differ")
+    configured_source, source_root, physical_source = await _resolve(gateway, device, path_map, source, probe)
+    configured_target, target_root, physical_target = await _resolve(gateway, device, path_map, target, probe)
+    if source_root != target_root:
+        raise AdbUnsafePathError("hard-link endpoints must share one configured root")
+    await probe.require_tool("ln")
+    observed = await _regular_leaf(gateway, source_root, physical_source)
+    _check_remote_precondition(observed, expected, str(configured_source))
+    await ensure_parent_chain(gateway, target_root, physical_target, create=False)
+    if await gateway.stat(str(physical_target)) is not None:
+        raise AdbAlreadyExistsError(f"target already exists: {configured_target}")
+    capabilities = await probe.mutation(physical_target.parent)
+    if not capabilities.hardlink_ok:
+        raise AdbUnsupportedCapabilityError("target filesystem does not support hard links")
+    try:
+        result = await hardlink(gateway, str(physical_source), str(physical_target))
+    except asyncio.CancelledError:
+        raise AdbUncertainMutationError(
+            f"hard-link was cancelled after the request was sent: {configured_target}",
+            operation="link",
+            path=str(physical_target),
+            stage="link",
+        ) from None
+    except AdbTransportError as error:
+        raise AdbUncertainMutationError(
+            f"hard-link transport failed after the request was sent: {configured_target}",
+            operation="link",
+            path=str(physical_target),
+            stage="link",
+        ) from error
+    if result.status != 0:
+        output = result.output.decode("utf-8", "replace").casefold()
+        if "file exists" in output or "already exists" in output:
+            raise AdbAlreadyExistsError(f"target already exists: {configured_target}")
+        raise AdbUnsupportedCapabilityError(
+            f"hard-link is not supported for {configured_target}: {output.strip() or 'unknown error'}"
+        )
+    final = await gateway.stat(str(physical_target))
+    if (
+        final is None
+        or not final.is_regular
+        or final.size != observed.size
+        or final.mtime != observed.mtime
+        or (final.dev, final.ino) != (observed.dev, observed.ino)
+    ):
+        raise AdbUncertainMutationError(
+            f"hard-link could not be verified: {configured_target}",
+            operation="link",
+            path=str(physical_target),
             stage="verify",
         )

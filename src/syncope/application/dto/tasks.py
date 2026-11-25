@@ -570,8 +570,8 @@ class SyncTaskContext:
     pair_id: str | None
     slot: str | None
     plan_id: str
-    source_fingerprint: str
-    target_fingerprint: str
+    source_fingerprint: str | None
+    target_fingerprint: str | None
     config_fingerprint: str
     algorithm_version: int = 1
 
@@ -582,12 +582,18 @@ class SyncTaskContext:
             ("topology", self.topology),
             ("structure_mode", self.structure_mode),
             ("plan_id", self.plan_id),
-            ("source_fingerprint", self.source_fingerprint),
-            ("target_fingerprint", self.target_fingerprint),
             ("config_fingerprint", self.config_fingerprint),
         ):
             if not isinstance(value, str) or not value.strip():
                 raise InvalidTaskDataError(f"sync {name} must be non-empty")
+        if self.source_fingerprint is not None and (
+            not isinstance(self.source_fingerprint, str) or not self.source_fingerprint.strip()
+        ):
+            raise InvalidTaskDataError("sync source_fingerprint must be a non-empty string or None")
+        if self.target_fingerprint is not None and (
+            not isinstance(self.target_fingerprint, str) or not self.target_fingerprint.strip()
+        ):
+            raise InvalidTaskDataError("sync target_fingerprint must be a non-empty string or None")
         if type(self.algorithm_version) is not int or self.algorithm_version < 1:
             raise InvalidTaskDataError("sync algorithm version must be positive")
 
@@ -609,6 +615,16 @@ class SyncTaskProgress:
         if self.completed + self.failed + self.uncertain > self.actions_total:
             raise InvalidTaskDataError("sync action counters exceed total")
 
+    def merged(self, other: SyncTaskProgress) -> SyncTaskProgress:
+        """Monotonic merge; counters never move backwards between snapshots."""
+        return SyncTaskProgress(
+            actions_total=max(self.actions_total, other.actions_total),
+            completed=max(self.completed, other.completed),
+            failed=max(self.failed, other.failed),
+            uncertain=max(self.uncertain, other.uncertain),
+            conflicts=max(self.conflicts, other.conflicts),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class SyncTaskSummary:
@@ -623,9 +639,15 @@ class SyncTaskSummary:
     duration_seconds: float
     diagnostics: tuple[TaskDiagnostic, ...] = ()
     dropped_diagnostics: int = 0
+    plan_id: str | None = None
+    plan_fingerprint: str | None = None
+    delete_previews: tuple[str, ...] = ()
+    blocked: bool = False
+    requires_new_plan: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
+        object.__setattr__(self, "delete_previews", tuple(self.delete_previews))
         values = (self.actions_total, self.completed, self.failed, self.uncertain, self.conflicts)
         if any(type(value) is not int or value < 0 for value in values):
             raise InvalidTaskDataError("sync summary counters must be non-negative integers")
@@ -635,6 +657,13 @@ class SyncTaskSummary:
             raise InvalidTaskDataError("sync summary completeness and duration are invalid")
         if type(self.dropped_diagnostics) is not int or self.dropped_diagnostics < 0:
             raise InvalidTaskDataError("sync dropped diagnostics must be non-negative")
+        for name, value in (("plan_id", self.plan_id), ("plan_fingerprint", self.plan_fingerprint)):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise InvalidTaskDataError(f"sync summary {name} must be a non-empty string or None")
+        if any(not isinstance(item, str) or not item for item in self.delete_previews):
+            raise InvalidTaskDataError("sync delete previews must be non-empty strings")
+        if not isinstance(self.blocked, bool) or not isinstance(self.requires_new_plan, bool):
+            raise InvalidTaskDataError("sync summary flags must be booleans")
 
 
 @dataclass(frozen=True, slots=True)
@@ -732,8 +761,12 @@ class TaskRecord:
     context: TaskContext | CatalogTaskContext | PlaylistTaskContext | MatchingTaskContext | SyncTaskContext
     started_at: datetime | None = None
     finished_at: datetime | None = None
-    progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress | None = None
-    summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary | SyncTaskSummary | None = None
+    progress: (
+        TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress | None
+    ) = None
+    summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary | SyncTaskSummary | None = (
+        None
+    )
     error: TaskError | None = None
     payload_version: int = PAYLOAD_VERSION
 
@@ -770,6 +803,10 @@ class TaskRecord:
                 raise InvalidTaskDataError("sync tasks require sync progress")
             if self.summary is not None and not isinstance(self.summary, SyncTaskSummary):
                 raise InvalidTaskDataError("sync tasks require sync summary")
+            if self.kind is TaskKind.SYNC_APPLY and (
+                self.context.source_fingerprint is None or self.context.target_fingerprint is None
+            ):
+                raise InvalidTaskDataError("sync apply tasks require both sealed side fingerprints")
         else:
             if not isinstance(self.context, TaskContext):
                 raise InvalidTaskDataError("device scans require a scan context")
@@ -800,7 +837,7 @@ class TaskRecord:
     def succeed(
         self,
         now: datetime,
-        summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary,
+        summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary | SyncTaskSummary,
     ) -> TaskRecord:
         """`running -> succeeded` with the final summary."""
         return self._next(TaskState.SUCCEEDED, now, finished_at=now, summary=summary)

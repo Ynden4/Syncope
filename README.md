@@ -4,7 +4,7 @@
 
 Local async service for cataloging, intelligent deduplication and cross-platform synchronization of a music library between a Windows PC and an Android device (via ADB), with playlist management.
 
-> **Status:** early development. Implemented: the domain layer, architecture documentation, tooling, the Windows filesystem and Android ADB transports, persistence and configuration, read-only device scans, music catalog ingestion, playlist ingestion and the durable task journal. Matching, synchronization, deletion, the Telegram UI and download plugins are not implemented yet.
+> **Status:** early development. Implemented: the domain layer, architecture documentation, tooling, the Windows filesystem and Android ADB transports, persistence and configuration, read-only device scans, music catalog ingestion, playlist ingestion, matching, the durable task journal, and sealed create-only synchronization planning/apply with an inspectable step ledger. Deletion, the Telegram UI and download plugins are not implemented yet.
 >
 > **Android completeness:** library scans are deliberately conservative. A sync `DONE` frame does not prove a successful `opendir`/`readdir`, so Android library snapshots stay partial and cannot justify automatic destructive reconciliation. Supported profiles require both `stat_v2` and `ls_v2`; the transport is a safe partial transport, not a confirmed-complete one.
 
@@ -69,8 +69,14 @@ uv run python -m syncope.main catalog scan pc
 uv run python -m syncope.main catalog list --limit 50
 uv run python -m syncope.main playlists scan pc
 uv run python -m syncope.main playlists list --limit 50
+uv run python -m syncope.main matching run --local-device pc --remote-device phone
+uv run python -m syncope.main sync plan --left-device pc --right-device phone --slot music
+uv run python -m syncope.main sync apply --plan-id <32 hex> --json
+uv run python -m syncope.main sync inspect --plan-id <32 hex> --json
 uv run python -m syncope.main tasks list
 ```
+
+Synchronization is fail-stop and create-only: `sync plan` stores a sealed plan, `sync apply` accepts only its `plan_id`, never a plan file, and performs COPY actions through the durable `sync_steps` ledger. Deletion candidates are reported as `delete_previews` and are never executed in this slice. `sync inspect` reads the stored plan and step ledger without devices or transports.
 
 `scan DEVICE` takes the read-only device snapshot. `catalog scan DEVICE` parses metadata, hashes eligible audio and stores tracks. `playlists scan DEVICE` imports `.m3u8` files from the configured roots and resolves entries only against tracks already in the catalog: run `catalog scan` first; missing tracks are reported as diagnostics and are never created by playlist import. Android playlist entries written with `/sdcard`, `/storage/self/primary` or `/mnt/sdcard` are normalized to the storage path used by the configured roots before matching. Read commands do not acquire a transport or the executor lock. Add `--json` for UTF-8 JSON output. Exit codes: `0` success, `2` invalid input or unknown id, `3` partial scan, `4` transport/database/journal failure, `5` executor busy, `130` cancelled.
 

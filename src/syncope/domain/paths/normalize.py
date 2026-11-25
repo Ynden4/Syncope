@@ -88,3 +88,34 @@ def to_target(canonical: CanonicalPath, device: Device) -> DeviceLocation | None
     if root.slot != canonical.slot:
         return None
     return _join(canonical, device, root)
+
+
+def location_in_root(path: CanonicalPath, device: Device, root: DeviceRoot) -> DeviceLocation:
+    """Join a canonical file path under one exact configured root.
+
+    The root must belong to the device and to the path's slot. A file action may
+    not target a library root, an excluded subtree or a path that the longest
+    root resolution would hand to a different root: such a location would not
+    round-trip to the same canonical identity and therefore cannot be used for a
+    copy target or an absence proof.
+    """
+    if not isinstance(path, CanonicalPath) or not isinstance(root, DeviceRoot):
+        raise InvalidPathError("a canonical path and a device root are required")
+    if root not in device.roots:
+        raise InvalidPathError(f"root {root.raw!r} is not configured on device {device.device_id.value!r}")
+    if root.slot != path.slot:
+        raise InvalidPathError(f"root {root.raw!r} belongs to slot {root.slot!r}, not {path.slot!r}")
+    if not path.path.value.parts:
+        raise InvalidPathError("a file action cannot target a library root")
+    location = _join(path, device, root)
+    raw = _pure(device.kind, location.raw_path)
+    for excluded in device.excluded:
+        if raw.is_relative_to(_pure(device.kind, excluded.raw)):
+            raise InvalidPathError(f"path is inside an excluded subtree: {location.raw_path!r}")
+    owner = _matching_root(device, raw)
+    if owner != root:
+        owner_raw = owner.raw if owner is not None else "<none>"
+        raise InvalidPathError(
+            f"joined path is owned by nested root {owner_raw!r} instead of {root.raw!r}: {location.raw_path!r}"
+        )
+    return location

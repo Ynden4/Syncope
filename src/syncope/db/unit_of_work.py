@@ -13,6 +13,7 @@ from syncope.db.repositories.catalog import SqlCatalogRepository
 from syncope.db.repositories.matching import SqlMatchingReadRepository
 from syncope.db.repositories.playlists import SqlPlaylistRepository
 from syncope.db.repositories.protocols import LocationResolverProtocol, RegexExecutorProtocol
+from syncope.db.repositories.sync import SqlSyncPlanRepository
 from syncope.db.repositories.tasks import SqlTaskJournalRepository
 from syncope.db.repositories.tracks import SqlTrackRepository
 from syncope.domain.playlists.protocols import PlaylistRepositoryProtocol
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from syncope.application.catalog.ports import CatalogRepositoryProtocol
     from syncope.application.matching.ports import MatchingReadRepositoryProtocol
     from syncope.application.playlists.ports import PlaylistReadRepositoryProtocol
+    from syncope.application.sync.ports import SyncPlanRepositoryProtocol
     from syncope.application.tasks.ports import TaskJournalProtocol
 
 
@@ -33,6 +35,7 @@ class SqlUnitOfWork:
     playlist_reads: PlaylistReadRepositoryProtocol
     matching_reads: MatchingReadRepositoryProtocol
     tasks: TaskJournalProtocol
+    sync: SyncPlanRepositoryProtocol
     catalog: CatalogRepositoryProtocol
 
     def __init__(
@@ -65,6 +68,7 @@ class SqlUnitOfWork:
             self.playlist_reads = playlist_repository
             self.matching_reads = SqlMatchingReadRepository(session)
             self.tasks = SqlTaskJournalRepository(session)
+            self.sync = SqlSyncPlanRepository(session)
             self.catalog = SqlCatalogRepository(session)
         except BaseException:
             self._session = None

@@ -71,3 +71,55 @@ class TaskJournalEventRow(Base):
         CheckConstraint("sequence >= 1", name="sequence_positive"),
         Index("ix_task_journal_events_task_sequence", "task_id", "sequence", unique=True),
     )
+
+
+class SyncPlanRow(Base):
+    """Sealed dry plan artifact plus its planning/apply task links."""
+
+    __tablename__ = "sync_plans"
+
+    plan_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    plan_task_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("task_journal.task_id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    artifact: Mapped[str] = mapped_column(Text, nullable=False)
+    artifact_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    apply_task_id: Mapped[str | None] = mapped_column(
+        Text,
+        ForeignKey("task_journal.task_id", ondelete="RESTRICT"),
+        nullable=True,
+        unique=True,
+    )
+
+    __table_args__ = (CheckConstraint("length(artifact_sha256) = 64", name="artifact_sha256_length"),)
+
+
+class SyncStepRow(Base):
+    """Per-action execution state of one claimed plan."""
+
+    __tablename__ = "sync_steps"
+
+    plan_id: Mapped[str] = mapped_column(
+        Text,
+        ForeignKey("sync_plans.plan_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    action_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    state: Mapped[str] = mapped_column(Text, nullable=False)
+    code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    observation: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("action_index >= 0", name="action_index_nonnegative"),
+        CheckConstraint(
+            "state IN ('pending', 'running', 'done', 'failed', 'uncertain')",
+            name="state_valid",
+        ),
+        CheckConstraint(
+            "observation IS NULL OR observation IN ('absent_now', 'matches_expected', 'divergent', 'unknown')",
+            name="observation_valid",
+        ),
+    )

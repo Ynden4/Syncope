@@ -344,3 +344,81 @@ def test_matching_scan_kind_upgrade_preserves_events_and_downgrade_removes_only_
 
     command.upgrade(config, "head")
     command.check(config)
+
+
+def test_sync_artifact_migration_seeds_0007_and_round_trips(tmp_path: Path) -> None:
+    from factories.task_runtime import migrate
+
+    database = tmp_path / "sync-artifacts.sqlite3"
+    config = migrate(database, "0007")
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        for task_id, kind in (("plan-task", "sync_plan"), ("apply-task", "sync_apply")):
+            connection.execute(
+                "INSERT INTO task_journal (task_id, kind, device_id, state, version, payload_version, "
+                "created_at, updated_at, context) VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, ?)",
+                (task_id, kind, "pc", "succeeded", 3, 1, "{}"),
+            )
+            connection.execute(
+                "INSERT INTO task_journal_events (task_id, sequence, timestamp, event_type, payload) "
+                "VALUES (?, ?, CURRENT_TIMESTAMP, ?, ?)",
+                (task_id, 1, "created", "{}"),
+            )
+        assert connection.execute("SELECT task_id FROM task_journal ORDER BY task_id").fetchall() == [
+            ("apply-task",),
+            ("plan-task",),
+        ]
+
+    command.upgrade(config, "head")
+    command.check(config)
+    assert {"sync_plans", "sync_steps"} <= _tables(database)
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(
+            "INSERT INTO sync_plans (plan_id, plan_task_id, artifact, artifact_sha256) VALUES (?, ?, ?, ?)",
+            ("p" * 32, "plan-task", "{}", "a" * 64),
+        )
+        connection.execute(
+            "INSERT INTO sync_steps (plan_id, action_index, state, code, observation) VALUES (?, ?, ?, ?, ?)",
+            ("p" * 32, 0, "pending", None, None),
+        )
+        connection.execute(
+            "UPDATE sync_plans SET apply_task_id = ? WHERE plan_id = ?",
+            ("apply-task", "p" * 32),
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sync_steps (plan_id, action_index, state) VALUES (?, ?, ?)",
+                ("p" * 32, -1, "pending"),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sync_steps (plan_id, action_index, state) VALUES (?, ?, ?)",
+                ("p" * 32, 1, "unknown"),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sync_steps (plan_id, action_index, state, observation) VALUES (?, ?, ?, ?)",
+                ("p" * 32, 2, "pending", "maybe"),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(
+                "INSERT INTO sync_plans (plan_id, plan_task_id, artifact, artifact_sha256) VALUES (?, ?, ?, ?)",
+                ("q" * 32, "plan-task", "{}", "short"),
+            )
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    command.downgrade(config, "0007")
+    assert not ({"sync_plans", "sync_steps"} & _tables(database))
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT task_id FROM task_journal ORDER BY task_id").fetchall() == [
+            ("apply-task",),
+            ("plan-task",),
+        ]
+        assert connection.execute("SELECT task_id FROM task_journal_events ORDER BY task_id").fetchall() == [
+            ("apply-task",),
+            ("plan-task",),
+        ]
+
+    command.upgrade(config, "head")
+    command.check(config)

@@ -180,6 +180,8 @@ class CapabilityProbe:
         dangling_link = directory / "dangling"
         exclusive = directory / "exclusive"
         zero_target = directory / "zero"
+        occupied_directory = directory / "occupied"
+        occupied_nested = occupied_directory / "payload"
         try:
             staging_mtime = _PROBE_MTIME + 1
             await self._gateway.send(
@@ -191,16 +193,21 @@ class CapabilityProbe:
             dd_ok, fast_dd = await probe_dd(self._gateway, str(probe))
             mtime_ok = await probe_mtime(self._gateway, str(probe), staging_mtime)
             hardlink_ok = False
+            await make_directory(self._gateway, str(occupied_directory))
             first = await hardlink(self._gateway, str(probe), str(hardlink_path))
             if first.status == 0:
                 probe_stat = await stat_path(self._gateway, str(probe))
                 link_stat = await stat_path(self._gateway, str(hardlink_path))
                 second = await hardlink(self._gateway, str(probe), str(hardlink_path))
+                occupied = await hardlink(self._gateway, str(probe), str(occupied_directory))
+                occupied_nested_stat = await stat_path(self._gateway, str(occupied_nested))
                 hardlink_ok = (
                     probe_stat is not None
                     and link_stat is not None
                     and (probe_stat.dev, probe_stat.ino) == (link_stat.dev, link_stat.ino)
                     and second.status != 0
+                    and occupied.status != 0
+                    and occupied_nested_stat is None
                 )
             exclusive_ok = await self._probe_exclusive_copy(
                 probe,
@@ -225,6 +232,8 @@ class CapabilityProbe:
                 await remove_file(self._gateway, str(directory / "dangling-target"))
                 await remove_file(self._gateway, str(exclusive))
                 await remove_file(self._gateway, str(zero_target))
+                await remove_file(self._gateway, str(occupied_nested))
+                await remove_directory(self._gateway, str(occupied_directory))
                 await remove_file(self._gateway, str(directory / "-"))
                 await remove_directory(self._gateway, str(directory))
             except AdbDeviceError:

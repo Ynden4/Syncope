@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 
 from syncope.application.dto.catalog import DEFAULT_CATALOG_LIMIT, TrackCursor
 from syncope.application.dto.playlists import DEFAULT_PLAYLIST_LIMIT, PlaylistCursor
@@ -20,10 +21,13 @@ from syncope.application.dto.serialization import (
     playlist_header_to_dict,
     track_to_dict,
 )
+from syncope.application.dto.sync import SyncPlanOutcome
 from syncope.application.dto.tasks import (
     CatalogTaskProgress,
     MatchingTaskProgress,
     PlaylistTaskProgress,
+    SyncTaskProgress,
+    SyncTaskSummary,
     TaskCursor,
     TaskId,
     TaskProgress,
@@ -31,13 +35,15 @@ from syncope.application.dto.tasks import (
     escape_control,
 )
 from syncope.application.errors import (
+    DeviceBusyError,
     ExecutorBusyError,
     InvalidRequestError,
     InvalidTaskDataError,
+    SyncPlanConsumedError,
     TaskJournalError,
 )
 from syncope.application.matching.ports import MatchingOutcome
-from syncope.application.sync.service import plan_to_dict
+from syncope.application.sync.codec import encode_plan
 from syncope.bootstrap.runtime import open_runtime
 from syncope.config.errors import ConfigError
 from syncope.db.errors import DatabaseError
@@ -115,13 +121,23 @@ def build_parser() -> argparse.ArgumentParser:
     matching_run.add_argument("--pair", help="restrict both sides to one directory pair")
     matching_run.add_argument("--json", action="store_true", help="write one JSON document to stdout")
 
-    sync = subcommands.add_parser("sync", help="build a dry synchronization plan")
+    sync = subcommands.add_parser("sync", help="build, apply and inspect sealed synchronization plans")
     sync_commands = sync.add_subparsers(dest="subcommand", required=True)
-    sync_plan = sync_commands.add_parser("plan", help="observe two devices and print a dry plan")
+    sync_plan = sync_commands.add_parser("plan", help="observe two devices and store a dry plan")
     sync_plan.add_argument("--left-device", required=True, help="first device id")
     sync_plan.add_argument("--right-device", required=True, help="second device id")
-    sync_plan.add_argument("--slot", help="restrict the plan to one library slot")
+    scope = sync_plan.add_mutually_exclusive_group()
+    scope.add_argument("--slot", help="restrict the plan to one library slot")
+    scope.add_argument("--pair", help="restrict the plan to one directory pair id")
     sync_plan.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+    sync_apply = sync_commands.add_parser("apply", help="apply the COPY actions of one stored plan")
+    sync_apply.add_argument("plan_id", nargs="?", help="sealed plan id (32 lowercase hex)")
+    sync_apply.add_argument("--plan-id", dest="plan_id_option", help="sealed plan id (32 lowercase hex)")
+    sync_apply.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+    sync_inspect = sync_commands.add_parser("inspect", help="read one stored plan and its step ledger")
+    sync_inspect.add_argument("plan_id", nargs="?", help="sealed plan id (32 lowercase hex)")
+    sync_inspect.add_argument("--plan-id", dest="plan_id_option", help="sealed plan id (32 lowercase hex)")
+    sync_inspect.add_argument("--json", action="store_true", help="write one JSON document to stdout")
 
     tasks = subcommands.add_parser("tasks", help="task history")
     task_commands = tasks.add_subparsers(dest="subcommand", required=True)
@@ -507,26 +523,191 @@ async def _tasks_list(args: argparse.Namespace) -> int:
     return render.EXIT_OK
 
 
+_PLAN_ID_CHARS = frozenset("0123456789abcdef")
+
+
+def _require_plan_id(value: str) -> str:
+    if len(value) != 32 or any(char not in _PLAN_ID_CHARS for char in value):
+        raise InvalidRequestError("plan id must be 32 lowercase hex characters")
+    return value
+
+
+def _plan_id_argument(args: argparse.Namespace) -> str:
+    positional = getattr(args, "plan_id", None)
+    option = getattr(args, "plan_id_option", None)
+    if positional is not None and option is not None:
+        raise InvalidRequestError("plan id must be supplied once")
+    value = positional if positional is not None else option
+    if value is None:
+        raise InvalidRequestError("plan id is required")
+    return _require_plan_id(value)
+
+
+def _sync_presenter(task_id: str, last_print: list[float]) -> Callable[[object], Awaitable[None]]:
+    async def present(progress: object) -> None:
+        if not isinstance(progress, SyncTaskProgress):
+            return
+        now = asyncio.get_running_loop().time()
+        if now - last_print[0] < PRESENTER_INTERVAL:
+            return
+        last_print[0] = now
+        print(render.format_sync_progress(task_id, progress), file=sys.stderr, flush=True)
+
+    return present
+
+
 async def _sync_plan(args: argparse.Namespace) -> int:
+    last_print = [0.0]
     async with open_runtime(config_path=args.config, execute=True) as runtime:
-        plan = await runtime.sync.plan(
+        if runtime.sync is None:
+            raise InvalidRequestError("sync planning requires configured devices")
+        record = await runtime.manager.submit_sync_plan(
             DeviceId(args.left_device),
             DeviceId(args.right_device),
             slot=args.slot,
+            pair_id=args.pair,
+            on_progress=_sync_presenter("", last_print),
         )
-    payload = plan_to_dict(plan)
+        outcome = await runtime.manager.await_result(record.task_id)
+    result = outcome.result
+    if outcome.record.state is not TaskState.SUCCEEDED or not isinstance(result, SyncPlanOutcome):
+        if args.json:
+            error = outcome.record.error
+            print(
+                render.dump_json(
+                    {
+                        "task_id": outcome.record.task_id.value,
+                        "state": outcome.record.state.value,
+                        "error": None
+                        if error is None
+                        else {"code": error.code, "message": escape_control(error.message)},
+                    }
+                )
+            )
+        else:
+            print(render.format_task(outcome.record))
+        return render.scan_exit_code(outcome.record)
+    plan = result.plan
     if args.json:
-        print(render.dump_json(payload))
-    else:
         print(
-            f"plan={plan.plan_id} topology={plan.topology.value} structure={plan.structure_mode.value} "
-            f"slot={plan.scope_slot or 'all'} actions={len(plan.actions)} conflicts={len(plan.conflicts)}"
+            render.dump_json(
+                {
+                    "task_id": outcome.record.task_id.value,
+                    "plan": json.loads(encode_plan(plan)),
+                    "apply_available": result.apply_available,
+                }
+            )
         )
-        for action in plan.actions:
-            print(f"{action.kind.value} {action.path.slot}/{action.path.path.value} -> {action.target.raw_path}")
-        for conflict in plan.conflicts:
-            print(f"conflict {conflict.path.slot}/{conflict.path.path.value} reason={conflict.reason}")
-    return render.EXIT_PARTIAL if plan.conflicts else render.EXIT_OK
+    else:
+        print(render.format_sync_plan(outcome.record, plan, apply_available=result.apply_available))
+    if plan.conflicts or plan.blockers or plan.delete_previews or not plan.observations_complete:
+        return render.EXIT_PARTIAL
+    return render.EXIT_OK
+
+
+async def _sync_apply(args: argparse.Namespace) -> int:
+    plan_id = _plan_id_argument(args)
+    last_print = [0.0]
+    async with open_runtime(config_path=args.config, execute=True) as runtime:
+        if runtime.sync is None:
+            raise InvalidRequestError("sync apply requires configured devices")
+        record = await runtime.manager.submit_sync_apply(
+            plan_id,
+            on_progress=_sync_presenter("", last_print),
+        )
+        outcome = await runtime.manager.await_result(record.task_id)
+    if outcome.record.state is TaskState.CANCELLED:
+        if args.json:
+            print(
+                render.dump_json(
+                    {
+                        "task_id": outcome.record.task_id.value,
+                        "plan_id": plan_id,
+                        "state": outcome.record.state.value,
+                        "error": None,
+                    }
+                )
+            )
+        else:
+            print(render.format_task(outcome.record))
+        return render.EXIT_CANCELLED
+    summary = outcome.record.summary
+    if not isinstance(summary, SyncTaskSummary):
+        error = outcome.record.error
+        if args.json:
+            print(
+                render.dump_json(
+                    {
+                        "task_id": outcome.record.task_id.value,
+                        "plan_id": plan_id,
+                        "state": outcome.record.state.value,
+                        "error": None
+                        if error is None
+                        else {"code": error.code, "message": escape_control(error.message)},
+                    }
+                )
+            )
+        else:
+            print(render.format_task(outcome.record))
+        return render.EXIT_FAILURE
+    pending = max(summary.actions_total - summary.completed - summary.failed - summary.uncertain, 0)
+    if args.json:
+        error = outcome.record.error
+        print(
+            render.dump_json(
+                {
+                    "task_id": outcome.record.task_id.value,
+                    "plan_id": summary.plan_id or plan_id,
+                    "state": outcome.record.state.value,
+                    "completed": summary.completed,
+                    "failed": summary.failed,
+                    "uncertain": summary.uncertain,
+                    "requires_new_plan": summary.requires_new_plan,
+                    "delete_previews": list(summary.delete_previews),
+                    "error": None if error is None else {"code": error.code, "message": escape_control(error.message)},
+                }
+            )
+        )
+    else:
+        print(render.format_sync_apply(outcome.record, summary))
+    if outcome.record.state is TaskState.FAILED:
+        return render.EXIT_FAILURE
+    if (
+        summary.failed
+        or summary.uncertain
+        or pending
+        or summary.requires_new_plan
+        or summary.blocked
+        or summary.delete_previews
+    ):
+        return render.EXIT_PARTIAL
+    return render.EXIT_OK
+
+
+async def _sync_inspect(args: argparse.Namespace) -> int:
+    plan_id = _plan_id_argument(args)
+    async with (
+        open_runtime(config_path=args.config, with_devices=False) as runtime,
+        runtime.database.unit_of_work() as uow,
+    ):
+        stored = await uow.sync.get(plan_id)
+        steps = await uow.sync.list_steps(plan_id)
+    if stored is None:
+        raise InvalidRequestError(f"unknown or unusable sync plan: {plan_id}")
+    observations = [
+        {
+            "action_index": step.action_index,
+            "observation": None if step.observation is None else step.observation.value,
+        }
+        for step in steps
+    ]
+    if args.json:
+        print(render.dump_json({"plan_id": stored.plan.plan_id, "observations": observations}))
+    else:
+        print(render.format_sync_inspect(stored, steps))
+    if any(step.observation is not None and step.observation.value == "unknown" for step in steps):
+        return render.EXIT_PARTIAL
+    return render.EXIT_OK
 
 
 async def _tasks_show(args: argparse.Namespace) -> int:
@@ -567,6 +748,8 @@ _HANDLERS = {
     ("playlists", "show"): _playlists_show,
     ("matching", "run"): _matching_run,
     ("sync", "plan"): _sync_plan,
+    ("sync", "apply"): _sync_apply,
+    ("sync", "inspect"): _sync_inspect,
     ("tasks", "list"): _tasks_list,
     ("tasks", "show"): _tasks_show,
     ("tasks", "journal"): _tasks_journal,
@@ -574,8 +757,10 @@ _HANDLERS = {
 
 
 def _exit_code(exc: BaseException) -> int:
-    if isinstance(exc, ExecutorBusyError):
+    if isinstance(exc, (ExecutorBusyError, DeviceBusyError)):
         return render.EXIT_BUSY
+    if isinstance(exc, SyncPlanConsumedError):
+        return render.EXIT_INVALID
     if isinstance(exc, (ConfigError, InvalidRequestError, InvalidTaskDataError, ValueError)):
         return render.EXIT_INVALID
     if isinstance(exc, (TaskJournalError, DatabaseError, LoggingError, SyncopeBaseError)):

@@ -15,6 +15,7 @@ from syncope.application.dto.tasks import (
     CatalogTaskProgress,
     MatchingTaskProgress,
     PlaylistTaskProgress,
+    SyncTaskProgress,
     TaskCursor,
     TaskEvent,
     TaskEventDraft,
@@ -25,6 +26,7 @@ from syncope.application.dto.tasks import (
     TaskRecord,
     TaskState,
 )
+from syncope.application.sync.ports import SyncPlanRepositoryProtocol
 from syncope.domain.devices.models import DeviceId
 
 
@@ -69,7 +71,7 @@ class TaskJournalProtocol(Protocol):
     async def write_progress(
         self,
         task_id: TaskId,
-        progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress,
+        progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress,
         now: datetime,
     ) -> bool:
         """Store intermediate progress only while the task is running."""
@@ -111,6 +113,7 @@ class TaskUnitOfWorkProtocol(Protocol):
     """One short transaction; external I/O never happens inside it."""
 
     tasks: TaskJournalProtocol
+    sync: SyncPlanRepositoryProtocol
 
     async def __aenter__(self) -> Self: ...
 

@@ -192,9 +192,9 @@ async def remove_directory(gateway: AdbGateway, path: str) -> bool:
 
 
 async def hardlink(gateway: AdbGateway, source: str, target: str) -> ShellResult:
-    """Create a no-replace hard link."""
+    """Create a no-replace hard link with exact-target semantics."""
     shell = gateway.shell
-    result: ShellResult = await shell(f"ln {quote(source)} {quote(target)} 2>&1")
+    result: ShellResult = await shell(f"ln -T {quote(source)} {quote(target)} 2>&1")
     return result
 
 
@@ -245,7 +245,7 @@ async def probe_capabilities(gateway: AdbGateway) -> frozenset[str]:
     """Return the POSIX tools required by the transport."""
     shell = gateway.shell
     result: ShellResult = await shell(
-        "missing=''; for c in stat readlink dd touch ln mkdir rm rmdir cat; do "
+        "missing=''; for c in stat readlink dd touch ln mkdir rm rmdir cat find; do "
         'command -v "$c" >/dev/null 2>&1 || missing="$missing $c"; done; printf \'%s\' "$missing"'
     )
     if result.status != 0:

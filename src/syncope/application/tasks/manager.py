@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from syncope.application.catalog.ports import CatalogExecutorProtocol
 from syncope.application.devices.ports import (
@@ -32,13 +32,17 @@ from syncope.application.devices.ports import (
 from syncope.application.dto.catalog import CatalogScanOutcome
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.playlists import PlaylistScanOutcome
+from syncope.application.dto.sync import SyncApplyOutcome, SyncPlanOutcome
 from syncope.application.dto.tasks import (
     CATALOG_PAYLOAD_VERSION,
     MATCHING_PAYLOAD_VERSION,
     PLAYLIST_PAYLOAD_VERSION,
+    SYNC_PAYLOAD_VERSION,
     CatalogTaskProgress,
     MatchingTaskProgress,
     PlaylistTaskProgress,
+    SyncTaskContext,
+    SyncTaskProgress,
     TaskContext,
     TaskCursor,
     TaskError,
@@ -58,6 +62,10 @@ from syncope.application.errors import (
     DeviceDisabledError,
     DeviceNotRunnableError,
     ExecutorStateError,
+    InvalidRequestError,
+    SyncPlanConsumedError,
+    SyncPlanNotFoundError,
+    SyncPlanStorageError,
     TaskJournalError,
 )
 from syncope.application.matching.ports import (
@@ -66,16 +74,20 @@ from syncope.application.matching.ports import (
     MatchingPreparation,
 )
 from syncope.application.playlists.ports import PlaylistExecutorProtocol
+from syncope.application.sync.ports import StoredSyncPlan, SyncTaskExecutorProtocol
 from syncope.application.tasks.diagnostics import (
     build_catalog_summary,
     build_matching_summary,
     build_playlist_summary,
     build_summary,
+    build_sync_apply_summary,
+    build_sync_plan_summary,
     catalog_error,
     journal_error,
     matching_error,
     playlist_error,
     scan_error,
+    sync_error,
     transport_error,
 )
 from syncope.application.tasks.ports import (
@@ -83,6 +95,7 @@ from syncope.application.tasks.ports import (
     TaskIdFactory,
     TaskJournalProtocol,
     TaskUnitOfWorkFactory,
+    TaskUnitOfWorkProtocol,
 )
 from syncope.application.tasks.recovery import recover_unfinished
 from syncope.domain.devices.models import DeviceId
@@ -113,7 +126,15 @@ class TaskOutcome:
     """
 
     record: TaskRecord
-    result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | MatchingOutcome | None = None
+    result: (
+        ScanResult
+        | CatalogScanOutcome
+        | PlaylistScanOutcome
+        | MatchingOutcome
+        | SyncPlanOutcome
+        | SyncApplyOutcome
+        | None
+    ) = None
 
 
 @dataclass(slots=True)
@@ -124,11 +145,14 @@ class _Execution:
     done: asyncio.Future[TaskOutcome]
     entry: DeviceEntry | None = None
     matching: MatchingPreparation | None = None
+    sync: StoredSyncPlan | None = None
+    sync_entries: tuple[DeviceEntry, DeviceEntry] | None = None
+    plan_id: str | None = None
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     journal_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     presenter_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
-    latest: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress = field(
+    latest: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress = field(
         default_factory=TaskProgress
     )
     presenter: ProgressPresenter | None = None
@@ -153,6 +177,7 @@ class TaskManager:
         catalog: CatalogExecutorProtocol | None = None,
         playlists: PlaylistExecutorProtocol | None = None,
         matching: MatchingExecutorProtocol | None = None,
+        sync: SyncTaskExecutorProtocol | None = None,
         clock: Clock = lambda: datetime.now(UTC),
         id_factory: TaskIdFactory | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -172,6 +197,7 @@ class TaskManager:
         self._catalog = catalog
         self._playlists = playlists
         self._matching = matching
+        self._sync = sync
         self._clock = clock
         self._monotonic = monotonic
         self._progress_interval = progress_interval
@@ -179,6 +205,7 @@ class TaskManager:
         self._id_factory = id_factory or (lambda: TaskId(uuid.uuid4().hex))
         self._limiter = asyncio.Semaphore(max_concurrent) if max_concurrent is not None else None
         self._executions: dict[TaskId, _Execution] = {}
+        self._reservations: dict[DeviceId, TaskId] = {}
         self._submission_lock = asyncio.Lock()
         self._closing = False
 
@@ -231,6 +258,8 @@ class TaskManager:
         reason = self._transports.unavailable_reason(entry)
         if reason is not None:
             raise DeviceNotRunnableError(f"device {device_id.value!r} cannot be scanned: {reason}")
+        if device_id in self._reservations:
+            raise DeviceBusyError(f"device {device_id.value!r} is reserved by another task")
         for execution in self._executions.values():
             if (
                 execution.entry is not None
@@ -265,6 +294,7 @@ class TaskManager:
         entry = self.validate_scan(device_id)
         now = self._clock()
         task_id = self._id_factory()
+        self._reserve((device_id,), task_id)
         assert entry.device is not None
         context = TaskContext(
             device_id=entry.device_id,
@@ -297,8 +327,10 @@ class TaskManager:
                 )
                 await uow.commit()
         except asyncio.CancelledError:
+            self._release(task_id)
             raise
         except Exception as exc:
+            self._release(task_id)
             raise TaskJournalError(f"cannot create the task journal entry ({type(exc).__name__})") from exc
         execution = _Execution(
             entry=entry,
@@ -331,6 +363,7 @@ class TaskManager:
         entry = self.validate_scan(device_id)
         now = self._clock()
         task_id = self._id_factory()
+        self._reserve((device_id,), task_id)
         context = self._catalog.context(entry)
         record = TaskRecord(
             task_id=task_id,
@@ -355,8 +388,10 @@ class TaskManager:
                 )
                 await uow.commit()
         except asyncio.CancelledError:
+            self._release(task_id)
             raise
         except Exception as exc:
+            self._release(task_id)
             raise TaskJournalError(f"cannot create the task journal entry ({type(exc).__name__})") from exc
         execution = _Execution(
             entry=entry,
@@ -390,6 +425,7 @@ class TaskManager:
         entry = self.validate_scan(device_id)
         now = self._clock()
         task_id = self._id_factory()
+        self._reserve((device_id,), task_id)
         context = self._playlists.context(entry)
         record = TaskRecord(
             task_id=task_id,
@@ -414,8 +450,10 @@ class TaskManager:
                 )
                 await uow.commit()
         except asyncio.CancelledError:
+            self._release(task_id)
             raise
         except Exception as exc:
+            self._release(task_id)
             raise TaskJournalError(f"cannot create the task journal entry ({type(exc).__name__})") from exc
         execution = _Execution(
             entry=entry,
@@ -462,6 +500,7 @@ class TaskManager:
         preparation = self._matching.prepare(local, remote, pair_id)
         now = self._clock()
         task_id = self._id_factory()
+        self._reserve((local_device_id, remote_device_id), task_id)
         record = TaskRecord(
             task_id=task_id,
             kind=TaskKind.MATCHING,
@@ -490,8 +529,10 @@ class TaskManager:
                 )
                 await uow.commit()
         except asyncio.CancelledError:
+            self._release(task_id)
             raise
         except Exception as exc:
+            self._release(task_id)
             raise TaskJournalError(f"cannot create the task journal entry ({type(exc).__name__})") from exc
         execution = _Execution(
             record=record,
@@ -502,6 +543,209 @@ class TaskManager:
         )
         self._executions[task_id] = execution
         execution.task = asyncio.create_task(self._run(execution), name=f"syncope-matching-{task_id.value}")
+        return record
+
+    def _reserve(self, device_ids: tuple[DeviceId, ...], task_id: TaskId) -> None:
+        """Reserve both device ids under the submission lock before any pending row."""
+        for device_id in device_ids:
+            owner = self._reservations.get(device_id)
+            if owner is not None and owner != task_id:
+                raise DeviceBusyError(f"device {device_id.value!r} is reserved by another task")
+        for device_id in device_ids:
+            self._reservations[device_id] = task_id
+
+    def _release(self, task_id: TaskId) -> None:
+        """Release every reservation owned by a terminal task."""
+        for device_id, owner in list(self._reservations.items()):
+            if owner == task_id:
+                del self._reservations[device_id]
+
+    async def submit_sync_plan(
+        self,
+        left: DeviceId,
+        right: DeviceId,
+        *,
+        slot: str | None = None,
+        pair_id: str | None = None,
+        on_progress: ProgressPresenter | None = None,
+    ) -> TaskRecord:
+        """Serialize reservation and durable planning submission."""
+        async with self._submission_lock:
+            return await self._submit_sync_plan(
+                left,
+                right,
+                slot=slot,
+                pair_id=pair_id,
+                on_progress=on_progress,
+            )
+
+    async def _submit_sync_plan(
+        self,
+        left: DeviceId,
+        right: DeviceId,
+        *,
+        slot: str | None,
+        pair_id: str | None,
+        on_progress: ProgressPresenter | None,
+    ) -> TaskRecord:
+        if self._sync is None:
+            raise ExecutorStateError("sync planning is unavailable in this runtime")
+        if self._closing:
+            raise ExecutorStateError("the task manager is shutting down")
+        if left == right:
+            raise InvalidRequestError("sync requires two different devices")
+        left_entry = self.validate_scan(left)
+        right_entry = self.validate_scan(right)
+        task_id = self._id_factory()
+        plan_id = uuid.uuid4().hex
+        self._reserve((left, right), task_id)
+        try:
+            context = await self._sync.prepare(
+                left_entry,
+                right_entry,
+                slot=slot,
+                pair_id=pair_id,
+                plan_id=plan_id,
+            )
+            if not isinstance(context, SyncTaskContext):
+                raise ExecutorStateError("sync preparation returned an invalid context")
+            context = replace(context, plan_id=plan_id)
+            now = self._clock()
+            record = TaskRecord(
+                task_id=task_id,
+                kind=TaskKind.SYNC_PLAN,
+                device_id=left,
+                state=TaskState.PENDING,
+                version=1,
+                created_at=now,
+                updated_at=now,
+                context=context,
+                payload_version=SYNC_PAYLOAD_VERSION,
+            )
+            async with self._uow_factory() as uow:
+                await uow.tasks.create(
+                    record,
+                    TaskEventDraft(
+                        event_type=TaskEventType.CREATED,
+                        timestamp=now,
+                        payload={
+                            "device_id": left.value,
+                            "right_device_id": right.value,
+                            "kind": TaskKind.SYNC_PLAN.value,
+                            "plan_id": plan_id,
+                        },
+                    ),
+                )
+                await uow.commit()
+        except BaseException:
+            self._release(task_id)
+            raise
+        execution = _Execution(
+            entry=left_entry,
+            record=record,
+            done=asyncio.get_running_loop().create_future(),
+            latest=SyncTaskProgress(),
+            presenter=on_progress,
+            sync_entries=(left_entry, right_entry),
+            plan_id=plan_id,
+        )
+        self._executions[task_id] = execution
+        execution.task = asyncio.create_task(self._run(execution), name=f"syncope-sync-plan-{task_id.value}")
+        return record
+
+    async def submit_sync_apply(
+        self,
+        plan_id: str,
+        *,
+        on_progress: ProgressPresenter | None = None,
+    ) -> TaskRecord:
+        """Claim a sealed plan and create one pending apply task atomically."""
+        async with self._submission_lock:
+            return await self._submit_sync_apply(plan_id, on_progress=on_progress)
+
+    async def _submit_sync_apply(
+        self,
+        plan_id: str,
+        *,
+        on_progress: ProgressPresenter | None,
+    ) -> TaskRecord:
+        if self._sync is None:
+            raise ExecutorStateError("sync apply is unavailable in this runtime")
+        if self._closing:
+            raise ExecutorStateError("the task manager is shutting down")
+        async with self._uow_factory() as uow:
+            stored = await uow.sync.get(plan_id)
+        if stored is None:
+            raise SyncPlanNotFoundError(f"unknown or unusable sync plan: {plan_id}")
+        if stored.apply_task_id is not None:
+            raise SyncPlanConsumedError(f"sync plan is already claimed: {plan_id}")
+        plan = stored.plan
+        if plan.blockers:
+            raise SyncPlanStorageError("sync plan has global blockers")
+        left_entry = self.validate_scan(plan.left_device_id)
+        right_entry = self.validate_scan(plan.right_device_id)
+        task_id = self._id_factory()
+        self._reserve((plan.left_device_id, plan.right_device_id), task_id)
+        context = SyncTaskContext(
+            left_device_id=plan.left_device_id,
+            right_device_id=plan.right_device_id,
+            topology=plan.topology.value,
+            structure_mode=plan.structure_mode.value,
+            leader_device_id=plan.leader_device_id,
+            pair_id=plan.scope.pair_id,
+            slot=plan.scope.slot,
+            plan_id=plan.plan_id,
+            source_fingerprint=plan.left_fingerprint,
+            target_fingerprint=plan.right_fingerprint,
+            config_fingerprint=plan.config_fingerprint,
+            algorithm_version=2,
+        )
+        now = self._clock()
+        record = TaskRecord(
+            task_id=task_id,
+            kind=TaskKind.SYNC_APPLY,
+            device_id=plan.left_device_id,
+            state=TaskState.PENDING,
+            version=1,
+            created_at=now,
+            updated_at=now,
+            context=context,
+            payload_version=SYNC_PAYLOAD_VERSION,
+        )
+        try:
+            async with self._uow_factory() as uow:
+                await uow.tasks.create(
+                    record,
+                    TaskEventDraft(
+                        event_type=TaskEventType.CREATED,
+                        timestamp=now,
+                        payload={
+                            "device_id": plan.left_device_id.value,
+                            "right_device_id": plan.right_device_id.value,
+                            "kind": TaskKind.SYNC_APPLY.value,
+                            "plan_id": plan.plan_id,
+                        },
+                    ),
+                )
+                claimed = await uow.sync.claim(plan.plan_id, task_id, len(plan.actions))
+                if not claimed:
+                    raise SyncPlanConsumedError(f"sync plan is already claimed: {plan_id}")
+                await uow.commit()
+        except BaseException:
+            self._release(task_id)
+            raise
+        execution = _Execution(
+            entry=left_entry,
+            record=record,
+            done=asyncio.get_running_loop().create_future(),
+            latest=SyncTaskProgress(actions_total=len(plan.actions)),
+            presenter=on_progress,
+            sync=replace(stored, apply_task_id=task_id),
+            sync_entries=(left_entry, right_entry),
+            plan_id=plan.plan_id,
+        )
+        self._executions[task_id] = execution
+        execution.task = asyncio.create_task(self._run(execution), name=f"syncope-sync-apply-{task_id.value}")
         return record
 
     # ------------------------------------------------------------- cancellation
@@ -561,26 +805,34 @@ class TaskManager:
 
     async def shutdown(self) -> None:
         """Cancel active workers, wait for their cleanup and release references."""
-        self._closing = True
-        for execution in self._executions.values():
+        async with self._submission_lock:
+            self._closing = True
+            executions = tuple(self._executions.values())
+        for execution in executions:
             worker = execution.task
             if worker is not None and not worker.done() and not execution.finalizing:
                 worker.cancel()
         workers = [
-            execution.task
-            for execution in self._executions.values()
-            if execution.task is not None and not execution.task.done()
+            execution.task for execution in executions if execution.task is not None and not execution.task.done()
         ]
         if workers:
             await asyncio.gather(*workers, return_exceptions=True)
-        for execution in self._executions.values():
+        for execution in executions:
             await self._ensure_finished(execution)
         self._executions.clear()
 
     # ------------------------------------------------------------------ worker
 
     async def _run(self, execution: _Execution) -> None:
-        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | MatchingOutcome | None = None
+        result: (
+            ScanResult
+            | CatalogScanOutcome
+            | PlaylistScanOutcome
+            | MatchingOutcome
+            | SyncPlanOutcome
+            | SyncApplyOutcome
+            | None
+        ) = None
         failure: TaskError | None = None
         succeeded = False
         started = False
@@ -588,6 +840,8 @@ class TaskManager:
         catalog_task = execution.record.kind is TaskKind.CATALOG_SCAN
         playlist_task = execution.record.kind is TaskKind.PLAYLIST_SCAN
         matching_task = execution.record.kind is TaskKind.MATCHING
+        sync_plan_task = execution.record.kind is TaskKind.SYNC_PLAN
+        sync_apply_task = execution.record.kind is TaskKind.SYNC_APPLY
         managed_task = catalog_task or playlist_task
         try:
             if self._limiter is not None:
@@ -600,7 +854,38 @@ class TaskManager:
                     asyncio.create_task(self._presenter_pump(execution)) if execution.presenter is not None else None
                 )
                 try:
-                    if matching_task:
+                    if sync_plan_task:
+                        if self._sync is None or execution.sync_entries is None:
+                            raise ExecutorStateError("sync planning is unavailable in this runtime")
+                        left_entry, right_entry = execution.sync_entries
+                        context = execution.record.context
+                        if not isinstance(context, SyncTaskContext):
+                            raise ExecutorStateError("sync planning requires a sync context")
+                        result = await self._sync.plan(
+                            context,
+                            left_entry,
+                            right_entry,
+                            on_progress=self._sync_progress_callback(execution),
+                            is_stopping=lambda: execution.finalizing,
+                        )
+                        succeeded = True
+                        execution.finalizing = True
+                    elif sync_apply_task:
+                        if self._sync is None or execution.sync is None:
+                            raise ExecutorStateError("sync apply is unavailable in this runtime")
+                        apply_outcome = await self._sync.apply(
+                            execution.sync,
+                            task_id=execution.record.task_id,
+                            on_progress=self._sync_progress_callback(execution),
+                            is_stopping=lambda: execution.finalizing,
+                        )
+                        result = apply_outcome
+                        if apply_outcome.error is not None:
+                            failure = apply_outcome.error
+                        else:
+                            succeeded = True
+                        execution.finalizing = True
+                    elif matching_task:
                         if self._matching is None or execution.matching is None:
                             raise ExecutorStateError("matching is unavailable in this runtime")
                         result = await self._matching.execute(
@@ -683,6 +968,8 @@ class TaskManager:
                 failure = playlist_error(exc)
             elif matching_task:
                 failure = matching_error(exc)
+            elif sync_plan_task or sync_apply_task:
+                failure = sync_error(exc)
             else:
                 failure = scan_error(exc)
         execution.finalizing = True
@@ -758,6 +1045,15 @@ class TaskManager:
 
         return on_progress
 
+    def _sync_progress_callback(self, execution: _Execution) -> Callable[[SyncTaskProgress], None]:
+        def on_progress(progress: SyncTaskProgress) -> None:
+            current = execution.latest
+            execution.latest = current.merged(progress) if isinstance(current, SyncTaskProgress) else progress
+            execution.journal_wakeup.set()
+            execution.presenter_wakeup.set()
+
+        return on_progress
+
     async def _journal_pump(self, execution: _Execution) -> None:
         last_write = self._monotonic() - self._progress_interval
         while True:
@@ -797,7 +1093,7 @@ class TaskManager:
             await execution.presenter_wakeup.wait()
             execution.presenter_wakeup.clear()
             try:
-                await presenter(execution.latest)
+                await presenter(cast(Any, execution.latest))
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -811,7 +1107,13 @@ class TaskManager:
         succeeded: bool,
         started: bool,
         cancelled: bool,
-        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | MatchingOutcome | None,
+        result: ScanResult
+        | CatalogScanOutcome
+        | PlaylistScanOutcome
+        | MatchingOutcome
+        | SyncPlanOutcome
+        | SyncApplyOutcome
+        | None,
         failure: TaskError | None,
     ) -> None:
         outcome: TaskOutcome | None = None
@@ -829,6 +1131,7 @@ class TaskManager:
                 execution.journal_failure = exc
         if outcome is None:
             outcome = TaskOutcome(record=execution.record, result=None)
+        self._release(execution.record.task_id)
         if not execution.done.done():
             execution.done.set_result(outcome)
 
@@ -841,6 +1144,7 @@ class TaskManager:
         except TaskJournalError as exc:
             execution.journal_failure = exc
             outcome = TaskOutcome(record=execution.record, result=None)
+        self._release(execution.record.task_id)
         if not execution.done.done():
             execution.done.set_result(outcome)
 
@@ -849,18 +1153,100 @@ class TaskManager:
         execution: _Execution,
         *,
         succeeded: bool,
-        result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | MatchingOutcome | None,
+        result: ScanResult
+        | CatalogScanOutcome
+        | PlaylistScanOutcome
+        | MatchingOutcome
+        | SyncPlanOutcome
+        | SyncApplyOutcome
+        | None,
         failure: TaskError | None,
     ) -> TaskOutcome:
         now = self._clock()
 
-        async def operation(journal: TaskJournalProtocol) -> TaskOutcome:
+        async def operation(uow: TaskUnitOfWorkProtocol) -> TaskOutcome:
             # Re-read inside the write transaction: a cancellation delivered
             # right after the running-state commit must not cause a conflict.
+            journal = uow.tasks
             current = await journal.get(execution.record.task_id)
             if current.state.terminal:
                 return TaskOutcome(record=current, result=None)
-            outcome_result: ScanResult | CatalogScanOutcome | PlaylistScanOutcome | MatchingOutcome | None = None
+            outcome_result: (
+                ScanResult
+                | CatalogScanOutcome
+                | PlaylistScanOutcome
+                | MatchingOutcome
+                | SyncPlanOutcome
+                | SyncApplyOutcome
+                | None
+            ) = None
+            if isinstance(result, SyncPlanOutcome):
+                duration = (now - (current.started_at or current.created_at)).total_seconds()
+                summary = build_sync_plan_summary(result, duration)
+                progress = (
+                    execution.latest
+                    if isinstance(execution.latest, SyncTaskProgress)
+                    else SyncTaskProgress(actions_total=len(result.plan.actions))
+                )
+                updated = replace(current.succeed(now, summary), progress=progress)
+                await uow.sync.save(current.task_id, result.plan)
+                await journal.transition(
+                    updated,
+                    expected_state=current.state,
+                    expected_version=current.version,
+                    event=TaskEventDraft(
+                        event_type=TaskEventType.SUCCEEDED,
+                        timestamp=now,
+                        payload={
+                            "plan_id": result.plan.plan_id,
+                            "plan_fingerprint": result.plan.plan_fingerprint,
+                            "actions_total": summary.actions_total,
+                            "conflicts": summary.conflicts,
+                            "complete": summary.complete,
+                            "apply_available": result.apply_available,
+                        },
+                    ),
+                )
+                return TaskOutcome(record=updated, result=result)
+            if isinstance(result, SyncApplyOutcome):
+                plan = execution.sync.plan if execution.sync is not None else None
+                if plan is None:
+                    raise TaskJournalError("sync apply outcome has no stored plan")
+                duration = (now - (current.started_at or current.created_at)).total_seconds()
+                summary = build_sync_apply_summary(result, plan, duration)
+                progress = (
+                    execution.latest
+                    if isinstance(execution.latest, SyncTaskProgress)
+                    else SyncTaskProgress(actions_total=len(plan.actions))
+                )
+                if result.error is None:
+                    updated = replace(current.succeed(now, summary), progress=progress)
+                    event_type = TaskEventType.SUCCEEDED
+                    apply_payload = {
+                        "plan_id": plan.plan_id,
+                        "completed": summary.completed,
+                        "failed": summary.failed,
+                        "uncertain": summary.uncertain,
+                        "complete": summary.complete,
+                        "requires_new_plan": summary.requires_new_plan,
+                    }
+                else:
+                    updated = replace(current.fail(now, result.error), progress=progress, summary=summary)
+                    event_type = TaskEventType.FAILED
+                    apply_payload = {
+                        "code": result.error.code,
+                        "message": result.error.message,
+                        "plan_id": plan.plan_id,
+                        "uncertain": result.uncertain,
+                        "requires_new_plan": result.requires_new_plan,
+                    }
+                await journal.transition(
+                    updated,
+                    expected_state=current.state,
+                    expected_version=current.version,
+                    event=TaskEventDraft(event_type=event_type, timestamp=now, payload=apply_payload),
+                )
+                return TaskOutcome(record=updated, result=result)
             if succeeded and result is not None:
                 started_at = current.started_at or current.created_at
                 duration = (now - started_at).total_seconds()
@@ -920,6 +1306,7 @@ class TaskManager:
                 else:
                     if not isinstance(execution.latest, TaskProgress):
                         raise TaskJournalError("a device scan produced catalog progress")
+                    assert isinstance(result, ScanResult)
                     scan_summary = build_summary(result, execution.latest, duration)
                     final_progress = execution.latest.merged(
                         TaskProgress(files=len(result.entries), issues=len(result.issues))
@@ -949,7 +1336,7 @@ class TaskManager:
             return TaskOutcome(record=updated, result=outcome_result)
 
         try:
-            outcome = await self._write(execution, operation)
+            outcome = await self._write_uow(execution, operation)
             execution.record = outcome.record
             return outcome
         except asyncio.CancelledError:
@@ -984,8 +1371,15 @@ class TaskManager:
                 # The worker is already being cancelled; the write must finish.
                 continue
 
-    async def _write[T](self, execution: _Execution, operation: Callable[[TaskJournalProtocol], Awaitable[T]]) -> T:
+    async def _write_uow[T](
+        self,
+        execution: _Execution,
+        operation: Callable[[TaskUnitOfWorkProtocol], Awaitable[T]],
+    ) -> T:
         async with execution.write_lock, self._uow_factory() as uow:
-            result = await operation(uow.tasks)
+            result = await operation(uow)
             await uow.commit()
             return result
+
+    async def _write[T](self, execution: _Execution, operation: Callable[[TaskJournalProtocol], Awaitable[T]]) -> T:
+        return await self._write_uow(execution, lambda uow: operation(uow.tasks))

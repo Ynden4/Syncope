@@ -225,9 +225,18 @@ def context_from_dict(
         )
     if kind in (TaskKind.SYNC_PLAN, TaskKind.SYNC_APPLY):
         required = {
-            "left_device_id", "right_device_id", "topology", "structure_mode", "leader_device_id",
-            "pair_id", "slot", "plan_id", "source_fingerprint", "target_fingerprint",
-            "config_fingerprint", "algorithm_version",
+            "left_device_id",
+            "right_device_id",
+            "topology",
+            "structure_mode",
+            "leader_device_id",
+            "pair_id",
+            "slot",
+            "plan_id",
+            "source_fingerprint",
+            "target_fingerprint",
+            "config_fingerprint",
+            "algorithm_version",
         }
         if version != SYNC_PAYLOAD_VERSION or not required <= data.keys():
             raise InvalidTaskDataError(f"unsupported sync task payload version: {version!r}")
@@ -475,7 +484,14 @@ def summary_to_dict(
             "complete": summary.complete,
             "duration_seconds": summary.duration_seconds,
             "dropped_diagnostics": summary.dropped_diagnostics,
-            "diagnostics": [{"path": item.path, "kind": item.kind, "message": item.message} for item in summary.diagnostics],
+            "diagnostics": [
+                {"path": item.path, "kind": item.kind, "message": item.message} for item in summary.diagnostics
+            ],
+            "plan_id": summary.plan_id,
+            "plan_fingerprint": summary.plan_fingerprint,
+            "delete_previews": list(summary.delete_previews),
+            "blocked": summary.blocked,
+            "requires_new_plan": summary.requires_new_plan,
         }
     if isinstance(summary, PlaylistTaskSummary):
         return {
@@ -591,6 +607,11 @@ def summary_from_dict(
                 TaskDiagnostic(path=item["path"], kind=item["kind"], message=item["message"])
                 for item in data["diagnostics"]
             ),
+            plan_id=data.get("plan_id"),
+            plan_fingerprint=data.get("plan_fingerprint"),
+            delete_previews=tuple(data.get("delete_previews", ())),
+            blocked=bool(data.get("blocked", False)),
+            requires_new_plan=bool(data.get("requires_new_plan", False)),
         )
     if kind is TaskKind.PLAYLIST_SCAN:
         if version != PLAYLIST_PAYLOAD_VERSION or "candidates" not in data:

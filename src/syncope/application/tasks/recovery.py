@@ -7,7 +7,7 @@ new scan is always a new task with a new id.
 
 from __future__ import annotations
 
-from syncope.application.dto.tasks import TaskEventDraft, TaskEventType, TaskRecord
+from syncope.application.dto.tasks import TaskEventDraft, TaskEventType, TaskKind, TaskRecord
 from syncope.application.tasks.diagnostics import executor_lost_error
 from syncope.application.tasks.ports import Clock, TaskUnitOfWorkFactory
 
@@ -18,6 +18,8 @@ async def recover_unfinished(uow_factory: TaskUnitOfWorkFactory, clock: Clock) -
     recovered: list[TaskRecord] = []
     async with uow_factory() as uow:
         for record in await uow.tasks.list_unfinished():
+            if record.kind is TaskKind.SYNC_APPLY:
+                await uow.sync.recover_apply(record.task_id, "sync_executor_lost")
             interrupted = record.interrupt(now, executor_lost_error())
             await uow.tasks.transition(
                 interrupted,

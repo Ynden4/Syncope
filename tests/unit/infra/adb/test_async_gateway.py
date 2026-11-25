@@ -410,3 +410,29 @@ def test_shell_status_is_separate_from_payload() -> None:
             await gateway.close()
 
     asyncio.run(_with_server(scenario))  # type: ignore[arg-type]
+
+
+def test_bounded_shell_reads_until_eof_and_rejects_partial_results() -> None:
+    async def scenario(server: FakeAdbServer, port: int) -> None:
+        server.shell_output = b"a\x00b\x1eSYNCOPE_STATUS:0"
+        gateway = AsyncAdbGateway("SERIAL", port=port, read_timeout=1)
+        try:
+            result = await gateway.shell_bounded("find", timeout=1, max_bytes=1024)
+            assert result.output == b"a\x00b"
+            assert result.status == 0
+
+            server.shell_output = b"x" * 4096 + b"\x1eSYNCOPE_STATUS:0"
+            with pytest.raises(AdbProtocolError):
+                await gateway.shell_bounded("find", timeout=1, max_bytes=128)
+
+            server.shell_output = b"no status"
+            with pytest.raises(AdbProtocolError):
+                await gateway.shell_bounded("find", timeout=1, max_bytes=1024)
+
+            server.shell_output = b"payload\x1eSYNCOPE_STATUS:oops"
+            with pytest.raises(AdbProtocolError):
+                await gateway.shell_bounded("find", timeout=1, max_bytes=1024)
+        finally:
+            await gateway.close()
+
+    asyncio.run(_with_server(scenario))  # type: ignore[arg-type]
