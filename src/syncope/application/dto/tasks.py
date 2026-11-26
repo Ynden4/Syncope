@@ -963,6 +963,7 @@ class TaskPage:
     def __post_init__(self) -> None:
         object.__setattr__(self, "items", tuple(self.items))
 
+
 PLAYLIST_SYNC_PAYLOAD_VERSION = 1
 """Version of the playlist discovery/planning/apply payloads."""
 
@@ -1104,7 +1105,11 @@ class PlaylistSyncTaskSummary:
             raise InvalidTaskDataError("playlist sync summary counters exceed their totals")
         if self.failed + self.uncertain > self.writes_total:
             raise InvalidTaskDataError("playlist sync failure counters exceed the write total")
-        if not isinstance(self.complete, bool) or not isinstance(self.blocked, bool) or not isinstance(self.requires_new_plan, bool):
+        if (
+            not isinstance(self.complete, bool)
+            or not isinstance(self.blocked, bool)
+            or not isinstance(self.requires_new_plan, bool)
+        ):
             raise InvalidTaskDataError("playlist sync summary flags must be booleans")
         if self.duration_seconds < 0 or not math.isfinite(self.duration_seconds):
             raise InvalidTaskDataError("playlist sync duration must be finite and non-negative")

@@ -86,9 +86,7 @@ def make_track(
 ) -> Track:
     location = make_location(device, path)
     full_hash = (
-        FileHash(digest=digest_value or digest(data), hashed_bytes=len(data), prefix_bytes=None)
-        if with_hash
-        else None
+        FileHash(digest=digest_value or digest(data), hashed_bytes=len(data), prefix_bytes=None) if with_hash else None
     )
     observation = TrackLocationObservation(
         location=location,
@@ -343,9 +341,7 @@ def test_read_copy_uses_bytes_not_the_imported_entry_subset() -> None:
             PC_AUDIO: (b"audio", NOW),
         },
     )
-    copy = asyncio.run(
-        reads.read_copy(entry, transport, make_location("pc", PC_PLAYLIST))
-    )
+    copy = asyncio.run(reads.read_copy(entry, transport, make_location("pc", PC_PLAYLIST)))
     assert [occurrence.location.raw_path for occurrence in copy.occurrences] == [PC_AUDIO]
     assert copy.occurrences[0].extinf == "#EXTINF:1,Title"
     assert copy.evidence.sha256 == digest(b"#EXTM3U\n#EXTINF:1,Title\nC:\\Music\\A.flac\n")
@@ -355,7 +351,9 @@ def test_read_copy_uses_bytes_not_the_imported_entry_subset() -> None:
 def test_read_copy_blocks_a_skipped_entry() -> None:
     reads, _uow, _reader = make_reads(owners={}, reader_data=b"#EXTM3U\nC:\\Music\\A.flac\n")
     entry = make_entry("pc")
-    transport = FakeTransport(entry.device, {PC_PLAYLIST: (b"#EXTM3U\nC:\\Music\\A.flac\n", NOW), PC_AUDIO: (b"audio", NOW)})
+    transport = FakeTransport(
+        entry.device, {PC_PLAYLIST: (b"#EXTM3U\nC:\\Music\\A.flac\n", NOW), PC_AUDIO: (b"audio", NOW)}
+    )
     with pytest.raises(PlaylistCopyUnresolvedError) as caught:
         asyncio.run(reads.read_copy(entry, transport, make_location("pc", PC_PLAYLIST)))
     assert caught.value.line == 2
@@ -512,9 +510,7 @@ def test_translation_uses_the_exact_canonical_route() -> None:
         track_id=TrackId("pc-track"),
         line=1,
     )
-    translated = asyncio.run(
-        reads.translate_occurrence(occurrence, context, source_digest=digest(b"audio"))
-    )
+    translated = asyncio.run(reads.translate_occurrence(occurrence, context, source_digest=digest(b"audio")))
     assert translated.location.raw_path == PHONE_AUDIO
     assert translated.track_id == TrackId("phone-track")
 
@@ -557,12 +553,8 @@ def test_translation_chooses_the_target_root_for_identical_mirrors() -> None:
         "phone",
         kind=DeviceKind.ANDROID,
         roots=(
-            DeviceRoot(
-                raw="/storage/emulated/0/Music", slot="music"
-            ),
-            DeviceRoot(
-                raw=second_root, slot="music"
-            ),
+            DeviceRoot(raw="/storage/emulated/0/Music", slot="music"),
+            DeviceRoot(raw=second_root, slot="music"),
         ),
     )
     phone_transport._device = phone_entry.device
@@ -574,9 +566,7 @@ def test_translation_chooses_the_target_root_for_identical_mirrors() -> None:
     mirror_track = make_track("phone", f"{second_root}/A.flac", b"audio", track_id="mirror-track")
     reads, _uow, _reader = make_reads(owners=owners_for(pc_track, phone_track, mirror_track))
     occurrence = TrackOccurrence(location=make_location("pc", PC_AUDIO), track_id=TrackId("pc-track"), line=1)
-    translated = asyncio.run(
-        reads.translate_occurrence(occurrence, context, source_digest=digest(b"audio"))
-    )
+    translated = asyncio.run(reads.translate_occurrence(occurrence, context, source_digest=digest(b"audio")))
     assert translated.location.raw_path == PHONE_AUDIO
 
 
@@ -587,12 +577,8 @@ def test_translation_blocks_multiple_destinations_without_verified_content() -> 
         "phone",
         kind=DeviceKind.ANDROID,
         roots=(
-            DeviceRoot(
-                raw="/storage/emulated/0/Music", slot="music"
-            ),
-            DeviceRoot(
-                raw=second_root, slot="music"
-            ),
+            DeviceRoot(raw="/storage/emulated/0/Music", slot="music"),
+            DeviceRoot(raw=second_root, slot="music"),
         ),
     )
     phone_transport._device = phone_entry.device

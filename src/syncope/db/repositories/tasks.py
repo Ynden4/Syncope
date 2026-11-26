@@ -148,7 +148,8 @@ class SqlTaskJournalRepository:
             | MatchingTaskProgress
             | SyncTaskProgress
             | PlaylistSyncTaskProgress
-        ),        now: datetime,
+        ),
+        now: datetime,
     ) -> bool:
         """Update counters only for a running task; returns whether a row changed."""
         result = await self._session.execute(

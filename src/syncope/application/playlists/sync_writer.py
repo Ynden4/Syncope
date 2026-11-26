@@ -236,8 +236,7 @@ class PlaylistSyncWriter:
     @staticmethod
     def _fail_all(writes: tuple[PlaylistWrite, ...], code: str) -> tuple[ApplyStepOutcome, ...]:
         return tuple(
-            ApplyStepOutcome(index, PlaylistSyncStepState.FAILED, code, None)
-            for index, _write in enumerate(writes)
+            ApplyStepOutcome(index, PlaylistSyncStepState.FAILED, code, None) for index, _write in enumerate(writes)
         )
 
 

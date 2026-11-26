@@ -108,12 +108,7 @@ def test_render_uses_native_absolute_paths_and_preserves_extinf() -> None:
         RenderableEntry(location=make_location("pc", r"C:\Music\Album\two.flac")),
     )
     output = render_m3u8(windows_device(), windows_playlist(), entries)
-    assert output == (
-        b"#EXTM3U\n"
-        b"#EXTINF:123,Artist - Title\n"
-        b"C:\\Music\\Album\\one.flac\n"
-        b"C:\\Music\\Album\\two.flac\n"
-    )
+    assert output == (b"#EXTM3U\n#EXTINF:123,Artist - Title\nC:\\Music\\Album\\one.flac\nC:\\Music\\Album\\two.flac\n")
     assert not output.startswith(b"\xef\xbb\xbf")
     assert output.endswith(b"\n")
 
@@ -125,7 +120,7 @@ def test_render_supports_unicode_and_whitespace_in_names() -> None:
     )
     output = render_m3u8(windows_device(), windows_playlist(), entries)
     assert r"C:\Music\Álbum\Ünicode - file name.flac".encode() in output
-    assert br"C:\Music\Album\Leading space.flac" in output
+    assert rb"C:\Music\Album\Leading space.flac" in output
     parsed = parse_renderable_m3u8(output, max_entries=10)
     assert [line.location for line in parsed] == [
         r"C:\Music\Álbum\Ünicode - file name.flac",

@@ -78,7 +78,6 @@ MAX_PLANNED_READ_BYTES = 64 * 1024 * 1024
 MAX_DEDUPE_FILE_BYTES = 512 * 1024 * 1024
 
 
-
 @dataclass(frozen=True, slots=True)
 class FrozenPlaylistPair:
     """One selected pair with frozen mode, refs and prepare-time issues."""
@@ -119,9 +118,7 @@ class PlaylistSyncPreparation:
         object.__setattr__(self, "pairs", tuple(self.pairs))
         if self.left_entry.device_id == self.right_entry.device_id:
             raise InvalidRequestError("a playlist plan requires two different devices")
-        if self.requested_pair_id is not None and self.requested_pair_id not in {
-            pair.pair_id for pair in self.pairs
-        }:
+        if self.requested_pair_id is not None and self.requested_pair_id not in {pair.pair_id for pair in self.pairs}:
             raise InvalidRequestError("requested playlist pair is absent from the scope")
 
 
@@ -773,11 +770,7 @@ class PlaylistSyncPlanner:
         size_paths: dict[int, set[str]] = {}
         for candidate in candidates:
             size_paths.setdefault(candidate.size, set()).add(candidate.path_key)
-        need_hash = {
-            candidate.path_key
-            for candidate in candidates
-            if len(size_paths[candidate.size]) > 1
-        }
+        need_hash = {candidate.path_key for candidate in candidates if len(size_paths[candidate.size]) > 1}
         digests: dict[str, str | None] = {}
         for candidate in candidates:
             if candidate.path_key not in need_hash or candidate.path_key in digests:

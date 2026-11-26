@@ -166,7 +166,9 @@ class PlaylistSyncExecutor:
             if stored is None:
                 raise PlaylistPlanInvalidError(f"playlist sync plan is missing or unusable: {plan_id!r}")
             plan = stored.plan
-            writes = tuple(sorted(plan.writes, key=lambda write: (write.pair_id, write.target.location.device_id.value)))
+            writes = tuple(
+                sorted(plan.writes, key=lambda write: (write.pair_id, write.target.location.device_id.value))
+            )
             observations: list[InspectObservation] = []
             exported: list[str] = []
             for index, write in enumerate(writes):

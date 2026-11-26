@@ -17,6 +17,7 @@ def test_runtime_builds_playlist_sync_service(tmp_path: Path) -> None:
         "schema_version: 1\npairs: []\n",
         encoding="utf-8",
     )
+
     async def run() -> None:
         async with open_runtime(
             config_path=str(config_path),

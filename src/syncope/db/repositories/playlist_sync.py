@@ -93,7 +93,8 @@ class SqlPlaylistSyncRepository:
                     code=None,
                     backup=None,
                     backup_sha256=None,
-                    observation=None,                )
+                    observation=None,
+                )
             )
 
         await self._session.flush()
@@ -240,7 +241,8 @@ class SqlPlaylistSyncRepository:
                         code=None,
                         backup=None,
                         backup_sha256=None,
-                        observation=None,                    )
+                        observation=None,
+                    )
                 )
         await self._session.flush()
         return True
@@ -326,7 +328,8 @@ class SqlPlaylistSyncRepository:
             raise PlaylistPlanInvalidError("stored playlist backup digest does not match")
         return bytes(row.backup)
 
-    async def transition_step(        self,
+    async def transition_step(
+        self,
         plan_id: str,
         index: int,
         expected: PlaylistSyncStepState,
@@ -350,9 +353,7 @@ class SqlPlaylistSyncRepository:
             .execution_options(synchronize_session=False)
         )
         if result.scalar_one_or_none() is None:
-            raise PlaylistPlanStaleError(
-                f"playlist sync step {index} of {plan_id} no longer matches {expected.value}"
-            )
+            raise PlaylistPlanStaleError(f"playlist sync step {index} of {plan_id} no longer matches {expected.value}")
         await self._session.flush()
 
     async def list_steps(self, plan_id: str) -> tuple[PlaylistSyncStepRecord, ...]:
@@ -400,7 +401,8 @@ class SqlPlaylistSyncRepository:
         """Plan-compatible alias for `record_observation`."""
         await self.record_observation(plan_id, index, observation)
 
-    async def record_observation(        self,
+    async def record_observation(
+        self,
         plan_id: str,
         index: int,
         observation: PlaylistSyncObservation,
@@ -515,9 +517,7 @@ class SqlPlaylistSyncRepository:
 
     async def recover_apply(self, apply_task_id: TaskId, code: str) -> None:
         """Mark every running step of one lost apply task uncertain; no I/O."""
-        plan_ids = select(PlaylistSyncPlanRow.plan_id).where(
-            PlaylistSyncPlanRow.apply_task_id == apply_task_id.value
-        )
+        plan_ids = select(PlaylistSyncPlanRow.plan_id).where(PlaylistSyncPlanRow.apply_task_id == apply_task_id.value)
         await self._session.execute(
             update(PlaylistSyncStepRow)
             .where(

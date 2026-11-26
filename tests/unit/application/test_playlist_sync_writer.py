@@ -70,6 +70,7 @@ class FakeReads:
     async def read_playlist_bytes(self, entry, transport, location, expected, *, max_bytes: int) -> bytes:
         del entry, transport, location, expected, max_bytes
         return self.current
+
     async def verify_audio_guard(self, *args: object, **kwargs: object) -> bool:
         self.guard_checks += 1
         return self.guard_ok
@@ -109,9 +110,7 @@ def test_writer_preflights_guards_then_replaces_and_postchecks() -> None:
     publisher = FakePublisher(data=b"audio", reads=reads)
     writer = PlaylistSyncWriter(cast(PlaylistSyncReads, reads), lambda device: publisher)
     outcomes = asyncio.run(writer.apply(plan, devices()))
-    assert outcomes == (
-        type(outcomes[0])(0, PlaylistSyncStepState.DONE, None, PlaylistSyncObservation.PUBLISHED),
-    )
+    assert outcomes == (type(outcomes[0])(0, PlaylistSyncStepState.DONE, None, PlaylistSyncObservation.PUBLISHED),)
     assert reads.guard_checks == 1
     request = publisher.requests[0]
     assert request.output == output
@@ -140,7 +139,9 @@ def test_writer_blocks_all_writes_when_the_playlist_fact_is_stale() -> None:
 
 def test_writer_reports_unavailable_and_postcheck_failures() -> None:
     plan = plan_with_write()
-    writer = PlaylistSyncWriter(cast(PlaylistSyncReads, FakeReads(post_size=0)), lambda device: FakePublisher(supported=False))
+    writer = PlaylistSyncWriter(
+        cast(PlaylistSyncReads, FakeReads(post_size=0)), lambda device: FakePublisher(supported=False)
+    )
     outcomes = asyncio.run(writer.apply(plan, devices()))
     assert outcomes[0].code == "replace_unavailable"
 

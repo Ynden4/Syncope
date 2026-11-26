@@ -923,9 +923,7 @@ class TaskManager:
                 playlist_preparation=preparation,
             )
             self._executions[task_id] = execution
-            execution.task = asyncio.create_task(
-                self._run(execution), name=f"syncope-playlist-plan-{task_id.value}"
-            )
+            execution.task = asyncio.create_task(self._run(execution), name=f"syncope-playlist-plan-{task_id.value}")
             return record
 
     async def submit_playlist_sync_apply(
@@ -1005,9 +1003,7 @@ class TaskManager:
                 playlist_plan=plan,
             )
             self._executions[task_id] = execution
-            execution.task = asyncio.create_task(
-                self._run(execution), name=f"syncope-playlist-apply-{task_id.value}"
-            )
+            execution.task = asyncio.create_task(self._run(execution), name=f"syncope-playlist-apply-{task_id.value}")
             return record
 
     async def inspect_playlist_sync(
@@ -1400,14 +1396,10 @@ class TaskManager:
 
         return on_progress
 
-    def _playlist_sync_progress_callback(
-        self, execution: _Execution
-    ) -> Callable[[PlaylistSyncTaskProgress], None]:
+    def _playlist_sync_progress_callback(self, execution: _Execution) -> Callable[[PlaylistSyncTaskProgress], None]:
         def on_progress(progress: PlaylistSyncTaskProgress) -> None:
             current = execution.latest
-            execution.latest = (
-                current.merged(progress) if isinstance(current, PlaylistSyncTaskProgress) else progress
-            )
+            execution.latest = current.merged(progress) if isinstance(current, PlaylistSyncTaskProgress) else progress
             execution.journal_wakeup.set()
             execution.presenter_wakeup.set()
 
@@ -1668,9 +1660,7 @@ class TaskManager:
                 duration = (now - (current.started_at or current.created_at)).total_seconds()
                 report = result.report
                 pairs = len(report.proposals)
-                blocked = sum(
-                    1 for proposal in report.proposals if proposal.status in ("ambiguous", "unverified")
-                )
+                blocked = sum(1 for proposal in report.proposals if proposal.status in ("ambiguous", "unverified"))
                 discovery_summary = PlaylistSyncTaskSummary(
                     pairs_total=pairs,
                     pairs_done=pairs,

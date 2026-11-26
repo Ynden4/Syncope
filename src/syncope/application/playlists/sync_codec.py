@@ -208,12 +208,8 @@ def _pair(value: object, context: str) -> FrozenPairPlan:
         leader_device_id=None if leader is None else DeviceId(_string(leader, f"{context}.leader_device_id")),
         left=None if payload["left"] is None else _fact(payload["left"], f"{context}.left", digest_required=True),
         right=None if payload["right"] is None else _fact(payload["right"], f"{context}.right", digest_required=True),
-        left_duplicates=cast(
-            DuplicateMode, _string(payload["left_duplicates"], f"{context}.left_duplicates")
-        ),
-        right_duplicates=cast(
-            DuplicateMode, _string(payload["right_duplicates"], f"{context}.right_duplicates")
-        ),
+        left_duplicates=cast(DuplicateMode, _string(payload["left_duplicates"], f"{context}.left_duplicates")),
+        right_duplicates=cast(DuplicateMode, _string(payload["right_duplicates"], f"{context}.right_duplicates")),
         audio_guards=tuple(
             _guard(item, f"{context}.audio_guards[{index}]")
             for index, item in enumerate(_array(payload["audio_guards"], f"{context}.audio_guards"))
@@ -318,9 +314,7 @@ def _pair_payload(pair: FrozenPairPlan) -> dict[str, object]:
         "right_duplicates": pair.right_duplicates,
         "audio_guards": [_guard_payload(guard) for guard in sorted(pair.audio_guards, key=_guard_key)],
         "issues": [_issue_payload(issue) for issue in sorted(pair.issues, key=_issue_key)],
-        "duplicates": [
-            _duplicate_payload(duplicate) for duplicate in sorted(pair.duplicates, key=_duplicate_key)
-        ],
+        "duplicates": [_duplicate_payload(duplicate) for duplicate in sorted(pair.duplicates, key=_duplicate_key)],
     }
 
 

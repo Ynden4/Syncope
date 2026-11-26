@@ -108,7 +108,12 @@ def options_from_dict(data: dict[str, Any]) -> ScanOptions:
 
 
 def context_to_dict(
-    context: TaskContext | CatalogTaskContext | PlaylistTaskContext | MatchingTaskContext | SyncTaskContext | PlaylistSyncTaskContext,
+    context: TaskContext
+    | CatalogTaskContext
+    | PlaylistTaskContext
+    | MatchingTaskContext
+    | SyncTaskContext
+    | PlaylistSyncTaskContext,
 ) -> dict[str, Any]:
     """Request context: device, root mapping, options and config fingerprint."""
     if isinstance(context, PlaylistSyncTaskContext):
@@ -203,7 +208,14 @@ def context_from_dict(
     data: dict[str, Any],
     *,
     kind: TaskKind,
-) -> TaskContext | CatalogTaskContext | PlaylistTaskContext | MatchingTaskContext | SyncTaskContext | PlaylistSyncTaskContext:
+) -> (
+    TaskContext
+    | CatalogTaskContext
+    | PlaylistTaskContext
+    | MatchingTaskContext
+    | SyncTaskContext
+    | PlaylistSyncTaskContext
+):
     """Rebuild the stored request context using the task kind and payload version."""
     version = data.get("v")
     if kind in (TaskKind.PLAYLIST_DISCOVER, TaskKind.PLAYLIST_SYNC_PLAN, TaskKind.PLAYLIST_SYNC_APPLY):
@@ -336,7 +348,12 @@ def context_from_dict(
 
 
 def progress_to_dict(
-    progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress | PlaylistSyncTaskProgress,
+    progress: TaskProgress
+    | CatalogTaskProgress
+    | PlaylistTaskProgress
+    | MatchingTaskProgress
+    | SyncTaskProgress
+    | PlaylistSyncTaskProgress,
 ) -> dict[str, Any]:
     """Monotonic counters and the last observed path."""
     if isinstance(progress, PlaylistSyncTaskProgress):
@@ -412,7 +429,14 @@ def progress_from_dict(
     data: dict[str, Any],
     *,
     kind: TaskKind,
-) -> TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress | PlaylistSyncTaskProgress:
+) -> (
+    TaskProgress
+    | CatalogTaskProgress
+    | PlaylistTaskProgress
+    | MatchingTaskProgress
+    | SyncTaskProgress
+    | PlaylistSyncTaskProgress
+):
     """Rebuild a progress payload using the task kind and payload version."""
     version = data.get("v")
     if kind in (TaskKind.PLAYLIST_DISCOVER, TaskKind.PLAYLIST_SYNC_PLAN, TaskKind.PLAYLIST_SYNC_APPLY):
@@ -504,7 +528,12 @@ def progress_from_dict(
 
 
 def summary_to_dict(
-    summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary | SyncTaskSummary | PlaylistSyncTaskSummary,
+    summary: TaskSummary
+    | CatalogTaskSummary
+    | PlaylistTaskSummary
+    | MatchingTaskSummary
+    | SyncTaskSummary
+    | PlaylistSyncTaskSummary,
 ) -> dict[str, Any]:
     """Final counters with bounded diagnostics."""
     if isinstance(summary, PlaylistSyncTaskSummary):
@@ -631,7 +660,14 @@ def summary_from_dict(
     data: dict[str, Any],
     *,
     kind: TaskKind,
-) -> TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary | SyncTaskSummary | PlaylistSyncTaskSummary:
+) -> (
+    TaskSummary
+    | CatalogTaskSummary
+    | PlaylistTaskSummary
+    | MatchingTaskSummary
+    | SyncTaskSummary
+    | PlaylistSyncTaskSummary
+):
     """Rebuild a summary payload using the task kind and payload version."""
     version = data.get("v")
     if kind in (TaskKind.PLAYLIST_DISCOVER, TaskKind.PLAYLIST_SYNC_PLAN, TaskKind.PLAYLIST_SYNC_APPLY):

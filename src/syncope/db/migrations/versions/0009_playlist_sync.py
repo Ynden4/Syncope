@@ -201,8 +201,7 @@ def downgrade() -> None:
     )
     op.execute(
         sa.text(
-            "DELETE FROM task_journal WHERE kind IN "
-            "('playlist_discover', 'playlist_sync_plan', 'playlist_sync_apply')"
+            "DELETE FROM task_journal WHERE kind IN ('playlist_discover', 'playlist_sync_plan', 'playlist_sync_apply')"
         )
     )
     op.drop_table("playlist_scan_reports")

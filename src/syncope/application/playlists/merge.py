@@ -123,7 +123,9 @@ def _counts(identities: Sequence[str]) -> Counter[str]:
     return Counter(identities)
 
 
-def _validate_identities(identities: Sequence[str], occurrences: Sequence[TrackOccurrence], name: str) -> tuple[str, ...]:
+def _validate_identities(
+    identities: Sequence[str], occurrences: Sequence[TrackOccurrence], name: str
+) -> tuple[str, ...]:
     items = tuple(identities)
     if len(items) != len(occurrences):
         raise InvalidPlaylistSyncPlanError(f"{name} identities must align with occurrences")
@@ -243,9 +245,7 @@ def dedupe_occurrences(candidates: Sequence[DedupeCandidate], *, mode: Duplicate
         kept = kept_by_root.setdefault(root, index)
         if kept == index:
             continue
-        evidence: DuplicateEvidence = (
-            "same_path" if items[kept].path_key == candidate.path_key else "full_sha256"
-        )
+        evidence: DuplicateEvidence = "same_path" if items[kept].path_key == candidate.path_key else "full_sha256"
         duplicates.append(
             DuplicateOccurrence(
                 kept_position=kept,

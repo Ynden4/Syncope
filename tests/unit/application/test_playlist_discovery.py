@@ -87,8 +87,13 @@ def test_content_score_requires_complete_lists_and_two_shared_identities() -> No
         )
         == 0
     )
-    assert content_score_bps(frozenset({"a", "b"}), frozenset({"a", "b"}), left_complete=False, right_complete=True) == 0
-    assert content_score_bps(frozenset({"a", "b"}), frozenset({"a", "b"}), left_complete=True, right_complete=True) == 10_000
+    assert (
+        content_score_bps(frozenset({"a", "b"}), frozenset({"a", "b"}), left_complete=False, right_complete=True) == 0
+    )
+    assert (
+        content_score_bps(frozenset({"a", "b"}), frozenset({"a", "b"}), left_complete=True, right_complete=True)
+        == 10_000
+    )
 
 
 def test_discovery_matches_road_trip_names() -> None:
@@ -162,7 +167,9 @@ def test_discovery_skips_reserved_sides() -> None:
     left = candidate("Road Trip", reserved=True)
     right = candidate("Road-Trip", device="phone")
     assert score_playlist_pairs((left,), (right,)) == ()
-    assert score_playlist_pairs((candidate("Road Trip"),), (candidate("Road-Trip", device="phone", reserved=True),)) == ()
+    assert (
+        score_playlist_pairs((candidate("Road Trip"),), (candidate("Road-Trip", device="phone", reserved=True),)) == ()
+    )
 
 
 def test_discovery_reports_unverified_candidates_as_not_savable() -> None:

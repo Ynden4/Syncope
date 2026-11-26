@@ -532,7 +532,9 @@ class PlaylistSyncReads:
                 continue
         if not candidates:
             return None
-        evidence = await self._evidence.observe(context.destination_transport, context.destination_device, tuple(candidates))
+        evidence = await self._evidence.observe(
+            context.destination_transport, context.destination_device, tuple(candidates)
+        )
         present = tuple(
             (candidate, fact) for candidate, fact in zip(candidates, evidence, strict=True) if fact is not None
         )
@@ -557,8 +559,7 @@ class PlaylistSyncReads:
             digests = {item[3] for item in viable}
             if None in digests or len(digests) != 1:
                 raise PlaylistTranslationError(
-                    f"multiple destination copies without identical verified content: "
-                    f"{occurrence.location.raw_path!r}",
+                    f"multiple destination copies without identical verified content: {occurrence.location.raw_path!r}",
                     code="track_ambiguous",
                 )
             target_location: DeviceLocation | None = None

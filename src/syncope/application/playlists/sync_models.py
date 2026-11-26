@@ -364,9 +364,7 @@ class FrozenPlaylistPlan:
                 raise InvalidPlaylistSyncPlanError("a write target must not be repeated")
             targets.add(key)
             if not any(
-                fact is not None
-                and fact.location == write.target.location
-                and fact.sha256 == write.target.sha256
+                fact is not None and fact.location == write.target.location and fact.sha256 == write.target.sha256
                 for fact in (target_pair.left, target_pair.right)
             ):
                 raise InvalidPlaylistSyncPlanError("a write target must be one of the pair's proven copies")
@@ -432,8 +430,10 @@ __all__ = [
     "TrackOccurrence",
 ]
 
+
 class PlaylistPlanLimitError(PlaylistSyncError):
     """A whole-plan input or output cap would be exceeded."""
+
 
 class PlaylistSyncStepState(StrEnum):
     """Durable per-write execution state."""
@@ -473,6 +473,7 @@ class PlaylistSyncStepRecord:
     code: str | None
     observation: PlaylistSyncObservation | None
     backup_sha256: str | None = None
+
 
 @dataclass(frozen=True, slots=True)
 class PlaylistSyncGuardRecord:

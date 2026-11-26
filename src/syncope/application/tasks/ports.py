@@ -80,7 +80,8 @@ class TaskJournalProtocol(Protocol):
             | MatchingTaskProgress
             | SyncTaskProgress
             | PlaylistSyncTaskProgress
-        ),        now: datetime,
+        ),
+        now: datetime,
     ) -> bool:
         """Store intermediate progress only while the task is running."""
         ...
@@ -123,6 +124,7 @@ class TaskUnitOfWorkProtocol(Protocol):
     tasks: TaskJournalProtocol
     sync: SyncPlanRepositoryProtocol
     playlist_sync: PlaylistSyncRepositoryProtocol
+
     async def __aenter__(self) -> Self: ...
 
     async def __aexit__(self, exc_type: object, exc: object, traceback: object) -> None: ...

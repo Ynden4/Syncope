@@ -42,7 +42,9 @@ from syncope.domain.tracks.models import TrackId
 CREATED = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
 
-def occurrence(device: str, path: str, line: int, *, track_id: str | None = None, extinf: str | None = None) -> TrackOccurrence:
+def occurrence(
+    device: str, path: str, line: int, *, track_id: str | None = None, extinf: str | None = None
+) -> TrackOccurrence:
     return TrackOccurrence(
         location=make_location(device, path),
         track_id=TrackId(track_id or f"track-{device}-{line}"),

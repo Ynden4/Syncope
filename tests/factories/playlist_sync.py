@@ -52,9 +52,7 @@ def make_track(
 ) -> Track:
     location = make_location(device, path)
     full_hash = (
-        FileHash(digest=digest_value or sha(data), hashed_bytes=len(data), prefix_bytes=None)
-        if with_hash
-        else None
+        FileHash(digest=digest_value or sha(data), hashed_bytes=len(data), prefix_bytes=None) if with_hash else None
     )
     observation = TrackLocationObservation(
         location=location,

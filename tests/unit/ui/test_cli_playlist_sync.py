@@ -35,9 +35,7 @@ def test_playlists_sync_nested_arguments() -> None:
     assert plan.pair == "pair-1"
     apply = build_parser().parse_args(["playlists", "sync", "apply", "0" * 32])
     assert apply.action == "apply" and apply.plan_id == "0" * 32
-    inspect = build_parser().parse_args(
-        ["playlists", "sync", "inspect", "0" * 32, "--backup-dir", "C:\\backup"]
-    )
+    inspect = build_parser().parse_args(["playlists", "sync", "inspect", "0" * 32, "--backup-dir", "C:\\backup"])
     assert inspect.action == "inspect" and inspect.backup_dir == "C:\\backup"
 
 
