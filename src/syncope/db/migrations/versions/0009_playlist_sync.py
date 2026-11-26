@@ -11,6 +11,9 @@ from alembic import op
 
 _KIND_CHECK = "ck_task_journal_kind_valid"
 _BACKUP = "_syncope_task_journal_events_backup_0009"
+_EVENT_COLUMNS = "id, task_id, sequence, timestamp, event_type, payload"
+_PLAN_COLUMNS = "plan_id, plan_task_id, artifact, artifact_sha256, apply_task_id"
+_STEP_COLUMNS = "plan_id, action_index, state, code, observation"
 _OLD_KINDS = "kind IN ('device_scan', 'catalog_scan', 'playlist_scan', 'matching', 'sync_plan', 'sync_apply')"
 _NEW_KINDS = (
     "kind IN ('device_scan', 'catalog_scan', 'playlist_scan', 'matching', "
@@ -23,19 +26,26 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
-def _backup_events() -> None:
-    op.execute(sa.text(f"CREATE TABLE {_BACKUP} AS SELECT * FROM task_journal_events"))
+def _backup_table(table: str, backup: str) -> None:
+    op.execute(sa.text(f"CREATE TABLE {backup} AS SELECT * FROM {table}"))
 
 
-def _restore_events() -> None:
-    op.execute(sa.text("DELETE FROM task_journal_events"))
-    op.execute(
-        sa.text(
-            f"INSERT INTO task_journal_events (id, task_id, sequence, timestamp, event_type, payload) "
-            f"SELECT id, task_id, sequence, timestamp, event_type, payload FROM {_BACKUP}"
-        )
-    )
-    op.execute(sa.text(f"DROP TABLE {_BACKUP}"))
+def _restore_table(table: str, backup: str, columns: str) -> None:
+    op.execute(sa.text(f"DELETE FROM {table}"))
+    op.execute(sa.text(f"INSERT INTO {table} ({columns}) SELECT {columns} FROM {backup}"))
+    op.execute(sa.text(f"DROP TABLE {backup}"))
+
+
+def _backup_existing_children() -> None:
+    _backup_table("task_journal_events", _BACKUP)
+    _backup_table("sync_steps", "_syncope_sync_steps_backup_0009")
+    _backup_table("sync_plans", "_syncope_sync_plans_backup_0009")
+
+
+def _restore_existing_children() -> None:
+    _restore_table("sync_plans", "_syncope_sync_plans_backup_0009", _PLAN_COLUMNS)
+    _restore_table("sync_steps", "_syncope_sync_steps_backup_0009", _STEP_COLUMNS)
+    _restore_table("task_journal_events", _BACKUP, _EVENT_COLUMNS)
 
 
 def _replace_kind_check(expression: str) -> None:
@@ -45,9 +55,12 @@ def _replace_kind_check(expression: str) -> None:
 
 
 def upgrade() -> None:
-    _backup_events()
+    _backup_existing_children()
     _replace_kind_check(_NEW_KINDS)
-    _restore_events()
+    _restore_existing_children()
+    violations = op.get_bind().execute(sa.text("PRAGMA foreign_key_check")).fetchall()
+    if violations:
+        raise RuntimeError(f"foreign key violations after playlist sync migration: {violations!r}")
     op.create_table(
         "playlist_sync_plans",
         sa.Column("plan_id", sa.Text(), primary_key=True),
@@ -181,6 +194,13 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.execute(
         sa.text(
+            "DELETE FROM task_journal_events WHERE task_id IN "
+            "(SELECT task_id FROM task_journal WHERE kind IN "
+            "('playlist_discover', 'playlist_sync_plan', 'playlist_sync_apply'))"
+        )
+    )
+    op.execute(
+        sa.text(
             "DELETE FROM task_journal WHERE kind IN "
             "('playlist_discover', 'playlist_sync_plan', 'playlist_sync_apply')"
         )
@@ -193,6 +213,9 @@ def downgrade() -> None:
     op.drop_table("playlist_sync_audio_guards")
     op.drop_table("playlist_sync_steps")
     op.drop_table("playlist_sync_plans")
-    _backup_events()
+    _backup_existing_children()
     _replace_kind_check(_OLD_KINDS)
-    _restore_events()
+    _restore_existing_children()
+    violations = op.get_bind().execute(sa.text("PRAGMA foreign_key_check")).fetchall()
+    if violations:
+        raise RuntimeError(f"foreign key violations after playlist sync downgrade: {violations!r}")

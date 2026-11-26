@@ -20,6 +20,8 @@ async def recover_unfinished(uow_factory: TaskUnitOfWorkFactory, clock: Clock) -
         for record in await uow.tasks.list_unfinished():
             if record.kind is TaskKind.SYNC_APPLY:
                 await uow.sync.recover_apply(record.task_id, "sync_executor_lost")
+            elif record.kind is TaskKind.PLAYLIST_SYNC_APPLY:
+                await uow.playlist_sync.recover_apply(record.task_id, "playlist_executor_lost")
             interrupted = record.interrupt(now, executor_lost_error())
             await uow.tasks.transition(
                 interrupted,

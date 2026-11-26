@@ -16,7 +16,7 @@ from typing import Protocol
 from syncope.application.devices.ports import DeviceRegistryProtocol, DeviceTransportProviderProtocol
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.playlists import PlaylistHeader
-from syncope.application.errors import DeviceDisabledError, InvalidRequestError
+from syncope.application.errors import DeviceDisabledError, InvalidRequestError, UnknownDeviceError
 from syncope.application.playlists.discovery import (
     DiscoveryLimitError,
     PlaylistCandidate,
@@ -39,7 +39,8 @@ from syncope.config.pairs import (
 )
 from syncope.domain.devices.models import DeviceId, DeviceKind, path_key
 from syncope.domain.devices.ports import BaseDevice
-from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.paths.models import DeviceLocation, location_keys
+from syncope.domain.playlists.paths import resolve_playlist_entry
 from syncope.exceptions import DomainError
 
 
@@ -74,12 +75,29 @@ class DiscoveryReport:
             raise ValueError("complete must be a boolean")
 
 
-def _reserved_sides(snapshot: PlaylistPairsConfig) -> set[tuple[str, str]]:
+def _reserved_sides(
+    snapshot: PlaylistPairsConfig,
+    registry: DeviceRegistryProtocol,
+) -> set[tuple[str, str]]:
     reserved: set[tuple[str, str]] = set()
     for pair in snapshot.pairs:
         for device_id, ref in pair.refs.items():
-            kind = infer_device_kind(ref.path)
-            reserved.add((device_id, path_key(kind, ref.path)))
+            try:
+                entry = registry.get(DeviceId(device_id))
+            except UnknownDeviceError:
+                entry = None
+            if entry is not None and entry.device is not None:
+                try:
+                    location = DeviceLocation(device_id=DeviceId(device_id), raw_path=ref.path)
+                    resolved = resolve_playlist_entry(ref.path, device=entry.device, playlist_location=location)
+                except DomainError:
+                    kind = infer_device_kind(ref.path)
+                    reserved.add((device_id, path_key(kind, ref.path)))
+                else:
+                    reserved.add((resolved.device_id.value, location_keys(resolved).path_key))
+            else:
+                kind = infer_device_kind(ref.path)
+                reserved.add((device_id, path_key(kind, ref.path)))
     return reserved
 
 
@@ -146,7 +164,7 @@ class PlaylistPairDiscovery:
             raise PlaylistDiscoveryError(right_reason)
 
         snapshot = await self._pairs_store.load_or_empty()
-        reserved = _reserved_sides(snapshot)
+        reserved = _reserved_sides(snapshot, self._registry)
 
         left_lease = await self._provider.acquire(left_entry)
         try:
@@ -180,7 +198,7 @@ class PlaylistPairDiscovery:
         eligible = tuple(proposal for proposal in proposals if proposal.status == "eligible")
         rows = tuple(sorted((_row_for(proposal, left_entry.kind) for proposal in eligible), key=lambda row: row.id))
         if save and rows:
-            self._validate_save_snapshot(snapshot, rows)
+            self._validate_save_snapshot(snapshot, rows, reserved)
             await self._pairs_store.merge_auto(rows, complete=False)
         return DiscoveryReport(
             proposals=proposals,
@@ -245,9 +263,12 @@ class PlaylistPairDiscovery:
         return tuple(candidates), complete
 
     @staticmethod
-    def _validate_save_snapshot(snapshot: PlaylistPairsConfig, rows: Sequence[PlaylistPairConfig]) -> None:
+    def _validate_save_snapshot(
+        snapshot: PlaylistPairsConfig,
+        rows: Sequence[PlaylistPairConfig],
+        existing_keys: set[tuple[str, str]],
+    ) -> None:
         existing_ids = {pair.id for pair in snapshot.pairs}
-        existing_keys = _reserved_sides(snapshot)
         seen_ids: set[str] = set()
         seen_keys: set[tuple[str, str]] = set()
         for row in rows:

@@ -1,6 +1,6 @@
-﻿# Architectural Decision Records (ADRs)
+# Architectural Decision Records (ADRs)
 
-The records are derived from [`../Р±Р°Р·РѕРІР°СЏ РєРѕРЅС†РµРїС†РёСЏ.txt`](../%D0%B1%D0%B0%D0%B7%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BA%D0%BE%D0%BD%D1%86%D0%B5%D0%BF%D1%86%D0%B8%D1%8F.txt) (RU, "Base Concept"). The source document is not edited: changes to the specified stack are captured in separate ADRs (see 0014).
+The records are derived from [`../базовая концепция.txt`](../%D0%B1%D0%B0%D0%B7%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BA%D0%BE%D0%BD%D1%86%D0%B5%D0%BF%D1%86%D0%B8%D1%8F.txt) (RU, "Base Concept"). The source document is not edited: changes to the specified stack are captured in separate ADRs (see 0014).
 
 **Language policy:** ADRs are written in English as the single canonical language of engineering records. User-facing documentation is bilingual: [README.md](../../README.md) (EN) / [README.ru.md](../../README.ru.md) (RU). Bot UI and reports are localized via Fluent (see [ADR-0013](0013-i18n-fluent.md)).
 
@@ -10,7 +10,7 @@ The records are derived from [`../Р±Р°Р·РѕРІР°СЏ РєРѕРЅС†
 | [0002](0002-async-first-runtime.md) | Async-first runtime model (originally Python 3.11+) | Accepted (amended by 0016; ADB transport bullet superseded by 0021; lifecycle clarified by 0026) |
 | [0003](0003-ddd-layering-base-contracts.md) | DDD layering and `Base*` contracts | Accepted |
 | [0004](0004-sqlite-aiosqlite-sqlalchemy2.md) | Persistence: SQLite + SQLAlchemy 2.0 + Alembic | Accepted |
-| [0005](0005-yaml-config-source-of-truth.md) | `config.yaml` в” single source of truth (YAML Engine) | Accepted (implemented by 0025; frozen registry clarified by 0026) |
+| [0005](0005-yaml-config-source-of-truth.md) | `config.yaml` → single source of truth (YAML Engine) | Accepted (implemented by 0025; frozen registry clarified by 0026) |
 | [0006](0006-basetrack-metadata-hashing.md) | BaseTrack: metadata via mutagen and triple identification | Accepted (amended by 0020) |
 | [0007](0007-baseplaylist-m3u8-paths.md) | BasePlaylist: `.m3u8` and path normalization | Accepted (amended by 0020) |
 | [0008](0008-basedevice-adb-cache-pool.md) | BaseDevice: WindowsDevice and AndroidDevice (ADB-only) | Accepted (amended by 0017, 0020, 0021, 0022, 0023) |
@@ -25,7 +25,7 @@ The records are derived from [`../Р±Р°Р·РѕРІР°СЏ РєРѕРЅС†
 | [0017](0017-android-transport-ppadb.md) | Android transport: abandoning the `adb` CLI for `pure-python-adb-reborn` | Accepted (amends 0008; client library superseded by 0021) |
 | [0018](0018-db-top-level-layer.md) | Persistence as a dedicated top-level layer (`syncope/db/`) | Accepted (clarifies 0003, 0004; clarified by 0020; application-owned ports amended by 0026) |
 | [0019](0019-naming-entities-vs-contracts.md) | Naming: plain entity names, `Base*` reserved for contracts | Accepted (clarifies 0003) |
-| [0020](0020-domain-safety-and-identity.md) | Domain identity, path safety and explicit operation coverage | Accepted (amends 0006вЂ“0011, clarifies 0018; amended by 0022, 0023; amended 2026-11-03; implementation boundaries clarified by 0026) |
+| [0020](0020-domain-safety-and-identity.md) | Domain identity, path safety and explicit operation coverage | Accepted (amends 0006–0011, clarifies 0018; amended by 0022, 0023; amended 2026-11-03; implementation boundaries clarified by 0026) |
 | [0021](0021-android-transport-async-adbutils.md) | Android transport: `async_adbutils` replaces `pure-python-adb-reborn` | Accepted (amends 0008, 0017; supersedes the motivation of 0016; amended by 0023) |
 | [0022](0022-filesystem-scan-contracts.md) | Filesystem scan contracts, progress and Win32 safety | Accepted (amends 0008, 0020; amended by 0023; amended 2026-11-03; lifecycle clarified by 0026) |
 | [0023](0023-android-transport-implementation.md) | Android transport implementation, setup boundary and local backend | Accepted (amends 0008, 0020, 0021, 0022; amended 2026-11-03; lifecycle clarified by 0026) |
@@ -36,8 +36,8 @@ The records are derived from [`../Р±Р°Р·РѕРІР°СЏ РєРѕРЅС†
 | [0028](0028-catalog-tag-modes-android-partial-reads.md) | Catalog tag modes, Android partial reads and device conflict policy | Accepted (amends 0027; clarifies 0025) |
 | [0029](0029-playlist-ingestion-slice.md) | Playlist ingestion, lexical entry resolution and playlist read commands | Accepted (implements 0004, 0018, 0024; amends 0007, 0020, 0026, 0027) |
 | [0030](0030-sync-create-only.md) | Frozen sync scope, sealed plans and create-only apply | Accepted (implements 0010, 0024; amends 0026; clarifies 0020, 0028) |
-
-Record format вЂ” the classic ADR: **Status / Context / Decision / Consequences**.
+| [0031](0031-playlist-sync.md) | Playlist synchronization: bytes-first order, sealed plans, guarded replacement | Accepted (implements 0007, 0029; amends 0030; clarifies 0020, 0022) |
+Record format — the classic ADR: **Status / Context / Decision / Consequences**.
 
 Accepted decisions are not final verification reports. ADR-0026 distinguishes
 the current implementation from outstanding acceptance checks and known gaps.

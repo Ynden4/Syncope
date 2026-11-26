@@ -265,11 +265,20 @@ class PlaylistSyncPlanner:
                 if header is None:
                     issues.append(_issue("playlist_ref_mismatch", entry.device_id, None))
                 else:
-                    header_location = DeviceLocation(device_id=header.device_id, raw_path=header.raw_path)
-                    if header.device_id != entry.device_id or location_keys(header_location).path_key != location_keys(
-                        resolved
-                    ).path_key:
+                    try:
+                        header_resolved = resolve_playlist_entry(
+                            header.raw_path,
+                            device=entry.device,
+                            playlist_location=location,
+                        )
+                    except DomainError:
                         issues.append(_issue("playlist_ref_mismatch", entry.device_id, None))
+                    else:
+                        if (
+                            header.device_id != entry.device_id
+                            or location_keys(header_resolved).path_key != location_keys(resolved).path_key
+                        ):
+                            issues.append(_issue("playlist_ref_mismatch", entry.device_id, None))
         if unsupported and strict:
             raise InvalidRequestError(f"playlist pair {pair.id!r} has unsupported references")
 

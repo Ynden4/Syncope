@@ -27,12 +27,18 @@ from syncope.application.devices.service import DeviceCatalogService
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.errors import DeviceNotRunnableError, ExecutorBusyError, UnknownDeviceError
 from syncope.application.matching.service import MatchingService
+from syncope.application.playlists.pairing import PlaylistPairDiscovery
 from syncope.application.playlists.ports import (
     PlaylistFileReaderProtocol,
     PlaylistReaderFactory,
     PlaylistUnitOfWorkFactory,
 )
 from syncope.application.playlists.service import PlaylistService
+from syncope.application.playlists.sync_executor import PlaylistSyncExecutor
+from syncope.application.playlists.sync_planner import PlaylistSyncPlanner
+from syncope.application.playlists.sync_reads import PlaylistSyncReads, PlaylistSyncUnitOfWorkFactory
+from syncope.application.playlists.sync_service import PlaylistSyncService
+from syncope.application.playlists.sync_writer import PlaylistReplacePublisherProtocol, PlaylistSyncWriter
 from syncope.application.sync.service import SyncTaskExecutor
 from syncope.application.tasks.manager import TaskManager
 from syncope.bootstrap.registry import YamlDeviceRegistry
@@ -41,6 +47,7 @@ from syncope.config import (
     ConfigStore,
     DatabaseOptions,
     DirectoryPairsConfig,
+    PlaylistPairStore,
     catalog_policy,
     database_options,
     default_config_path,
@@ -54,7 +61,7 @@ from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import infer_base_dir
 from syncope.db import Database, verify_schema
 from syncope.domain.catalog.models import AndroidMetadataMode
-from syncope.domain.devices.models import DeviceId, DeviceKind
+from syncope.domain.devices.models import Device, DeviceId, DeviceKind
 from syncope.domain.devices.ports import BaseDevice
 from syncope.infra.cache.workspace import PLAYLIST_RUN_PREFIX, cleanup_orphan_runs, ensure_outside_roots
 from syncope.infra.proc.ownership import FileExecutorOwnership, InProcessExecutorOwnership, lock_path_for_url
@@ -91,6 +98,7 @@ class CliRuntime:
     playlists: PlaylistService
     matching: MatchingService
     sync: SyncTaskExecutor | None
+    playlist_sync: PlaylistSyncService | None
     database: Database
     base_dir: Path
     config_path: Path
@@ -218,6 +226,41 @@ async def open_runtime(
                 temp_root=runtime_paths_config.tmp,
                 max_cache_bytes=catalog_options.hashing.max_cache_bytes,
             )
+        playlist_sync: PlaylistSyncService | None = None
+        if pairs is not None:
+            pair_store = PlaylistPairStore(store.config_files().playlist_pairs, base_dir=base_dir)
+            pair_config = await pair_store.load_or_empty()
+            sync_reads = PlaylistSyncReads(
+                cast(PlaylistSyncUnitOfWorkFactory, database.unit_of_work),
+                playlist_reader_factory,
+                max_file_bytes=playlist_options.max_file_bytes,
+                max_entries=playlist_options.max_entries,
+            )
+
+            def publisher_factory(device: Device) -> PlaylistReplacePublisherProtocol:
+                if device.kind is DeviceKind.WINDOWS:
+                    from syncope.infra.fs.windows.playlist_publish import WindowsPlaylistPublisher
+
+                    return WindowsPlaylistPublisher(device)
+                from syncope.infra.adb.playlist_publish import AdbPlaylistPublisher
+
+                return AdbPlaylistPublisher()
+
+            discovery = PlaylistPairDiscovery(sync_reads, registry, provider, pair_store)
+            planner = PlaylistSyncPlanner(
+                sync_reads,
+                registry,
+                provider,
+                runtime_config,
+                pair_config,
+                matching=matching,
+            )
+            executor = PlaylistSyncExecutor(
+                database.unit_of_work,
+                sync_reads,
+                PlaylistSyncWriter(sync_reads, publisher_factory),
+            )
+            playlist_sync = PlaylistSyncService(discovery, planner, executor, provider)
         manager = TaskManager(
             database.unit_of_work,
             registry,
@@ -226,6 +269,7 @@ async def open_runtime(
             playlists=playlists,
             matching=matching,
             sync=sync,
+            playlist_sync=playlist_sync,
         )
         if execute:
             lock_path = lock_path_for_url(db_options.url)
@@ -251,6 +295,7 @@ async def open_runtime(
             playlists=playlists,
             matching=matching,
             sync=sync,
+            playlist_sync=playlist_sync,
             database=database,
             base_dir=base_dir,
             config_path=store.path,

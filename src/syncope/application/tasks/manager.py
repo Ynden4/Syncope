@@ -21,6 +21,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 
 from syncope.application.catalog.ports import CatalogExecutorProtocol
@@ -37,9 +38,14 @@ from syncope.application.dto.tasks import (
     CATALOG_PAYLOAD_VERSION,
     MATCHING_PAYLOAD_VERSION,
     PLAYLIST_PAYLOAD_VERSION,
+    PLAYLIST_SYNC_PAYLOAD_VERSION,
     SYNC_PAYLOAD_VERSION,
     CatalogTaskProgress,
     MatchingTaskProgress,
+    PlaylistSyncDiagnostic,
+    PlaylistSyncTaskContext,
+    PlaylistSyncTaskProgress,
+    PlaylistSyncTaskSummary,
     PlaylistTaskProgress,
     SyncTaskContext,
     SyncTaskProgress,
@@ -74,6 +80,20 @@ from syncope.application.matching.ports import (
     MatchingPreparation,
 )
 from syncope.application.playlists.ports import PlaylistExecutorProtocol
+from syncope.application.playlists.sync_executor import ApplyReport
+from syncope.application.playlists.sync_models import (
+    FrozenPlaylistPlan,
+    PlaylistSyncPlanConsumedError,
+    PlaylistSyncPlanNotFoundError,
+)
+from syncope.application.playlists.sync_planner import PlaylistSyncPreparation
+from syncope.application.playlists.sync_ports import (
+    PlaylistDiscoveryOutcome,
+    PlaylistSyncApplyOutcome,
+    PlaylistSyncInspectOutcome,
+    PlaylistSyncPlanOutcome,
+    PlaylistSyncTaskExecutorProtocol,
+)
 from syncope.application.sync.ports import StoredSyncPlan, SyncTaskExecutorProtocol
 from syncope.application.tasks.diagnostics import (
     build_catalog_summary,
@@ -107,6 +127,7 @@ type ProgressPresenter = Callable[
     [TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress],
     Awaitable[None],
 ]
+type PlaylistSyncPresenter = Callable[[PlaylistSyncTaskProgress], Awaitable[None]]
 
 
 class _TransportAcquisitionError(Exception):
@@ -133,6 +154,10 @@ class TaskOutcome:
         | MatchingOutcome
         | SyncPlanOutcome
         | SyncApplyOutcome
+        | PlaylistSyncPlanOutcome
+        | PlaylistDiscoveryOutcome
+        | PlaylistSyncApplyOutcome
+        | PlaylistSyncInspectOutcome
         | None
     ) = None
 
@@ -148,14 +173,24 @@ class _Execution:
     sync: StoredSyncPlan | None = None
     sync_entries: tuple[DeviceEntry, DeviceEntry] | None = None
     plan_id: str | None = None
+    playlist_sync_entries: tuple[DeviceEntry, DeviceEntry] | None = None
+    playlist_preparation: PlaylistSyncPreparation | None = None
+    playlist_plan_id: str | None = None
+    playlist_plan: FrozenPlaylistPlan | None = None
+    playlist_save: bool = False
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     journal_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     presenter_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[None] | None = None
-    latest: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress = field(
-        default_factory=TaskProgress
-    )
-    presenter: ProgressPresenter | None = None
+    latest: (
+        TaskProgress
+        | CatalogTaskProgress
+        | PlaylistTaskProgress
+        | MatchingTaskProgress
+        | SyncTaskProgress
+        | PlaylistSyncTaskProgress
+    ) = field(default_factory=TaskProgress)
+    presenter: ProgressPresenter | PlaylistSyncPresenter | None = None
     cancel_requested: bool = False
     finalizing: bool = False
     journal_failure: TaskJournalError | None = None
@@ -178,6 +213,7 @@ class TaskManager:
         playlists: PlaylistExecutorProtocol | None = None,
         matching: MatchingExecutorProtocol | None = None,
         sync: SyncTaskExecutorProtocol | None = None,
+        playlist_sync: PlaylistSyncTaskExecutorProtocol | None = None,
         clock: Clock = lambda: datetime.now(UTC),
         id_factory: TaskIdFactory | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -198,6 +234,7 @@ class TaskManager:
         self._playlists = playlists
         self._matching = matching
         self._sync = sync
+        self._playlist_sync = playlist_sync
         self._clock = clock
         self._monotonic = monotonic
         self._progress_interval = progress_interval
@@ -748,6 +785,262 @@ class TaskManager:
         execution.task = asyncio.create_task(self._run(execution), name=f"syncope-sync-apply-{task_id.value}")
         return record
 
+    async def submit_playlist_discover(
+        self,
+        left: DeviceId,
+        right: DeviceId,
+        *,
+        save: bool,
+        on_progress: PlaylistSyncPresenter | None = None,
+    ) -> TaskRecord:
+        """Submit one durable automatic playlist discovery run."""
+        async with self._submission_lock:
+            if self._playlist_sync is None:
+                raise ExecutorStateError("playlist discovery is unavailable in this runtime")
+            if self._closing:
+                raise ExecutorStateError("the task manager is shutting down")
+            left_entry = self.validate_scan(left)
+            right_entry = self.validate_scan(right)
+            if left_entry.kind is right_entry.kind:
+                raise InvalidRequestError("playlist discovery requires devices of opposite kinds")
+            task_id = self._id_factory()
+            self._reserve((left, right), task_id)
+            now = self._clock()
+            context = PlaylistSyncTaskContext(
+                left_device_id=left,
+                right_device_id=right,
+                pair_id=None,
+                plan_id=None,
+                save=save,
+            )
+            record = TaskRecord(
+                task_id=task_id,
+                kind=TaskKind.PLAYLIST_DISCOVER,
+                device_id=left,
+                state=TaskState.PENDING,
+                version=1,
+                created_at=now,
+                updated_at=now,
+                context=context,
+                payload_version=PLAYLIST_SYNC_PAYLOAD_VERSION,
+            )
+            try:
+                async with self._uow_factory() as uow:
+                    await uow.tasks.create(
+                        record,
+                        TaskEventDraft(
+                            event_type=TaskEventType.CREATED,
+                            timestamp=now,
+                            payload={
+                                "device_id": left.value,
+                                "right_device_id": right.value,
+                                "kind": TaskKind.PLAYLIST_DISCOVER.value,
+                                "save": save,
+                            },
+                        ),
+                    )
+                    await uow.commit()
+            except BaseException:
+                self._release(task_id)
+                raise
+            execution = _Execution(
+                record=record,
+                done=asyncio.get_running_loop().create_future(),
+                latest=PlaylistSyncTaskProgress(),
+                presenter=on_progress,
+                playlist_sync_entries=(left_entry, right_entry),
+                playlist_save=save,
+            )
+            self._executions[task_id] = execution
+            execution.task = asyncio.create_task(
+                self._run(execution), name=f"syncope-playlist-discover-{task_id.value}"
+            )
+            return record
+
+    async def submit_playlist_sync_plan(
+        self,
+        left: DeviceId,
+        right: DeviceId,
+        *,
+        pair_id: str | None = None,
+        on_progress: PlaylistSyncPresenter | None = None,
+    ) -> TaskRecord:
+        """Submit a durable playlist sync planning run."""
+        async with self._submission_lock:
+            if self._playlist_sync is None:
+                raise ExecutorStateError("playlist sync planning is unavailable in this runtime")
+            if self._closing:
+                raise ExecutorStateError("the task manager is shutting down")
+            left_entry = self.validate_scan(left)
+            right_entry = self.validate_scan(right)
+            preparation = await self._playlist_sync.prepare(left_entry, right_entry, pair_id)
+            task_id = self._id_factory()
+            self._reserve((left, right), task_id)
+            now = self._clock()
+            context = PlaylistSyncTaskContext(
+                left_device_id=left,
+                right_device_id=right,
+                pair_id=pair_id,
+                plan_id=None,
+                save=False,
+            )
+            record = TaskRecord(
+                task_id=task_id,
+                kind=TaskKind.PLAYLIST_SYNC_PLAN,
+                device_id=left,
+                state=TaskState.PENDING,
+                version=1,
+                created_at=now,
+                updated_at=now,
+                context=context,
+                payload_version=PLAYLIST_SYNC_PAYLOAD_VERSION,
+            )
+            try:
+                async with self._uow_factory() as uow:
+                    await uow.tasks.create(
+                        record,
+                        TaskEventDraft(
+                            event_type=TaskEventType.CREATED,
+                            timestamp=now,
+                            payload={
+                                "device_id": left.value,
+                                "right_device_id": right.value,
+                                "kind": TaskKind.PLAYLIST_SYNC_PLAN.value,
+                                "pair_id": pair_id,
+                            },
+                        ),
+                    )
+                    await uow.commit()
+            except BaseException:
+                self._release(task_id)
+                raise
+            execution = _Execution(
+                record=record,
+                done=asyncio.get_running_loop().create_future(),
+                latest=PlaylistSyncTaskProgress(),
+                presenter=on_progress,
+                playlist_sync_entries=(left_entry, right_entry),
+                playlist_preparation=preparation,
+            )
+            self._executions[task_id] = execution
+            execution.task = asyncio.create_task(
+                self._run(execution), name=f"syncope-playlist-plan-{task_id.value}"
+            )
+            return record
+
+    async def submit_playlist_sync_apply(
+        self,
+        plan_id: str,
+        *,
+        on_progress: PlaylistSyncPresenter | None = None,
+    ) -> TaskRecord:
+        """Claim a sealed playlist plan and create one pending apply task."""
+        async with self._submission_lock:
+            if self._playlist_sync is None:
+                raise ExecutorStateError("playlist sync apply is unavailable in this runtime")
+            if self._closing:
+                raise ExecutorStateError("the task manager is shutting down")
+            async with self._uow_factory() as uow:
+                stored = await uow.playlist_sync.get(plan_id)
+            if stored is None:
+                raise PlaylistSyncPlanNotFoundError(f"unknown or unusable playlist sync plan: {plan_id}")
+            if stored.apply_task_id is not None:
+                raise PlaylistSyncPlanConsumedError(f"playlist sync plan is already claimed: {plan_id}")
+            plan = stored.plan
+            left_entry = self.validate_scan(plan.left_device_id)
+            right_entry = self.validate_scan(plan.right_device_id)
+            task_id = self._id_factory()
+            self._reserve((plan.left_device_id, plan.right_device_id), task_id)
+            now = self._clock()
+            context = PlaylistSyncTaskContext(
+                left_device_id=plan.left_device_id,
+                right_device_id=plan.right_device_id,
+                pair_id=plan.requested_pair_id,
+                plan_id=plan.plan_id,
+                save=False,
+            )
+            record = TaskRecord(
+                task_id=task_id,
+                kind=TaskKind.PLAYLIST_SYNC_APPLY,
+                device_id=plan.left_device_id,
+                state=TaskState.PENDING,
+                version=1,
+                created_at=now,
+                updated_at=now,
+                context=context,
+                payload_version=PLAYLIST_SYNC_PAYLOAD_VERSION,
+            )
+            try:
+                async with self._uow_factory() as uow:
+                    await uow.tasks.create(
+                        record,
+                        TaskEventDraft(
+                            event_type=TaskEventType.CREATED,
+                            timestamp=now,
+                            payload={
+                                "device_id": plan.left_device_id.value,
+                                "right_device_id": plan.right_device_id.value,
+                                "kind": TaskKind.PLAYLIST_SYNC_APPLY.value,
+                                "plan_id": plan.plan_id,
+                            },
+                        ),
+                    )
+                    claimed = await uow.playlist_sync.claim(plan.plan_id, task_id, len(plan.writes))
+                    if not claimed:
+                        raise PlaylistSyncPlanConsumedError(f"playlist sync plan is already claimed: {plan_id}")
+                    await uow.commit()
+            except BaseException:
+                self._release(task_id)
+                raise
+            execution = _Execution(
+                record=record,
+                done=asyncio.get_running_loop().create_future(),
+                latest=PlaylistSyncTaskProgress(
+                    pairs_total=len(plan.pairs),
+                    writes_total=len(plan.writes),
+                ),
+                presenter=on_progress,
+                playlist_sync_entries=(left_entry, right_entry),
+                playlist_plan_id=plan.plan_id,
+                playlist_plan=plan,
+            )
+            self._executions[task_id] = execution
+            execution.task = asyncio.create_task(
+                self._run(execution), name=f"syncope-playlist-apply-{task_id.value}"
+            )
+            return record
+
+    async def inspect_playlist_sync(
+        self,
+        plan_id: str,
+        *,
+        backup_dir: Path | None = None,
+    ) -> PlaylistSyncInspectOutcome:
+        """Read-only inspection under both device reservations; no apply task."""
+        async with self._submission_lock:
+            if self._playlist_sync is None:
+                raise ExecutorStateError("playlist sync inspect is unavailable in this runtime")
+            if self._closing:
+                raise ExecutorStateError("the task manager is shutting down")
+            async with self._uow_factory() as uow:
+                stored = await uow.playlist_sync.get(plan_id)
+            if stored is None:
+                raise PlaylistSyncPlanNotFoundError(f"unknown or unusable playlist sync plan: {plan_id}")
+            plan = stored.plan
+            left_entry = self.validate_scan(plan.left_device_id)
+            right_entry = self.validate_scan(plan.right_device_id)
+            reservation_id = self._id_factory()
+            self._reserve((plan.left_device_id, plan.right_device_id), reservation_id)
+            try:
+                return await self._playlist_sync.inspect(
+                    plan_id,
+                    left_entry,
+                    right_entry,
+                    backup_dir=backup_dir,
+                )
+            finally:
+                self._release(reservation_id)
+
     # ------------------------------------------------------------- cancellation
 
     async def request_cancellation(self, task_id: TaskId) -> TaskRecord:
@@ -831,6 +1124,10 @@ class TaskManager:
             | MatchingOutcome
             | SyncPlanOutcome
             | SyncApplyOutcome
+            | PlaylistSyncPlanOutcome
+            | PlaylistDiscoveryOutcome
+            | PlaylistSyncApplyOutcome
+            | PlaylistSyncInspectOutcome
             | None
         ) = None
         failure: TaskError | None = None
@@ -842,6 +1139,9 @@ class TaskManager:
         matching_task = execution.record.kind is TaskKind.MATCHING
         sync_plan_task = execution.record.kind is TaskKind.SYNC_PLAN
         sync_apply_task = execution.record.kind is TaskKind.SYNC_APPLY
+        playlist_discover_task = execution.record.kind is TaskKind.PLAYLIST_DISCOVER
+        playlist_plan_task = execution.record.kind is TaskKind.PLAYLIST_SYNC_PLAN
+        playlist_apply_task = execution.record.kind is TaskKind.PLAYLIST_SYNC_APPLY
         managed_task = catalog_task or playlist_task
         try:
             if self._limiter is not None:
@@ -854,7 +1154,60 @@ class TaskManager:
                     asyncio.create_task(self._presenter_pump(execution)) if execution.presenter is not None else None
                 )
                 try:
-                    if sync_plan_task:
+                    if playlist_discover_task:
+                        if self._playlist_sync is None or execution.playlist_sync_entries is None:
+                            raise ExecutorStateError("playlist discovery is unavailable in this runtime")
+                        left_entry, right_entry = execution.playlist_sync_entries
+                        result = await self._playlist_sync.discover(
+                            left_entry,
+                            right_entry,
+                            save=execution.playlist_save,
+                            on_progress=self._playlist_sync_progress_callback(execution),
+                            is_stopping=lambda: execution.finalizing,
+                        )
+                        succeeded = True
+                        execution.finalizing = True
+                    elif playlist_plan_task:
+                        if self._playlist_sync is None or execution.playlist_preparation is None:
+                            raise ExecutorStateError("playlist sync planning is unavailable in this runtime")
+                        result = await self._playlist_sync.plan(
+                            execution.playlist_preparation,
+                            on_progress=self._playlist_sync_progress_callback(execution),
+                            is_stopping=lambda: execution.finalizing,
+                        )
+                        succeeded = True
+                        execution.finalizing = True
+                    elif playlist_apply_task:
+                        if (
+                            self._playlist_sync is None
+                            or execution.playlist_sync_entries is None
+                            or execution.playlist_plan_id is None
+                        ):
+                            raise ExecutorStateError("playlist sync apply is unavailable in this runtime")
+                        left_entry, right_entry = execution.playlist_sync_entries
+                        playlist_apply_outcome = await self._playlist_sync.apply(
+                            execution.playlist_plan_id,
+                            execution.record.task_id,
+                            left_entry,
+                            right_entry,
+                            on_progress=self._playlist_sync_progress_callback(execution),
+                            is_stopping=lambda: execution.finalizing,
+                        )
+                        result = playlist_apply_outcome
+                        if playlist_apply_outcome.report.failed or playlist_apply_outcome.report.uncertain:
+                            failure = TaskError(
+                                code="playlist_publish_uncertain"
+                                if playlist_apply_outcome.report.uncertain
+                                else "playlist_publish_failed",
+                                message=bounded_text(
+                                    "one or more playlist writes failed; a new plan is required",
+                                    500,
+                                ),
+                            )
+                        else:
+                            succeeded = True
+                        execution.finalizing = True
+                    elif sync_plan_task:
                         if self._sync is None or execution.sync_entries is None:
                             raise ExecutorStateError("sync planning is unavailable in this runtime")
                         left_entry, right_entry = execution.sync_entries
@@ -968,6 +1321,8 @@ class TaskManager:
                 failure = playlist_error(exc)
             elif matching_task:
                 failure = matching_error(exc)
+            elif playlist_discover_task or playlist_plan_task or playlist_apply_task:
+                failure = TaskError(code="playlist_plan_invalid", message=bounded_text(str(exc), 500))
             elif sync_plan_task or sync_apply_task:
                 failure = sync_error(exc)
             else:
@@ -1045,6 +1400,19 @@ class TaskManager:
 
         return on_progress
 
+    def _playlist_sync_progress_callback(
+        self, execution: _Execution
+    ) -> Callable[[PlaylistSyncTaskProgress], None]:
+        def on_progress(progress: PlaylistSyncTaskProgress) -> None:
+            current = execution.latest
+            execution.latest = (
+                current.merged(progress) if isinstance(current, PlaylistSyncTaskProgress) else progress
+            )
+            execution.journal_wakeup.set()
+            execution.presenter_wakeup.set()
+
+        return on_progress
+
     def _sync_progress_callback(self, execution: _Execution) -> Callable[[SyncTaskProgress], None]:
         def on_progress(progress: SyncTaskProgress) -> None:
             current = execution.latest
@@ -1053,6 +1421,77 @@ class TaskManager:
             execution.presenter_wakeup.set()
 
         return on_progress
+
+    @staticmethod
+    def _playlist_diagnostics(plan: FrozenPlaylistPlan) -> tuple[PlaylistSyncDiagnostic, ...]:
+        diagnostics: list[PlaylistSyncDiagnostic] = []
+        for pair in plan.pairs:
+            for issue in pair.issues:
+                diagnostics.append(
+                    PlaylistSyncDiagnostic(
+                        code=issue.code,
+                        device_id=None if issue.device_id is None else issue.device_id.value,
+                        line=issue.line,
+                        message=issue.code,
+                    )
+                )
+        return tuple(diagnostics)
+
+    @classmethod
+    def _playlist_plan_summary(
+        cls,
+        plan: FrozenPlaylistPlan,
+        duration: float,
+        progress: PlaylistSyncTaskProgress,
+    ) -> PlaylistSyncTaskSummary:
+        blocked = sum(1 for pair in plan.pairs if pair.blocking)
+        duplicates = sum(len(pair.duplicates) for pair in plan.pairs)
+        removed = sum(1 for pair in plan.pairs for item in pair.duplicates if item.removed)
+        merge_removed = sum(write.merge_removed for write in plan.writes)
+        return PlaylistSyncTaskSummary(
+            pairs_total=len(plan.pairs),
+            pairs_done=len(plan.pairs),
+            writes_total=len(plan.writes),
+            writes_done=0,
+            blocked_pairs=blocked,
+            duplicates_reported=duplicates,
+            duplicates_removed=removed,
+            merge_removed=merge_removed,
+            complete=True,
+            duration_seconds=duration,
+            blocked=blocked > 0,
+            diagnostics=cls._playlist_diagnostics(plan),
+        )
+
+    @classmethod
+    def _playlist_apply_summary(
+        cls,
+        plan: FrozenPlaylistPlan,
+        report: ApplyReport,
+        duration: float,
+        progress: PlaylistSyncTaskProgress,
+    ) -> PlaylistSyncTaskSummary:
+        done = sum(1 for outcome in report.outcomes if outcome.state.value == "done")
+        blocked = sum(1 for pair in plan.pairs if pair.blocking)
+        duplicates = sum(len(pair.duplicates) for pair in plan.pairs)
+        removed = sum(1 for pair in plan.pairs for item in pair.duplicates if item.removed)
+        return PlaylistSyncTaskSummary(
+            pairs_total=len(plan.pairs),
+            pairs_done=len(plan.pairs),
+            writes_total=len(plan.writes),
+            writes_done=done,
+            blocked_pairs=blocked,
+            duplicates_reported=duplicates,
+            duplicates_removed=removed,
+            merge_removed=sum(write.merge_removed for write in plan.writes),
+            complete=report.complete and blocked == 0,
+            duration_seconds=duration,
+            blocked=blocked > 0,
+            requires_new_plan=report.requires_new_plan,
+            failed=report.failed,
+            uncertain=report.uncertain,
+            diagnostics=cls._playlist_diagnostics(plan),
+        )
 
     async def _journal_pump(self, execution: _Execution) -> None:
         last_write = self._monotonic() - self._progress_interval
@@ -1113,6 +1552,10 @@ class TaskManager:
         | MatchingOutcome
         | SyncPlanOutcome
         | SyncApplyOutcome
+        | PlaylistSyncPlanOutcome
+        | PlaylistDiscoveryOutcome
+        | PlaylistSyncApplyOutcome
+        | PlaylistSyncInspectOutcome
         | None,
         failure: TaskError | None,
     ) -> None:
@@ -1159,6 +1602,10 @@ class TaskManager:
         | MatchingOutcome
         | SyncPlanOutcome
         | SyncApplyOutcome
+        | PlaylistSyncPlanOutcome
+        | PlaylistDiscoveryOutcome
+        | PlaylistSyncApplyOutcome
+        | PlaylistSyncInspectOutcome
         | None,
         failure: TaskError | None,
     ) -> TaskOutcome:
@@ -1178,8 +1625,127 @@ class TaskManager:
                 | MatchingOutcome
                 | SyncPlanOutcome
                 | SyncApplyOutcome
+                | PlaylistSyncPlanOutcome
+                | PlaylistDiscoveryOutcome
+                | PlaylistSyncApplyOutcome
+                | PlaylistSyncInspectOutcome
                 | None
             ) = None
+            if isinstance(result, PlaylistSyncPlanOutcome):
+                duration = (now - (current.started_at or current.created_at)).total_seconds()
+                plan = result.plan
+                playlist_progress = (
+                    execution.latest
+                    if isinstance(execution.latest, PlaylistSyncTaskProgress)
+                    else PlaylistSyncTaskProgress(
+                        pairs_total=len(plan.pairs),
+                        pairs_done=len(plan.pairs),
+                        writes_total=len(plan.writes),
+                    )
+                )
+                playlist_summary = self._playlist_plan_summary(plan, duration, playlist_progress)
+                updated = replace(current.succeed(now, playlist_summary), progress=playlist_progress)
+                await uow.playlist_sync.save(current.task_id, plan)
+                await journal.transition(
+                    updated,
+                    expected_state=current.state,
+                    expected_version=current.version,
+                    event=TaskEventDraft(
+                        event_type=TaskEventType.SUCCEEDED,
+                        timestamp=now,
+                        payload={
+                            "plan_id": plan.plan_id,
+                            "pairs": playlist_summary.pairs_total,
+                            "writes": playlist_summary.writes_total,
+                            "blocked_pairs": playlist_summary.blocked_pairs,
+                            "duplicates": playlist_summary.duplicates_reported,
+                            "complete": playlist_summary.complete,
+                        },
+                    ),
+                )
+                return TaskOutcome(record=updated, result=result)
+            if isinstance(result, PlaylistDiscoveryOutcome):
+                duration = (now - (current.started_at or current.created_at)).total_seconds()
+                report = result.report
+                pairs = len(report.proposals)
+                blocked = sum(
+                    1 for proposal in report.proposals if proposal.status in ("ambiguous", "unverified")
+                )
+                discovery_summary = PlaylistSyncTaskSummary(
+                    pairs_total=pairs,
+                    pairs_done=pairs,
+                    writes_total=0,
+                    writes_done=0,
+                    blocked_pairs=blocked,
+                    duplicates_reported=0,
+                    duplicates_removed=0,
+                    merge_removed=0,
+                    complete=report.complete,
+                    duration_seconds=duration,
+                    blocked=blocked > 0,
+                )
+                discovery_progress = (
+                    execution.latest
+                    if isinstance(execution.latest, PlaylistSyncTaskProgress)
+                    else PlaylistSyncTaskProgress(pairs_total=pairs, pairs_done=pairs, blocked_pairs=blocked)
+                )
+                updated = replace(current.succeed(now, discovery_summary), progress=discovery_progress)
+                await journal.transition(
+                    updated,
+                    expected_state=current.state,
+                    expected_version=current.version,
+                    event=TaskEventDraft(
+                        event_type=TaskEventType.SUCCEEDED,
+                        timestamp=now,
+                        payload={
+                            "pairs": pairs,
+                            "blocked": blocked,
+                            "saved": report.saved_count,
+                            "complete": report.complete,
+                        },
+                    ),
+                )
+                return TaskOutcome(record=updated, result=result)
+            if isinstance(result, PlaylistSyncApplyOutcome):
+                playlist_plan = execution.playlist_plan
+                if playlist_plan is None:
+                    raise TaskJournalError("playlist apply outcome has no sealed plan")
+                plan = playlist_plan
+                duration = (now - (current.started_at or current.created_at)).total_seconds()
+                apply_progress = (
+                    execution.latest
+                    if isinstance(execution.latest, PlaylistSyncTaskProgress)
+                    else PlaylistSyncTaskProgress(
+                        pairs_total=len(plan.pairs),
+                        writes_total=len(plan.writes),
+                    )
+                )
+                apply_summary = self._playlist_apply_summary(plan, result.report, duration, apply_progress)
+                if failure is None:
+                    updated = replace(current.succeed(now, apply_summary), progress=apply_progress)
+                    apply_event = TaskEventType.SUCCEEDED
+                else:
+                    updated = replace(current.fail(now, failure), progress=apply_progress, summary=apply_summary)
+                    apply_event = TaskEventType.FAILED
+                await journal.transition(
+                    updated,
+                    expected_state=current.state,
+                    expected_version=current.version,
+                    event=TaskEventDraft(
+                        event_type=apply_event,
+                        timestamp=now,
+                        payload={
+                            "plan_id": plan.plan_id,
+                            "writes": apply_summary.writes_total,
+                            "done": apply_summary.writes_done,
+                            "failed": apply_summary.failed,
+                            "uncertain": apply_summary.uncertain,
+                            "complete": apply_summary.complete,
+                            "requires_new_plan": apply_summary.requires_new_plan,
+                        },
+                    ),
+                )
+                return TaskOutcome(record=updated, result=result)
             if isinstance(result, SyncPlanOutcome):
                 duration = (now - (current.started_at or current.created_at)).total_seconds()
                 summary = build_sync_plan_summary(result, duration)
@@ -1209,34 +1775,34 @@ class TaskManager:
                 )
                 return TaskOutcome(record=updated, result=result)
             if isinstance(result, SyncApplyOutcome):
-                plan = execution.sync.plan if execution.sync is not None else None
-                if plan is None:
+                sync_plan = execution.sync.plan if execution.sync is not None else None
+                if sync_plan is None:
                     raise TaskJournalError("sync apply outcome has no stored plan")
                 duration = (now - (current.started_at or current.created_at)).total_seconds()
-                summary = build_sync_apply_summary(result, plan, duration)
-                progress = (
+                sync_summary = build_sync_apply_summary(result, sync_plan, duration)
+                sync_progress = (
                     execution.latest
                     if isinstance(execution.latest, SyncTaskProgress)
-                    else SyncTaskProgress(actions_total=len(plan.actions))
+                    else SyncTaskProgress(actions_total=len(sync_plan.actions))
                 )
                 if result.error is None:
-                    updated = replace(current.succeed(now, summary), progress=progress)
+                    updated = replace(current.succeed(now, sync_summary), progress=sync_progress)
                     event_type = TaskEventType.SUCCEEDED
                     apply_payload = {
-                        "plan_id": plan.plan_id,
-                        "completed": summary.completed,
-                        "failed": summary.failed,
-                        "uncertain": summary.uncertain,
-                        "complete": summary.complete,
-                        "requires_new_plan": summary.requires_new_plan,
+                        "plan_id": sync_plan.plan_id,
+                        "completed": sync_summary.completed,
+                        "failed": sync_summary.failed,
+                        "uncertain": sync_summary.uncertain,
+                        "complete": sync_summary.complete,
+                        "requires_new_plan": sync_summary.requires_new_plan,
                     }
                 else:
-                    updated = replace(current.fail(now, result.error), progress=progress, summary=summary)
+                    updated = replace(current.fail(now, result.error), progress=sync_progress, summary=sync_summary)
                     event_type = TaskEventType.FAILED
                     apply_payload = {
                         "code": result.error.code,
                         "message": result.error.message,
-                        "plan_id": plan.plan_id,
+                        "plan_id": sync_plan.plan_id,
                         "uncertain": result.uncertain,
                         "requires_new_plan": result.requires_new_plan,
                     }
@@ -1284,24 +1850,24 @@ class TaskManager:
                         "complete": catalog_summary.complete,
                     }
                 elif isinstance(result, PlaylistScanOutcome):
-                    playlist_summary = build_playlist_summary(result, duration)
-                    playlist_latest = (
+                    playlist_scan_summary = build_playlist_summary(result, duration)
+                    playlist_scan_latest = (
                         execution.latest
                         if isinstance(execution.latest, PlaylistTaskProgress)
                         else PlaylistTaskProgress()
                     )
-                    updated = replace(current.succeed(now, playlist_summary), progress=playlist_latest)
+                    updated = replace(current.succeed(now, playlist_scan_summary), progress=playlist_scan_latest)
                     event_type = TaskEventType.SUCCEEDED
                     payload = {
-                        "scanned": playlist_summary.scanned,
-                        "candidates": playlist_summary.candidates,
-                        "processed": playlist_summary.processed,
-                        "created": playlist_summary.created,
-                        "updated": playlist_summary.updated,
-                        "skipped": playlist_summary.skipped,
-                        "entries_resolved": playlist_summary.entries_resolved,
-                        "entries_skipped": playlist_summary.entries_skipped,
-                        "complete": playlist_summary.complete,
+                        "scanned": playlist_scan_summary.scanned,
+                        "candidates": playlist_scan_summary.candidates,
+                        "processed": playlist_scan_summary.processed,
+                        "created": playlist_scan_summary.created,
+                        "updated": playlist_scan_summary.updated,
+                        "skipped": playlist_scan_summary.skipped,
+                        "entries_resolved": playlist_scan_summary.entries_resolved,
+                        "entries_skipped": playlist_scan_summary.entries_skipped,
+                        "complete": playlist_scan_summary.complete,
                     }
                 else:
                     if not isinstance(execution.latest, TaskProgress):

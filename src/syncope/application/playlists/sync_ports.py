@@ -1,0 +1,110 @@
+"""Application contracts for playlist discovery and sync tasks."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
+
+from syncope.application.dto.tasks import PlaylistSyncTaskProgress, TaskId
+
+if TYPE_CHECKING:
+    from syncope.application.dto.devices import DeviceEntry
+    from syncope.application.playlists.pairing import DiscoveryReport
+    from syncope.application.playlists.sync_executor import ApplyReport, InspectReport
+    from syncope.application.playlists.sync_models import FrozenPlaylistPlan
+    from syncope.application.playlists.sync_planner import PlaylistSyncPreparation
+
+
+@dataclass(frozen=True, slots=True)
+class PlaylistSyncPlanOutcome:
+    """One sealed playlist plan plus whether apply is immediately available."""
+
+    plan: FrozenPlaylistPlan
+    apply_available: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class PlaylistDiscoveryOutcome:
+    """One automatic discovery result."""
+
+    report: DiscoveryReport
+
+
+@dataclass(frozen=True, slots=True)
+class PlaylistSyncApplyOutcome:
+    """One apply result."""
+
+    report: ApplyReport
+
+
+@dataclass(frozen=True, slots=True)
+class PlaylistSyncInspectOutcome:
+    """One read-only inspection result."""
+
+    report: InspectReport
+
+
+type PlaylistSyncProgressCallback = Callable[[PlaylistSyncTaskProgress], None]
+type StopCheck = Callable[[], bool]
+
+
+class PlaylistSyncTaskExecutorProtocol(Protocol):
+    """Durable playlist discovery/plan/apply boundary used by TaskManager."""
+
+    async def discover(
+        self,
+        left: DeviceEntry,
+        right: DeviceEntry,
+        *,
+        save: bool,
+        on_progress: PlaylistSyncProgressCallback | None = None,
+        is_stopping: StopCheck = lambda: False,
+    ) -> PlaylistDiscoveryOutcome: ...
+
+    async def prepare(
+        self,
+        left: DeviceEntry,
+        right: DeviceEntry,
+        pair_id: str | None,
+    ) -> PlaylistSyncPreparation: ...
+
+    async def plan(
+        self,
+        preparation: PlaylistSyncPreparation,
+        *,
+        on_progress: PlaylistSyncProgressCallback | None = None,
+        is_stopping: StopCheck = lambda: False,
+    ) -> PlaylistSyncPlanOutcome: ...
+
+    async def apply(
+        self,
+        plan_id: str,
+        task_id: TaskId,
+        left: DeviceEntry,
+        right: DeviceEntry,
+        *,
+        on_progress: PlaylistSyncProgressCallback | None = None,
+        is_stopping: StopCheck = lambda: False,
+    ) -> PlaylistSyncApplyOutcome: ...
+
+    async def inspect(
+        self,
+        plan_id: str,
+        left: DeviceEntry,
+        right: DeviceEntry,
+        *,
+        backup_dir: Path | None = None,
+    ) -> PlaylistSyncInspectOutcome: ...
+
+
+__all__ = [
+    "PlaylistDiscoveryOutcome",
+    "PlaylistSyncApplyOutcome",
+    "PlaylistSyncInspectOutcome",
+    "PlaylistSyncPlanOutcome",
+    "PlaylistSyncProgressCallback",
+    "PlaylistSyncTaskExecutorProtocol",
+    "StopCheck",
+]

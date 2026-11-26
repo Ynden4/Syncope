@@ -196,7 +196,7 @@ class SqlPlaylistSyncRepository:
         ).scalar_one_or_none()
         return None if plan_id is None else await self.get(plan_id)
 
-    async def claim(self, plan_id: str, apply_task_id: TaskId, action_count: int) -> bool:
+    async def claim(self, plan_id: str, apply_task_id: TaskId, action_count: int | None = None) -> bool:
         """Conditionally bind one apply task and ensure initial pending steps."""
         row = await self._session.get(PlaylistSyncPlanRow, plan_id)
         if row is None or row.apply_task_id is not None:
@@ -204,8 +204,10 @@ class SqlPlaylistSyncRepository:
         stored = await self.get(plan_id)
         if stored is None:
             return False
-        if len(stored.plan.writes) != action_count:
+        expected_actions = len(stored.plan.writes) if action_count is None else action_count
+        if len(stored.plan.writes) != expected_actions:
             raise PlaylistPlanInvalidError("claim action count does not match the sealed plan")
+        action_count = expected_actions
         result = await self._session.execute(
             update(PlaylistSyncPlanRow)
             .where(PlaylistSyncPlanRow.plan_id == plan_id, PlaylistSyncPlanRow.apply_task_id.is_(None))
@@ -385,8 +387,20 @@ class SqlPlaylistSyncRepository:
             )
         return tuple(records)
 
-    async def record_observation(
+    async def steps(self, plan_id: str) -> tuple[PlaylistSyncStepRecord, ...]:
+        """Plan-compatible alias for `list_steps`."""
+        return await self.list_steps(plan_id)
+
+    async def observe(
         self,
+        plan_id: str,
+        index: int,
+        observation: PlaylistSyncObservation,
+    ) -> None:
+        """Plan-compatible alias for `record_observation`."""
+        await self.record_observation(plan_id, index, observation)
+
+    async def record_observation(        self,
         plan_id: str,
         index: int,
         observation: PlaylistSyncObservation,

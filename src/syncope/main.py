@@ -12,6 +12,7 @@ import asyncio
 import json
 import sys
 from collections.abc import Awaitable, Callable, Sequence
+from pathlib import Path
 
 from syncope.application.dto.catalog import DEFAULT_CATALOG_LIMIT, TrackCursor
 from syncope.application.dto.playlists import DEFAULT_PLAYLIST_LIMIT, PlaylistCursor
@@ -25,6 +26,8 @@ from syncope.application.dto.sync import SyncPlanOutcome
 from syncope.application.dto.tasks import (
     CatalogTaskProgress,
     MatchingTaskProgress,
+    PlaylistSyncTaskProgress,
+    PlaylistSyncTaskSummary,
     PlaylistTaskProgress,
     SyncTaskProgress,
     SyncTaskSummary,
@@ -43,6 +46,16 @@ from syncope.application.errors import (
     TaskJournalError,
 )
 from syncope.application.matching.ports import MatchingOutcome
+from syncope.application.playlists.discovery import DiscoveryLimitError, PlaylistPairProposal
+from syncope.application.playlists.sync_codec import encode_plan as encode_playlist_plan
+from syncope.application.playlists.sync_models import (
+    PlaylistSyncPlanConsumedError,
+    PlaylistSyncPlanNotFoundError,
+)
+from syncope.application.playlists.sync_ports import (
+    PlaylistDiscoveryOutcome,
+    PlaylistSyncPlanOutcome,
+)
 from syncope.application.sync.codec import encode_plan
 from syncope.bootstrap.runtime import open_runtime
 from syncope.config.errors import ConfigError
@@ -112,6 +125,25 @@ def build_parser() -> argparse.ArgumentParser:
     playlists_show = playlist_commands.add_parser("show", help="show one playlist and its entry positions")
     playlists_show.add_argument("playlist_id")
     playlists_show.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+    playlists_discover = playlist_commands.add_parser("discover", help="discover automatic playlist pairs")
+    playlists_discover.add_argument("--left-device", required=True, help="first device id")
+    playlists_discover.add_argument("--right-device", required=True, help="second device id")
+    playlists_discover.add_argument("--save", action="store_true", help="append eligible auto pairs to YAML")
+    playlists_discover.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+    playlists_sync = playlist_commands.add_parser("sync", help="plan, apply and inspect playlist sync")
+    playlist_sync_commands = playlists_sync.add_subparsers(dest="action", required=True)
+    playlist_sync_plan = playlist_sync_commands.add_parser("plan", help="seal a dry playlist sync plan")
+    playlist_sync_plan.add_argument("--left-device", required=True)
+    playlist_sync_plan.add_argument("--right-device", required=True)
+    playlist_sync_plan.add_argument("--pair", help="restrict to one playlist pair id")
+    playlist_sync_plan.add_argument("--json", action="store_true")
+    playlist_sync_apply = playlist_sync_commands.add_parser("apply", help="apply a sealed playlist sync plan")
+    playlist_sync_apply.add_argument("plan_id")
+    playlist_sync_apply.add_argument("--json", action="store_true")
+    playlist_sync_inspect = playlist_sync_commands.add_parser("inspect", help="inspect current playlist bytes")
+    playlist_sync_inspect.add_argument("plan_id")
+    playlist_sync_inspect.add_argument("--backup-dir", help="export stored originals to this directory")
+    playlist_sync_inspect.add_argument("--json", action="store_true")
 
     matching = subcommands.add_parser("matching", help="match catalogued tracks between two devices")
     matching_commands = matching.add_subparsers(dest="subcommand", required=True)
@@ -710,6 +742,236 @@ async def _sync_inspect(args: argparse.Namespace) -> int:
     return render.EXIT_OK
 
 
+def _playlist_sync_presenter(last_print: list[float]) -> Callable[[PlaylistSyncTaskProgress], Awaitable[None]]:
+    async def present(progress: PlaylistSyncTaskProgress) -> None:
+        now = asyncio.get_running_loop().time()
+        if now - last_print[0] < PRESENTER_INTERVAL:
+            return
+        last_print[0] = now
+        print(
+            f"playlist sync: pairs={progress.pairs_done}/{progress.pairs_total} "
+            f"writes={progress.writes_done}/{progress.writes_total} blocked={progress.blocked_pairs}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    return present
+
+
+def _proposal_json(proposal: PlaylistPairProposal) -> dict[str, object]:
+    return {
+        "left": {
+            "device_id": proposal.left.device_id.value,
+            "path": escape_control(proposal.left.location.raw_path),
+        },
+        "right": {
+            "device_id": proposal.right.device_id.value,
+            "path": escape_control(proposal.right.location.raw_path),
+        },
+        "score_bps": proposal.score_bps,
+        "matched_by": proposal.matched_by,
+        "status": proposal.status,
+    }
+
+
+async def _playlists_discover(args: argparse.Namespace) -> int:
+    last_print = [0.0]
+    async with open_runtime(config_path=args.config, execute=True) as runtime:
+        if runtime.playlist_sync is None:
+            raise InvalidRequestError("playlist discovery requires configured devices")
+        record = await runtime.manager.submit_playlist_discover(
+            DeviceId(args.left_device),
+            DeviceId(args.right_device),
+            save=args.save,
+            on_progress=_playlist_sync_presenter(last_print),
+        )
+        outcome = await runtime.manager.await_result(record.task_id)
+    result = outcome.result
+    if not isinstance(result, PlaylistDiscoveryOutcome):
+        if args.json:
+            error = outcome.record.error
+            print(
+                render.dump_json(
+                    {
+                        "task_id": outcome.record.task_id.value,
+                        "state": outcome.record.state.value,
+                        "error": None
+                        if error is None
+                        else {"code": error.code, "message": escape_control(error.message)},
+                    }
+                )
+            )
+        else:
+            print(render.format_task(outcome.record))
+        return render.scan_exit_code(outcome.record)
+    report = result.report
+    if args.json:
+        print(
+            render.dump_json(
+                {
+                    "task_id": outcome.record.task_id.value,
+                    "saved_count": report.saved_count,
+                    "complete": report.complete,
+                    "proposals": [_proposal_json(proposal) for proposal in report.proposals],
+                }
+            )
+        )
+    else:
+        print(render.format_task(outcome.record))
+        for proposal in report.proposals:
+            print(
+                f"{proposal.status} {proposal.score_bps / 100:5.1f}% {proposal.matched_by}: "
+                f"{escape_control(proposal.left.location.raw_path)} <-> "
+                f"{escape_control(proposal.right.location.raw_path)}"
+            )
+        print(f"saved: {report.saved_count}")
+    return render.EXIT_OK if report.complete else render.EXIT_PARTIAL
+
+
+async def _playlists_sync_plan(args: argparse.Namespace) -> int:
+    last_print = [0.0]
+    async with open_runtime(config_path=args.config, execute=True) as runtime:
+        if runtime.playlist_sync is None:
+            raise InvalidRequestError("playlist sync planning requires configured devices")
+        record = await runtime.manager.submit_playlist_sync_plan(
+            DeviceId(args.left_device),
+            DeviceId(args.right_device),
+            pair_id=args.pair,
+            on_progress=_playlist_sync_presenter(last_print),
+        )
+        outcome = await runtime.manager.await_result(record.task_id)
+    result = outcome.result
+    if not isinstance(result, PlaylistSyncPlanOutcome):
+        if args.json:
+            error = outcome.record.error
+            print(
+                render.dump_json(
+                    {
+                        "task_id": outcome.record.task_id.value,
+                        "state": outcome.record.state.value,
+                        "error": None
+                        if error is None
+                        else {"code": error.code, "message": escape_control(error.message)},
+                    }
+                )
+            )
+        else:
+            print(render.format_task(outcome.record))
+        return render.scan_exit_code(outcome.record)
+    plan = result.plan
+    if args.json:
+        print(
+            render.dump_json(
+                {
+                    "task_id": outcome.record.task_id.value,
+                    "plan": json.loads(encode_playlist_plan(plan)),
+                    "apply_available": result.apply_available,
+                }
+            )
+        )
+    else:
+        print(render.format_task(outcome.record))
+        for pair in plan.pairs:
+            blocked = "blocked" if pair.blocking else "clean"
+            print(f"{pair.pair_id}: {pair.mode} {blocked}")
+        print(f"writes: {len(plan.writes)}")
+    if any(pair.blocking for pair in plan.pairs):
+        return render.EXIT_PARTIAL
+    return render.EXIT_OK
+
+
+async def _playlists_sync_apply(args: argparse.Namespace) -> int:
+    plan_id = _require_plan_id(args.plan_id)
+    last_print = [0.0]
+    async with open_runtime(config_path=args.config, execute=True) as runtime:
+        if runtime.playlist_sync is None:
+            raise InvalidRequestError("playlist sync apply requires configured devices")
+        record = await runtime.manager.submit_playlist_sync_apply(
+            plan_id,
+            on_progress=_playlist_sync_presenter(last_print),
+        )
+        outcome = await runtime.manager.await_result(record.task_id)
+    summary = outcome.record.summary
+    if not isinstance(summary, PlaylistSyncTaskSummary):
+        if args.json:
+            error = outcome.record.error
+            print(
+                render.dump_json(
+                    {
+                        "task_id": outcome.record.task_id.value,
+                        "plan_id": plan_id,
+                        "state": outcome.record.state.value,
+                        "error": None
+                        if error is None
+                        else {"code": error.code, "message": escape_control(error.message)},
+                    }
+                )
+            )
+        else:
+            print(render.format_task(outcome.record))
+        return render.scan_exit_code(outcome.record)
+    if args.json:
+        error = outcome.record.error
+        print(
+            render.dump_json(
+                {
+                    "task_id": outcome.record.task_id.value,
+                    "plan_id": plan_id,
+                    "state": outcome.record.state.value,
+                    "writes": summary.writes_total,
+                    "done": summary.writes_done,
+                    "failed": summary.failed,
+                    "uncertain": summary.uncertain,
+                    "complete": summary.complete,
+                    "requires_new_plan": summary.requires_new_plan,
+                    "error": None if error is None else {"code": error.code, "message": escape_control(error.message)},
+                }
+            )
+        )
+    else:
+        print(render.format_task(outcome.record))
+    if outcome.record.state is TaskState.FAILED:
+        return render.EXIT_FAILURE
+    if not summary.complete or summary.requires_new_plan or summary.failed or summary.uncertain:
+        return render.EXIT_PARTIAL
+    return render.EXIT_OK
+
+
+async def _playlists_sync_inspect(args: argparse.Namespace) -> int:
+    plan_id = _require_plan_id(args.plan_id)
+    backup_dir = None if args.backup_dir is None else Path(args.backup_dir)
+    async with open_runtime(config_path=args.config, execute=True) as runtime:
+        if runtime.playlist_sync is None:
+            raise InvalidRequestError("playlist sync inspect requires configured devices")
+        outcome = await runtime.manager.inspect_playlist_sync(plan_id, backup_dir=backup_dir)
+    report = outcome.report
+    if args.json:
+        print(
+            render.dump_json(
+                {
+                    "plan_id": plan_id,
+                    "observations": [
+                        {
+                            "action_index": item.action_index,
+                            "observation": item.observation.value,
+                            "backup_available": item.backup_available,
+                        }
+                        for item in report.observations
+                    ],
+                    "exported": list(report.exported),
+                }
+            )
+        )
+    else:
+        for item in report.observations:
+            print(f"{item.action_index}: {item.observation.value}")
+        for path in report.exported:
+            print(f"backup: {escape_control(path)}")
+    if any(item.observation.value in ("divergent", "absent", "unknown") for item in report.observations):
+        return render.EXIT_PARTIAL
+    return render.EXIT_OK
+
+
 async def _tasks_show(args: argparse.Namespace) -> int:
     async with open_runtime(config_path=args.config, with_devices=False) as runtime:
         record = await runtime.manager.get(TaskId(args.task_id))
@@ -746,7 +1008,10 @@ _HANDLERS = {
     ("playlists", "scan"): _playlists_scan,
     ("playlists", "list"): _playlists_list,
     ("playlists", "show"): _playlists_show,
-    ("matching", "run"): _matching_run,
+    ("playlists", "discover"): _playlists_discover,
+    ("playlists-sync", "plan"): _playlists_sync_plan,
+    ("playlists-sync", "apply"): _playlists_sync_apply,
+    ("playlists-sync", "inspect"): _playlists_sync_inspect,    ("matching", "run"): _matching_run,
     ("sync", "plan"): _sync_plan,
     ("sync", "apply"): _sync_apply,
     ("sync", "inspect"): _sync_inspect,
@@ -759,8 +1024,10 @@ _HANDLERS = {
 def _exit_code(exc: BaseException) -> int:
     if isinstance(exc, (ExecutorBusyError, DeviceBusyError)):
         return render.EXIT_BUSY
-    if isinstance(exc, SyncPlanConsumedError):
+    if isinstance(exc, (SyncPlanConsumedError, PlaylistSyncPlanConsumedError, PlaylistSyncPlanNotFoundError)):
         return render.EXIT_INVALID
+    if isinstance(exc, DiscoveryLimitError):
+        return render.EXIT_PARTIAL
     if isinstance(exc, (ConfigError, InvalidRequestError, InvalidTaskDataError, ValueError)):
         return render.EXIT_INVALID
     if isinstance(exc, (TaskJournalError, DatabaseError, LoggingError, SyncopeBaseError)):
@@ -784,7 +1051,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Parse arguments, run one command and map failures to exit codes."""
     _configure_stdio()
     args = build_parser().parse_args(argv)
-    handler = _HANDLERS[(args.command, getattr(args, "subcommand", None))]
+    if args.command == "playlists" and getattr(args, "subcommand", None) == "sync":
+        handler = _HANDLERS[("playlists-sync", args.action)]
+    else:
+        handler = _HANDLERS[(args.command, getattr(args, "subcommand", None))]
     try:
         return asyncio.run(handler(args))
     except KeyboardInterrupt:

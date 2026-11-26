@@ -363,7 +363,24 @@ class PlaylistSyncReads:
             return False
         return digest == fact.sha256
 
-    async def read_copy(        self,
+    async def read_playlist_bytes(
+        self,
+        entry: DeviceEntry,
+        transport: BaseDevice,
+        location: DeviceLocation,
+        expected: FilePrecondition,
+        *,
+        max_bytes: int,
+    ) -> bytes:
+        """Read exact current playlist bytes through the guarded reader."""
+        reader = self._reader_factory(entry, transport)
+        try:
+            return await reader.read(location, expected, max_bytes=max_bytes)
+        finally:
+            await reader.aclose()
+
+    async def read_copy(
+        self,
         entry: DeviceEntry,
         transport: BaseDevice,
         location: DeviceLocation,

@@ -361,6 +361,21 @@ def rename_without_replacing(handle: Handle, target: str | PureWindowsPath) -> N
         raise _win_error(str(target), "SetFileInformationByHandle(FileRenameInfo)")
 
 
+def rename_replacing(handle: Handle, target: str | PureWindowsPath) -> None:
+    """Rename an open file over an existing target with ReplaceIfExists=1."""
+    api = _load_api()
+    encoded = _extended_path(target).encode("utf-16-le")
+    buffer_size = ctypes.sizeof(FILE_RENAME_INFO) + len(encoded)
+    buffer = ctypes.create_string_buffer(buffer_size)
+    info = ctypes.cast(buffer, ctypes.POINTER(FILE_RENAME_INFO)).contents
+    info.ReplaceIfExists = 1
+    info.RootDirectory = 0
+    info.FileNameLength = len(encoded)
+    ctypes.memmove(ctypes.addressof(buffer) + FILE_RENAME_INFO.FileName.offset, encoded, len(encoded))
+    if not api.SetFileInformationByHandle(handle.value, FILE_RENAME_INFO_CLASS, buffer, buffer_size):
+        raise _win_error(str(target), "SetFileInformationByHandle(FileRenameInfo)")
+
+
 def to_fd(handle: Handle, flags: int) -> int:
     """Transfer an open handle to a CRT file descriptor."""
     module = importlib.import_module("msvcrt")

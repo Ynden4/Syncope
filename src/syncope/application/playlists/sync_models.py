@@ -70,6 +70,14 @@ class InvalidPlaylistSyncPlanError(PlaylistSyncError):
     """A plan or one of its parts violates the sealed contract."""
 
 
+class PlaylistSyncPlanNotFoundError(PlaylistSyncError):
+    """No usable sealed playlist sync plan exists for the requested id."""
+
+
+class PlaylistSyncPlanConsumedError(PlaylistSyncError):
+    """The sealed playlist sync plan is already claimed by an apply task."""
+
+
 class PlaylistPlanStaleError(PlaylistSyncError):
     """The live configuration or bytes no longer match the stored plan."""
 
@@ -505,7 +513,7 @@ class PlaylistSyncRepositoryProtocol(Protocol):
 
     async def get_by_apply_task(self, apply_task_id: TaskId) -> StoredPlaylistSyncPlan | None: ...
 
-    async def claim(self, plan_id: str, apply_task_id: TaskId, action_count: int) -> bool: ...
+    async def claim(self, plan_id: str, apply_task_id: TaskId, action_count: int | None = None) -> bool: ...
 
     async def start(self, plan_id: str, index: int, original: bytes, digest: str) -> None: ...
 
@@ -529,6 +537,14 @@ class PlaylistSyncRepositoryProtocol(Protocol):
 
     async def list_steps(self, plan_id: str) -> tuple[PlaylistSyncStepRecord, ...]: ...
 
+    async def steps(self, plan_id: str) -> tuple[PlaylistSyncStepRecord, ...]: ...
+
+    async def observe(
+        self,
+        plan_id: str,
+        index: int,
+        observation: PlaylistSyncObservation,
+    ) -> None: ...
     async def record_observation(
         self,
         plan_id: str,

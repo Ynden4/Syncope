@@ -10,7 +10,7 @@ from typing import cast
 
 import pytest
 
-import unit.application.playlist_sync_harness as harness
+import factories.playlist_sync as harness
 from factories.devices import make_root, make_windows_device
 from syncope.application.playlists.sync_models import (
     AudioGuard,
@@ -26,15 +26,23 @@ from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.sync.models import FileEvidence
 from syncope.domain.tracks.models import TrackId
-from syncope.infra.fs.playlist_replace import LocalPlaylistPublisher
+from syncope.infra.fs.windows.playlist_publish import WindowsPlaylistPublisher
 from unit.application.test_playlist_merge import CREATED, fact, make_pair, make_plan, make_write
 
 
 class FakePublisher:
-    def __init__(self, *, supported: bool = True, data: bytes | None = None, corrupt: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        supported: bool = True,
+        data: bytes | None = None,
+        corrupt: bool = False,
+        reads: FakeReads | None = None,
+    ) -> None:
         self.supported = supported
         self.data = data
         self.corrupt = corrupt
+        self.reads = reads
         self.requests: list[PlaylistReplaceRequest] = []
 
     async def supports(self, location: DeviceLocation) -> bool:
@@ -47,6 +55,8 @@ class FakePublisher:
     async def replace(self, request: PlaylistReplaceRequest) -> None:
         self.requests.append(request)
         self.data = b"other" if self.corrupt else request.output
+        if self.reads is not None:
+            self.reads.current = self.data
 
 
 class FakeReads:
@@ -55,7 +65,11 @@ class FakeReads:
         self.playlist_ok = playlist_ok
         self.post_size = post_size
         self.guard_checks = 0
+        self.current = b"audio"
 
+    async def read_playlist_bytes(self, entry, transport, location, expected, *, max_bytes: int) -> bytes:
+        del entry, transport, location, expected, max_bytes
+        return self.current
     async def verify_audio_guard(self, *args: object, **kwargs: object) -> bool:
         self.guard_checks += 1
         return self.guard_ok
@@ -91,8 +105,8 @@ def devices():
 def test_writer_preflights_guards_then_replaces_and_postchecks() -> None:
     plan = plan_with_write()
     output = plan.writes[0].output_utf8.encode("utf-8")
-    publisher = FakePublisher(data=b"audio")
     reads = FakeReads(post_size=len(output))
+    publisher = FakePublisher(data=b"audio", reads=reads)
     writer = PlaylistSyncWriter(cast(PlaylistSyncReads, reads), lambda device: publisher)
     outcomes = asyncio.run(writer.apply(plan, devices()))
     assert outcomes == (
@@ -131,7 +145,11 @@ def test_writer_reports_unavailable_and_postcheck_failures() -> None:
     assert outcomes[0].code == "replace_unavailable"
 
     output = plan.writes[0].output_utf8.encode("utf-8")
-    writer = PlaylistSyncWriter(cast(PlaylistSyncReads, FakeReads(post_size=len(output))), lambda device: FakePublisher(data=b"audio", corrupt=True))
+    reads = FakeReads(post_size=len(output))
+    writer = PlaylistSyncWriter(
+        cast(PlaylistSyncReads, reads),
+        lambda device: FakePublisher(data=b"audio", corrupt=True, reads=reads),
+    )
     outcomes = asyncio.run(writer.apply(plan, devices()))
     assert outcomes[0].code == "playlist_postcheck_failed"
     assert outcomes[0].observation is PlaylistSyncObservation.DIVERGENT
@@ -152,7 +170,7 @@ def test_local_publisher_replaces_atomically_and_rejects_stale_bytes(tmp_path: P
         modified_at=expected.modified_at,
         sha256=hashlib.sha256(target.read_bytes()).hexdigest(),
     )
-    publisher = LocalPlaylistPublisher(device)
+    publisher = WindowsPlaylistPublisher(device)
     location = evidence.location
     assert asyncio.run(publisher.supports(location))
     output = b"#EXTM3U\nnew\n"

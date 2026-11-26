@@ -876,7 +876,14 @@ class TaskRecord:
     def succeed(
         self,
         now: datetime,
-        summary: TaskSummary | CatalogTaskSummary | PlaylistTaskSummary | MatchingTaskSummary | SyncTaskSummary,
+        summary: (
+            TaskSummary
+            | CatalogTaskSummary
+            | PlaylistTaskSummary
+            | MatchingTaskSummary
+            | SyncTaskSummary
+            | PlaylistSyncTaskSummary
+        ),
     ) -> TaskRecord:
         """`running -> succeeded` with the final summary."""
         return self._next(TaskState.SUCCEEDED, now, finished_at=now, summary=summary)

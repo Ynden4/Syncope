@@ -9,7 +9,7 @@ from typing import cast
 
 import pytest
 
-import unit.application.playlist_sync_harness as harness
+import factories.playlist_sync as harness
 from factories.paths import make_location
 from syncope.application.dto.tasks import TaskId
 from syncope.application.playlists.sync_executor import PlaylistSyncExecutor

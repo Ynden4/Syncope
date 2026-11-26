@@ -1,4 +1,4 @@
-﻿"""Planner tests: scope freezing, merge, dedupe, rendering and blockers."""
+"""Planner tests: scope freezing, merge, dedupe, rendering and blockers."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from uuid import UUID
 
 import pytest
 
-import unit.application.playlist_sync_harness as harness
+import factories.playlist_sync as harness
 from syncope.application.errors import DeviceDisabledError, InvalidRequestError
 from syncope.application.playlists.sync_models import FrozenPlaylistPlan
 from syncope.application.playlists.sync_planner import PlaylistSyncPlanner

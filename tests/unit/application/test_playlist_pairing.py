@@ -450,6 +450,36 @@ def test_discovery_save_conflict_is_not_retried() -> None:
     assert store.merges == 1
 
 
+def test_discovery_reserves_alias_equivalent_existing_sides() -> None:
+    snapshot = PlaylistPairsConfig.model_validate(
+        {
+            "schema_version": 1,
+            "pairs": [
+                {
+                    "id": "manual-1",
+                    "name": "Road Trip",
+                    "source": "manual",
+                    "confidence": None,
+                    "matched_by": "manual",
+                    "master": "pc",
+                    "enabled": True,
+                    "refs": {
+                        "pc": {"playlist_id": None, "path": PC_PLAYLIST, "name": "Road Trip"},
+                        "phone": {
+                            "playlist_id": None,
+                            "path": "/sdcard/Music/Playlists/Road Trip.m3u8",
+                            "name": "Road Trip",
+                        },
+                    },
+                }
+            ],
+        }
+    )
+    discovery, _provider, _pc, _phone, _store, _uow = setup_discovery(save_store=FakeStore(snapshot))
+    report = asyncio.run(discovery.discover(DeviceId("pc"), DeviceId("phone"), save=False))
+    assert report.proposals == ()
+
+
 def test_discovery_rejects_same_kind_and_disabled_devices() -> None:
     discovery, _provider, _pc, _phone, _store, _uow = setup_discovery()
     with pytest.raises(PlaylistDiscoveryError):
