@@ -1,0 +1,130 @@
+"""Canonical plan codec tests: round-trip, ordering and strict rejection."""
+
+from __future__ import annotations
+
+import json
+from typing import cast
+from uuid import uuid4
+
+import pytest
+
+from syncope.application.playlists.sync_codec import (
+    MAX_PLAN_ARTIFACT_BYTES,
+    artifact_sha256,
+    decode_plan,
+    encode_plan,
+)
+from syncope.application.playlists.sync_models import (
+    AudioGuard,
+    DuplicateOccurrence,
+    FrozenPlaylistPlan,
+    Issue,
+    PlaylistPlanInvalidError,
+    PlaylistPlanLimitError,
+)
+from syncope.domain.devices.models import DeviceId
+from syncope.domain.tracks.models import TrackId
+from unit.application.test_playlist_merge import digest, fact, make_pair, make_plan, make_write
+
+
+def full_plan():
+    pair = make_pair(
+        mode="master",
+        leader_device_id=DeviceId("pc"),
+        issues=(Issue("playlist_missing", DeviceId("pc"), 2, False),),
+        duplicates=(DuplicateOccurrence(0, 2, "same_path", True, DeviceId("pc")),),
+        audio_guards=(AudioGuard(fact=fact("pc", r"C:\Music\A.flac"), track_id=TrackId("track-a")),),
+    )
+    output = "#EXTM3U\nC:\\Music\\A.flac\n"
+    write = make_write(pair_id="pair-1", target=pair.left, output=output)
+    return make_plan(pairs=(pair,), writes=(write,))
+
+
+def test_empty_plan_round_trips() -> None:
+    plan = make_plan(pairs=(), writes=())
+    artifact = encode_plan(plan)
+    assert decode_plan(artifact) == plan
+    assert artifact == encode_plan(decode_plan(artifact))
+    assert artifact_sha256(artifact) == artifact_sha256(artifact.encode("utf-8"))
+
+
+def test_full_plan_round_trips_with_all_sections() -> None:
+    plan = full_plan()
+    artifact = encode_plan(plan)
+    decoded = decode_plan(artifact)
+    assert decoded == plan
+    assert decoded.pairs[0].audio_guards == plan.pairs[0].audio_guards
+    assert decoded.pairs[0].issues == plan.pairs[0].issues
+    assert decoded.pairs[0].duplicates == plan.pairs[0].duplicates
+    assert decoded.writes[0].output_utf8 == "#EXTM3U\nC:\\Music\\A.flac\n"
+
+
+def test_artifact_is_compact_sorted_json_and_six_digit_utc() -> None:
+    artifact = encode_plan(full_plan())
+    assert " " not in artifact
+    assert "\n" not in artifact
+    payload = json.loads(artifact)
+    assert list(payload) == sorted(payload)
+    assert payload["created_at"].endswith(".000000Z")
+    assert payload["plan_id"] == payload["plan_id"].lower()
+
+
+def test_decode_rejects_noncanonical_array_order() -> None:
+    first = make_pair(pair_id="a")
+    second = make_pair(pair_id="b")
+    plan = make_plan(pairs=(first, second), writes=())
+    artifact = encode_plan(plan)
+    payload = json.loads(artifact)
+    payload["pairs"] = list(reversed(payload["pairs"]))
+    noncanonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    with pytest.raises(PlaylistPlanInvalidError, match="canonical"):
+        decode_plan(noncanonical)
+
+
+def test_decode_rejects_unknown_and_missing_fields() -> None:
+    artifact = encode_plan(full_plan())
+    payload = json.loads(artifact)
+    payload["extra"] = 1
+    with pytest.raises(PlaylistPlanInvalidError, match="wrong fields"):
+        decode_plan(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+    payload = json.loads(artifact)
+    del payload["writes"]
+    with pytest.raises(PlaylistPlanInvalidError, match="wrong fields"):
+        decode_plan(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+
+
+def test_decode_rejects_duplicate_json_keys() -> None:
+    artifact = encode_plan(full_plan())
+    duplicated = artifact.replace('"schema_version":1', '"schema_version":1,"schema_version":1', 1)
+    with pytest.raises(PlaylistPlanInvalidError, match="duplicate JSON key"):
+        decode_plan(duplicated)
+
+
+def test_decode_rejects_embedded_plan_id_mismatch_and_bad_id() -> None:
+    plan = full_plan()
+    artifact = encode_plan(plan)
+    with pytest.raises(PlaylistPlanInvalidError, match="expected plan id"):
+        decode_plan(artifact, expected_plan_id=uuid4().hex)
+    bad = artifact.replace(plan.plan_id, "0" * 32, 1)
+    with pytest.raises(PlaylistPlanInvalidError):
+        decode_plan(bad)
+
+
+def test_decode_rejects_bad_digest_and_timestamp() -> None:
+    artifact = encode_plan(full_plan())
+    bad_digest = artifact.replace('"config_fingerprint":"' + digest("config") + '"', '"config_fingerprint":"ABC"', 1)
+    with pytest.raises(PlaylistPlanInvalidError, match="SHA-256"):
+        decode_plan(bad_digest)
+    bad_time = artifact.replace("2026-01-01T12:00:00.000000Z", "2026-01-01T12:00:00Z", 1)
+    with pytest.raises(PlaylistPlanInvalidError, match="timestamp"):
+        decode_plan(bad_time)
+
+
+def test_decode_rejects_oversized_artifact_before_parsing() -> None:
+    with pytest.raises(PlaylistPlanLimitError):
+        decode_plan(b"x" * (MAX_PLAN_ARTIFACT_BYTES + 1))
+
+
+def test_encode_rejects_non_plan_objects() -> None:
+    with pytest.raises(PlaylistPlanInvalidError):
+        encode_plan(cast(FrozenPlaylistPlan, object()))

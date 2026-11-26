@@ -18,6 +18,8 @@ from syncope.application.dto.tasks import (
     CatalogTaskSummary,
     MatchingTaskProgress,
     MatchingTaskSummary,
+    PlaylistSyncTaskProgress,
+    PlaylistSyncTaskSummary,
     PlaylistTaskProgress,
     PlaylistTaskSummary,
     SyncTaskProgress,
@@ -293,6 +295,11 @@ def format_task_line(record: TaskRecord) -> str:
             f"actions={summary.actions_total} completed={summary.completed} failed={summary.failed} "
             f"uncertain={summary.uncertain} conflicts={summary.conflicts}"
         )
+    elif isinstance(summary, PlaylistSyncTaskSummary):
+        counters = (
+            f"pairs={summary.pairs_done}/{summary.pairs_total} writes={summary.writes_done}/{summary.writes_total} "
+            f"blocked_pairs={summary.blocked_pairs} duplicates={summary.duplicates_reported}"
+        )
     else:
         counters = (
             "-" if summary is None else f"files={summary.files} dirs={summary.directories} issues={summary.issues}"
@@ -325,6 +332,12 @@ def format_task(record: TaskRecord) -> str:
             lines.append(
                 "progress: " + format_catalog_progress(record.task_id.value, record.progress).split("] ", 1)[-1]
             )
+        elif isinstance(record.progress, PlaylistSyncTaskProgress):
+            lines.append(
+                f"progress: pairs={record.progress.pairs_done}/{record.progress.pairs_total} "
+                f"writes={record.progress.writes_done}/{record.progress.writes_total} "
+                f"blocked_pairs={record.progress.blocked_pairs}"
+            )
         elif isinstance(record.progress, SyncTaskProgress):
             lines.append(
                 f"progress: actions={record.progress.actions_total} completed={record.progress.completed} "
@@ -337,7 +350,13 @@ def format_task(record: TaskRecord) -> str:
         summary = record.summary
         lines.append(f"duration_seconds: {summary.duration_seconds:.3f}")
         lines.append(f"dropped_diagnostics: {summary.dropped_diagnostics}")
-        if isinstance(summary, PlaylistTaskSummary):
+        if isinstance(summary, PlaylistSyncTaskSummary):
+            for sync_item in summary.diagnostics:
+                location = "" if sync_item.device_id is None else f" {escape_control(sync_item.device_id)}"
+                if sync_item.line is not None:
+                    location = f"{location}:{sync_item.line}"
+                lines.append(f"  issue [{sync_item.code}]{location}: {escape_control(sync_item.message)}")
+        elif isinstance(summary, PlaylistTaskSummary):
             lines.append(f"enumeration_complete: {summary.enumeration_complete}")
             for playlist_item in summary.diagnostics:
                 location = escape_control(playlist_item.path)

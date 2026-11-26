@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from syncope.db.errors import DatabaseTransactionError, UnitOfWorkStateError
 from syncope.db.repositories.catalog import SqlCatalogRepository
 from syncope.db.repositories.matching import SqlMatchingReadRepository
+from syncope.db.repositories.playlist_sync import SqlPlaylistSyncRepository
 from syncope.db.repositories.playlists import SqlPlaylistRepository
 from syncope.db.repositories.protocols import LocationResolverProtocol, RegexExecutorProtocol
 from syncope.db.repositories.sync import SqlSyncPlanRepository
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
     from syncope.application.catalog.ports import CatalogRepositoryProtocol
     from syncope.application.matching.ports import MatchingReadRepositoryProtocol
     from syncope.application.playlists.ports import PlaylistReadRepositoryProtocol
+    from syncope.application.playlists.sync_models import PlaylistSyncRepositoryProtocol
     from syncope.application.sync.ports import SyncPlanRepositoryProtocol
     from syncope.application.tasks.ports import TaskJournalProtocol
 
@@ -36,6 +38,7 @@ class SqlUnitOfWork:
     matching_reads: MatchingReadRepositoryProtocol
     tasks: TaskJournalProtocol
     sync: SyncPlanRepositoryProtocol
+    playlist_sync: PlaylistSyncRepositoryProtocol
     catalog: CatalogRepositoryProtocol
 
     def __init__(
@@ -69,6 +72,7 @@ class SqlUnitOfWork:
             self.matching_reads = SqlMatchingReadRepository(session)
             self.tasks = SqlTaskJournalRepository(session)
             self.sync = SqlSyncPlanRepository(session)
+            self.playlist_sync = SqlPlaylistSyncRepository(session)
             self.catalog = SqlCatalogRepository(session)
         except BaseException:
             self._session = None

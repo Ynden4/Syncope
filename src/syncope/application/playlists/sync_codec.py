@@ -1,0 +1,459 @@
+"""Canonical JSON codec for frozen playlist sync plans.
+
+The artifact is compact UTF-8 JSON with sorted keys and deterministically sorted
+arrays. Decoding is strict: unknown or missing fields, duplicate JSON keys,
+noncanonical ordering, malformed digests/timestamps and an embedded plan-id
+mismatch are all rejected before any write can use the plan.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import UTC, datetime
+from typing import Any, Literal, NoReturn, cast
+
+from syncope.application.playlists.sync_models import (
+    AudioGuard,
+    DuplicateEvidence,
+    DuplicateMode,
+    DuplicateOccurrence,
+    FrozenPairPlan,
+    FrozenPlaylistPlan,
+    InvalidPlaylistSyncPlanError,
+    Issue,
+    PairMode,
+    PlaylistPlanInvalidError,
+    PlaylistPlanLimitError,
+    PlaylistWrite,
+)
+from syncope.domain.devices.models import DeviceId
+from syncope.domain.paths.models import DeviceLocation, location_keys
+from syncope.domain.sync.models import FileEvidence
+from syncope.domain.tracks.models import TrackId
+
+MAX_PLAN_ARTIFACT_BYTES = 32 * 1024 * 1024
+_DIGEST = re.compile(r"[0-9a-f]{64}")
+_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
+_PLAN_ID = re.compile(r"[0-9a-f]{32}")
+
+_PLAN_KEYS = {
+    "schema_version",
+    "algorithm_version",
+    "plan_id",
+    "created_at",
+    "left_device_id",
+    "right_device_id",
+    "requested_pair_id",
+    "config_fingerprint",
+    "pairs",
+    "writes",
+}
+_PAIR_KEYS = {
+    "pair_id",
+    "mode",
+    "leader_device_id",
+    "left",
+    "right",
+    "left_duplicates",
+    "right_duplicates",
+    "audio_guards",
+    "issues",
+    "duplicates",
+}
+_FACT_KEYS = {"location", "size", "modified_at", "sha256"}
+_LOCATION_KEYS = {"device_id", "path"}
+_ISSUE_KEYS = {"code", "device_id", "line", "blocking"}
+_DUPLICATE_KEYS = {"device_id", "kept_position", "duplicate_position", "evidence", "removed"}
+_GUARD_KEYS = {"fact", "track_id"}
+_WRITE_KEYS = {
+    "pair_id",
+    "target",
+    "output_utf8",
+    "output_sha256",
+    "entries_before",
+    "entries_after",
+    "merge_removed",
+    "duplicates_removed",
+}
+
+
+def _fail(message: str) -> NoReturn:
+    raise PlaylistPlanInvalidError(message)
+
+
+def _object(value: object, keys: set[str], context: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        _fail(f"{context} must be a JSON object")
+    actual = set(cast(dict[str, Any], value))
+    if actual != keys:
+        missing = sorted(keys - actual)
+        extra = sorted(actual - keys)
+        _fail(f"{context} has wrong fields (missing={missing}, extra={extra})")
+    return cast(dict[str, Any], value)
+
+
+def _string(value: object, context: str) -> str:
+    if not isinstance(value, str):
+        _fail(f"{context} must be a string")
+    return value
+
+
+def _integer(value: object, context: str, *, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        _fail(f"{context} must be an integer >= {minimum}")
+    return value
+
+
+def _boolean(value: object, context: str) -> bool:
+    if type(value) is not bool:
+        _fail(f"{context} must be a boolean")
+    return value
+
+
+def _digest(value: object, context: str, *, nullable: bool = False) -> str | None:
+    if value is None and nullable:
+        return None
+    if not isinstance(value, str) or _DIGEST.fullmatch(value) is None:
+        _fail(f"{context} must be a lowercase SHA-256 digest")
+    return value
+
+
+def _timestamp(value: object, context: str) -> datetime:
+    if not isinstance(value, str) or _TIMESTAMP.fullmatch(value) is None:
+        _fail(f"{context} must be a UTC timestamp with six fractional digits")
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ")
+    except ValueError as exc:
+        _fail(f"{context} is not a valid UTC timestamp: {exc}")
+    return parsed.replace(tzinfo=UTC)
+
+
+def _format_timestamp(value: datetime) -> str:
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _location(value: object, context: str) -> DeviceLocation:
+    payload = _object(value, _LOCATION_KEYS, context)
+    try:
+        return DeviceLocation(
+            device_id=DeviceId(_string(payload["device_id"], f"{context}.device_id")),
+            raw_path=_string(payload["path"], f"{context}.path"),
+        )
+    except InvalidPlaylistSyncPlanError:
+        raise
+    except Exception as exc:
+        raise PlaylistPlanInvalidError(f"{context} is not a valid device location: {exc}") from exc
+
+
+def _fact(value: object, context: str, *, digest_required: bool = False) -> FileEvidence:
+    payload = _object(value, _FACT_KEYS, context)
+    digest = _digest(payload["sha256"], f"{context}.sha256", nullable=not digest_required)
+    if digest_required and digest is None:
+        _fail(f"{context}.sha256 is required")
+    try:
+        return FileEvidence(
+            location=_location(payload["location"], f"{context}.location"),
+            size=_integer(payload["size"], f"{context}.size"),
+            modified_at=_timestamp(payload["modified_at"], f"{context}.modified_at"),
+            sha256=digest,
+        )
+    except InvalidPlaylistSyncPlanError:
+        raise
+    except Exception as exc:
+        raise PlaylistPlanInvalidError(f"{context} is not valid file evidence: {exc}") from exc
+
+
+def _issue(value: object, context: str) -> Issue:
+    payload = _object(value, _ISSUE_KEYS, context)
+    device = payload["device_id"]
+    line = payload["line"]
+    return Issue(
+        code=_string(payload["code"], f"{context}.code"),
+        device_id=None if device is None else DeviceId(_string(device, f"{context}.device_id")),
+        line=None if line is None else _integer(line, f"{context}.line", minimum=1),
+        blocking=_boolean(payload["blocking"], f"{context}.blocking"),
+    )
+
+
+def _duplicate(value: object, context: str) -> DuplicateOccurrence:
+    payload = _object(value, _DUPLICATE_KEYS, context)
+    evidence = _string(payload["evidence"], f"{context}.evidence")
+    if evidence not in ("same_path", "full_sha256"):
+        _fail(f"{context}.evidence is unknown")
+    return DuplicateOccurrence(
+        kept_position=_integer(payload["kept_position"], f"{context}.kept_position"),
+        duplicate_position=_integer(payload["duplicate_position"], f"{context}.duplicate_position"),
+        evidence=cast(DuplicateEvidence, evidence),
+        removed=_boolean(payload["removed"], f"{context}.removed"),
+        device_id=DeviceId(_string(payload["device_id"], f"{context}.device_id")),
+    )
+
+
+def _guard(value: object, context: str) -> AudioGuard:
+    payload = _object(value, _GUARD_KEYS, context)
+    return AudioGuard(
+        fact=_fact(payload["fact"], f"{context}.fact"),
+        track_id=TrackId(_string(payload["track_id"], f"{context}.track_id")),
+    )
+
+
+def _pair(value: object, context: str) -> FrozenPairPlan:
+    payload = _object(value, _PAIR_KEYS, context)
+    leader = payload["leader_device_id"]
+    return FrozenPairPlan(
+        pair_id=_string(payload["pair_id"], f"{context}.pair_id"),
+        mode=cast(PairMode, _string(payload["mode"], f"{context}.mode")),
+        leader_device_id=None if leader is None else DeviceId(_string(leader, f"{context}.leader_device_id")),
+        left=None if payload["left"] is None else _fact(payload["left"], f"{context}.left", digest_required=True),
+        right=None if payload["right"] is None else _fact(payload["right"], f"{context}.right", digest_required=True),
+        left_duplicates=cast(
+            DuplicateMode, _string(payload["left_duplicates"], f"{context}.left_duplicates")
+        ),
+        right_duplicates=cast(
+            DuplicateMode, _string(payload["right_duplicates"], f"{context}.right_duplicates")
+        ),
+        audio_guards=tuple(
+            _guard(item, f"{context}.audio_guards[{index}]")
+            for index, item in enumerate(_array(payload["audio_guards"], f"{context}.audio_guards"))
+        ),
+        issues=tuple(
+            _issue(item, f"{context}.issues[{index}]")
+            for index, item in enumerate(_array(payload["issues"], f"{context}.issues"))
+        ),
+        duplicates=tuple(
+            _duplicate(item, f"{context}.duplicates[{index}]")
+            for index, item in enumerate(_array(payload["duplicates"], f"{context}.duplicates"))
+        ),
+    )
+
+
+def _array(value: object, context: str) -> list[Any]:
+    if not isinstance(value, list):
+        _fail(f"{context} must be a JSON array")
+    return value
+
+
+def _write(value: object, context: str) -> PlaylistWrite:
+    payload = _object(value, _WRITE_KEYS, context)
+    return PlaylistWrite(
+        pair_id=_string(payload["pair_id"], f"{context}.pair_id"),
+        target=_fact(payload["target"], f"{context}.target", digest_required=True),
+        output_utf8=_string(payload["output_utf8"], f"{context}.output_utf8"),
+        output_sha256=_string(payload["output_sha256"], f"{context}.output_sha256"),
+        entries_before=_integer(payload["entries_before"], f"{context}.entries_before"),
+        entries_after=_integer(payload["entries_after"], f"{context}.entries_after"),
+        merge_removed=_integer(payload["merge_removed"], f"{context}.merge_removed"),
+        duplicates_removed=_integer(payload["duplicates_removed"], f"{context}.duplicates_removed"),
+    )
+
+
+def _pairs(plan: FrozenPlaylistPlan) -> list[FrozenPairPlan]:
+    return sorted(plan.pairs, key=lambda pair: pair.pair_id)
+
+
+def _writes(plan: FrozenPlaylistPlan) -> list[PlaylistWrite]:
+    return sorted(plan.writes, key=lambda write: (write.pair_id, write.target.location.device_id.value))
+
+
+def _guard_key(guard: AudioGuard) -> tuple[str, str]:
+    return (guard.fact.location.device_id.value, location_keys(guard.fact.location).path_key)
+
+
+def _issue_key(issue: Issue) -> tuple[str, str, int]:
+    return (issue.code, "" if issue.device_id is None else issue.device_id.value, issue.line or 0)
+
+
+def _duplicate_key(duplicate: DuplicateOccurrence) -> tuple[str, int]:
+    return ("" if duplicate.device_id is None else duplicate.device_id.value, duplicate.duplicate_position)
+
+
+def _location_payload(location: DeviceLocation) -> dict[str, str]:
+    return {"device_id": location.device_id.value, "path": location.raw_path}
+
+
+def _fact_payload(fact: FileEvidence) -> dict[str, object]:
+    return {
+        "location": _location_payload(fact.location),
+        "size": fact.size,
+        "modified_at": _format_timestamp(fact.modified_at),
+        "sha256": fact.sha256,
+    }
+
+
+def _issue_payload(issue: Issue) -> dict[str, object]:
+    return {
+        "code": issue.code,
+        "device_id": None if issue.device_id is None else issue.device_id.value,
+        "line": issue.line,
+        "blocking": issue.blocking,
+    }
+
+
+def _duplicate_payload(duplicate: DuplicateOccurrence) -> dict[str, object]:
+    if duplicate.device_id is None:
+        raise PlaylistPlanInvalidError("a duplicate record requires a device id")
+    return {
+        "device_id": duplicate.device_id.value,
+        "kept_position": duplicate.kept_position,
+        "duplicate_position": duplicate.duplicate_position,
+        "evidence": duplicate.evidence,
+        "removed": duplicate.removed,
+    }
+
+
+def _guard_payload(guard: AudioGuard) -> dict[str, object]:
+    return {"fact": _fact_payload(guard.fact), "track_id": guard.track_id.value}
+
+
+def _pair_payload(pair: FrozenPairPlan) -> dict[str, object]:
+    return {
+        "pair_id": pair.pair_id,
+        "mode": pair.mode,
+        "leader_device_id": None if pair.leader_device_id is None else pair.leader_device_id.value,
+        "left": None if pair.left is None else _fact_payload(pair.left),
+        "right": None if pair.right is None else _fact_payload(pair.right),
+        "left_duplicates": pair.left_duplicates,
+        "right_duplicates": pair.right_duplicates,
+        "audio_guards": [_guard_payload(guard) for guard in sorted(pair.audio_guards, key=_guard_key)],
+        "issues": [_issue_payload(issue) for issue in sorted(pair.issues, key=_issue_key)],
+        "duplicates": [
+            _duplicate_payload(duplicate) for duplicate in sorted(pair.duplicates, key=_duplicate_key)
+        ],
+    }
+
+
+def _write_payload(write: PlaylistWrite) -> dict[str, object]:
+    return {
+        "pair_id": write.pair_id,
+        "target": _fact_payload(write.target),
+        "output_utf8": write.output_utf8,
+        "output_sha256": write.output_sha256,
+        "entries_before": write.entries_before,
+        "entries_after": write.entries_after,
+        "merge_removed": write.merge_removed,
+        "duplicates_removed": write.duplicates_removed,
+    }
+
+
+def encode_plan(plan: FrozenPlaylistPlan) -> str:
+    """Encode a sealed plan into compact canonical UTF-8 JSON."""
+    if type(plan) is not FrozenPlaylistPlan:
+        raise PlaylistPlanInvalidError("only a FrozenPlaylistPlan can be encoded")
+    payload = {
+        "schema_version": plan.schema_version,
+        "algorithm_version": plan.algorithm_version,
+        "plan_id": plan.plan_id,
+        "created_at": _format_timestamp(plan.created_at),
+        "left_device_id": plan.left_device_id.value,
+        "right_device_id": plan.right_device_id.value,
+        "requested_pair_id": plan.requested_pair_id,
+        "config_fingerprint": plan.config_fingerprint,
+        "pairs": [_pair_payload(pair) for pair in _pairs(plan)],
+        "writes": [_write_payload(write) for write in _writes(plan)],
+    }
+    artifact = json.dumps(
+        payload,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    if len(artifact.encode("utf-8")) > MAX_PLAN_ARTIFACT_BYTES:
+        raise PlaylistPlanLimitError(f"plan artifact exceeds {MAX_PLAN_ARTIFACT_BYTES} bytes")
+    return artifact
+
+
+def artifact_sha256(artifact: str | bytes) -> str:
+    data = artifact.encode("utf-8") if isinstance(artifact, str) else artifact
+    return hashlib.sha256(data).hexdigest()
+
+
+def _loads_strict(text: str) -> object:
+    def pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                _fail(f"duplicate JSON key: {key!r}")
+            result[key] = value
+        return result
+
+    def constant(value: str) -> None:
+        _fail(f"non-finite JSON number: {value}")
+
+    try:
+        return json.loads(text, object_pairs_hook=pairs_hook, parse_constant=constant)
+    except PlaylistPlanInvalidError:
+        raise
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise PlaylistPlanInvalidError(f"plan artifact is not valid JSON: {exc}") from exc
+
+
+def decode_plan(
+    artifact: str | bytes,
+    *,
+    expected_plan_id: str | None = None,
+) -> FrozenPlaylistPlan:
+    """Strictly decode and re-canonicalize a plan artifact."""
+    if isinstance(artifact, bytes):
+        if len(artifact) > MAX_PLAN_ARTIFACT_BYTES:
+            raise PlaylistPlanLimitError(f"plan artifact exceeds {MAX_PLAN_ARTIFACT_BYTES} bytes")
+        try:
+            text = artifact.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise PlaylistPlanInvalidError("plan artifact is not valid UTF-8") from exc
+    elif isinstance(artifact, str):
+        text = artifact
+        if len(artifact.encode("utf-8")) > MAX_PLAN_ARTIFACT_BYTES:
+            raise PlaylistPlanLimitError(f"plan artifact exceeds {MAX_PLAN_ARTIFACT_BYTES} bytes")
+    else:
+        raise PlaylistPlanInvalidError("plan artifact must be text or bytes")
+
+    payload = _object(_loads_strict(text), _PLAN_KEYS, "plan")
+    plan_id = _string(payload["plan_id"], "plan.plan_id")
+    if _PLAN_ID.fullmatch(plan_id) is None:
+        _fail("plan.plan_id must be lowercase UUID4 hex")
+    if expected_plan_id is not None and plan_id != expected_plan_id:
+        _fail("embedded plan id does not match the expected plan id")
+    pairs_value = _array(payload["pairs"], "plan.pairs")
+    writes_value = _array(payload["writes"], "plan.writes")
+    schema_version = _integer(payload["schema_version"], "plan.schema_version")
+    algorithm_version = _integer(payload["algorithm_version"], "plan.algorithm_version")
+    if schema_version != 1 or algorithm_version != 1:
+        _fail("plan version is unsupported")
+    fingerprint = _digest(payload["config_fingerprint"], "plan.config_fingerprint")
+    if fingerprint is None:
+        _fail("plan.config_fingerprint is required")
+    try:
+        plan = FrozenPlaylistPlan(
+            schema_version=cast(Literal[1], schema_version),
+            algorithm_version=cast(Literal[1], algorithm_version),
+            plan_id=plan_id,
+            created_at=_timestamp(payload["created_at"], "plan.created_at"),
+            left_device_id=DeviceId(_string(payload["left_device_id"], "plan.left_device_id")),
+            right_device_id=DeviceId(_string(payload["right_device_id"], "plan.right_device_id")),
+            requested_pair_id=None
+            if payload["requested_pair_id"] is None
+            else _string(payload["requested_pair_id"], "plan.requested_pair_id"),
+            config_fingerprint=fingerprint,
+            pairs=tuple(_pair(item, f"plan.pairs[{index}]") for index, item in enumerate(pairs_value)),
+            writes=tuple(_write(item, f"plan.writes[{index}]") for index, item in enumerate(writes_value)),
+        )
+    except InvalidPlaylistSyncPlanError as exc:
+        raise PlaylistPlanInvalidError(f"plan model is invalid: {exc}") from exc
+    except Exception as exc:
+        raise PlaylistPlanInvalidError(f"plan model is invalid: {exc}") from exc
+
+    canonical = encode_plan(plan)
+    if canonical != text:
+        raise PlaylistPlanInvalidError("plan artifact is not in canonical order or form")
+    return plan
+
+
+__all__ = [
+    "MAX_PLAN_ARTIFACT_BYTES",
+    "artifact_sha256",
+    "decode_plan",
+    "encode_plan",
+]

@@ -14,6 +14,7 @@ from typing import Protocol, Self
 from syncope.application.dto.tasks import (
     CatalogTaskProgress,
     MatchingTaskProgress,
+    PlaylistSyncTaskProgress,
     PlaylistTaskProgress,
     SyncTaskProgress,
     TaskCursor,
@@ -26,6 +27,7 @@ from syncope.application.dto.tasks import (
     TaskRecord,
     TaskState,
 )
+from syncope.application.playlists.sync_models import PlaylistSyncRepositoryProtocol
 from syncope.application.sync.ports import SyncPlanRepositoryProtocol
 from syncope.domain.devices.models import DeviceId
 
@@ -71,8 +73,14 @@ class TaskJournalProtocol(Protocol):
     async def write_progress(
         self,
         task_id: TaskId,
-        progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress,
-        now: datetime,
+        progress: (
+            TaskProgress
+            | CatalogTaskProgress
+            | PlaylistTaskProgress
+            | MatchingTaskProgress
+            | SyncTaskProgress
+            | PlaylistSyncTaskProgress
+        ),        now: datetime,
     ) -> bool:
         """Store intermediate progress only while the task is running."""
         ...
@@ -114,7 +122,7 @@ class TaskUnitOfWorkProtocol(Protocol):
 
     tasks: TaskJournalProtocol
     sync: SyncPlanRepositoryProtocol
-
+    playlist_sync: PlaylistSyncRepositoryProtocol
     async def __aenter__(self) -> Self: ...
 
     async def __aexit__(self, exc_type: object, exc: object, traceback: object) -> None: ...

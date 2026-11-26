@@ -83,7 +83,11 @@ def _canonicalize_android_storage(raw: str, device: Device) -> str:
         if raw == alias or raw.startswith(alias + "/"):
             return canonical + raw[len(alias) :]
     match = _ANDROID_EMULATED.match(raw)
-    if match is not None and not _ANDROID_EMULATED.match(canonical):
+    if match is not None:
+        if _ANDROID_EMULATED.match(canonical):
+            return raw
+        if match.group(0) != "/storage/emulated/0":
+            return raw
         return canonical + raw[len(match.group(0)) :]
     return raw
 
@@ -144,6 +148,28 @@ def _resolve_relative(kind: DeviceKind, raw: str, root: PurePath, playlist_dir: 
     return root.joinpath(*stack)
 
 
+def validate_playlist_location(device: Device, playlist_location: DeviceLocation) -> None:
+    """Require the playlist to be an owned, managed, non-excluded file location."""
+    if not isinstance(device, Device) or not isinstance(playlist_location, DeviceLocation):
+        raise InvalidPlaylistPathError("a device and its playlist location are required")
+    if playlist_location.device_id != device.device_id:
+        raise InvalidPlaylistPathError("playlist location belongs to another device")
+    raw = playlist_location.raw_path
+    if device.kind is DeviceKind.ANDROID:
+        raw = _canonicalize_android_storage(raw, device)
+    playlist_path = _pure(device.kind, raw)
+    if not playlist_path.is_absolute():
+        raise InvalidPlaylistPathError("playlist location must be absolute")
+    if _deepest_root(device, playlist_path) is None:
+        raise InvalidPlaylistPathError("playlist location is outside configured roots")
+    roots = tuple(_pure(device.kind, root.raw) for root in device.roots)
+    if playlist_path in roots:
+        raise InvalidPlaylistPathError("a root directory cannot be a playlist file")
+    excluded = tuple(_pure(device.kind, root.raw) for root in device.excluded)
+    if any(playlist_path.is_relative_to(item) for item in excluded):
+        raise InvalidPlaylistPathError("playlist location is inside an excluded folder")
+
+
 def resolve_playlist_entry(
     raw: str,
     *,
@@ -162,14 +188,15 @@ def resolve_playlist_entry(
         raise InvalidPlaylistPathError("playlist entry must not be empty")
     if any(ord(char) < 32 for char in raw):
         raise InvalidPlaylistPathError("playlist entry contains control characters")
+    validate_playlist_location(device, playlist_location)
     if device.kind is DeviceKind.ANDROID:
         raw = _canonicalize_android_storage(raw, device)
-    playlist_path = _pure(device.kind, playlist_location.raw_path)
-    if not playlist_path.is_absolute():
-        raise InvalidPlaylistPathError("playlist location must be absolute")
+    playlist_raw = playlist_location.raw_path
+    if device.kind is DeviceKind.ANDROID:
+        playlist_raw = _canonicalize_android_storage(playlist_raw, device)
+    playlist_path = _pure(device.kind, playlist_raw)
     owner = _deepest_root(device, playlist_path)
-    if owner is None:
-        raise InvalidPlaylistPathError("playlist location is outside configured roots")
+    assert owner is not None
     absolute = _classify(device.kind, raw)
     if absolute is not None:
         if ".." in absolute.parts:
@@ -198,4 +225,4 @@ def resolve_playlist_entry(
     return location
 
 
-__all__ = ["resolve_playlist_entry"]
+__all__ = ["resolve_playlist_entry", "validate_playlist_location"]

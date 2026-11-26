@@ -387,12 +387,16 @@ class LibraryConfig(ConfigModel):
         return _normalize_extensions(value)
 
 
+type PlaylistDuplicateMode = Literal["off", "report", "remove"]
+
+
 class PlaylistsConfig(ConfigModel):
     """Playlist defaults."""
 
     format: PlaylistFormat = PlaylistFormat.M3U8
     encoding: Literal["utf-8"] = "utf-8"
     auto_purge_on_delete: StrictBool = True
+    duplicates: PlaylistDuplicateMode = "off"
 
 
 class AppConfig(ConfigModel):

@@ -10,7 +10,7 @@ The records are derived from [`../Р±Р°Р·РѕРІР°СЏ РєРѕРЅС†
 | [0002](0002-async-first-runtime.md) | Async-first runtime model (originally Python 3.11+) | Accepted (amended by 0016; ADB transport bullet superseded by 0021; lifecycle clarified by 0026) |
 | [0003](0003-ddd-layering-base-contracts.md) | DDD layering and `Base*` contracts | Accepted |
 | [0004](0004-sqlite-aiosqlite-sqlalchemy2.md) | Persistence: SQLite + SQLAlchemy 2.0 + Alembic | Accepted |
-| [0005](0005-yaml-config-source-of-truth.md) | `config.yaml` вЂ” single source of truth (YAML Engine) | Accepted (implemented by 0025; frozen registry clarified by 0026) |
+| [0005](0005-yaml-config-source-of-truth.md) | `config.yaml` в” single source of truth (YAML Engine) | Accepted (implemented by 0025; frozen registry clarified by 0026) |
 | [0006](0006-basetrack-metadata-hashing.md) | BaseTrack: metadata via mutagen and triple identification | Accepted (amended by 0020) |
 | [0007](0007-baseplaylist-m3u8-paths.md) | BasePlaylist: `.m3u8` and path normalization | Accepted (amended by 0020) |
 | [0008](0008-basedevice-adb-cache-pool.md) | BaseDevice: WindowsDevice and AndroidDevice (ADB-only) | Accepted (amended by 0017, 0020, 0021, 0022, 0023) |

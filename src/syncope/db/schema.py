@@ -45,7 +45,12 @@ async def verify_schema(database: Database) -> None:
             "playlists",
             "sync_plans",
             "sync_steps",
-        }
+            "playlist_sync_plans",
+            "playlist_sync_steps",
+            "playlist_sync_audio_guards",
+            "playlist_sync_duplicates",
+            "playlist_sync_issues",
+            "playlist_scan_reports",        }
         if not required <= tables:
             raise SchemaMismatchError(
                 "the database is missing required schema tables; run `alembic upgrade head` before starting Syncope"

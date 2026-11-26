@@ -17,6 +17,7 @@ from syncope.application.dto.tasks import (
     MAX_PAGE_SIZE,
     CatalogTaskProgress,
     MatchingTaskProgress,
+    PlaylistSyncTaskProgress,
     PlaylistTaskProgress,
     SyncTaskProgress,
     TaskCursor,
@@ -140,8 +141,14 @@ class SqlTaskJournalRepository:
     async def write_progress(
         self,
         task_id: TaskId,
-        progress: TaskProgress | CatalogTaskProgress | PlaylistTaskProgress | MatchingTaskProgress | SyncTaskProgress,
-        now: datetime,
+        progress: (
+            TaskProgress
+            | CatalogTaskProgress
+            | PlaylistTaskProgress
+            | MatchingTaskProgress
+            | SyncTaskProgress
+            | PlaylistSyncTaskProgress
+        ),        now: datetime,
     ) -> bool:
         """Update counters only for a running task; returns whether a row changed."""
         result = await self._session.execute(

@@ -19,6 +19,7 @@ from pydantic import ConfigDict, Field, RootModel, field_validator, model_valida
 from syncope.config.models import (
     ConfigModel,
     NonEmptyStr,
+    PlaylistDuplicateMode,
     SchemaVersion,
     StrictBool,
     StrictFloat,
@@ -165,6 +166,7 @@ class PlaylistRefConfig(ConfigModel):
     playlist_id: NonEmptyStr | None = None
     path: NonEmptyStr
     name: NonEmptyStr
+    duplicates: PlaylistDuplicateMode | None = None
 
     @field_validator("path")
     @classmethod
