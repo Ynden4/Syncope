@@ -80,14 +80,17 @@ from syncope.application.matching.ports import (
     MatchingPreparation,
 )
 from syncope.application.playlists.ports import PlaylistExecutorProtocol
-from syncope.application.playlists.sync_executor import ApplyReport
-from syncope.application.playlists.sync_models import (
+from syncope.application.playlists.sync.executor import ApplyReport
+from syncope.application.playlists.sync.models import (
     FrozenPlaylistPlan,
     PlaylistSyncPlanConsumedError,
     PlaylistSyncPlanNotFoundError,
+    PlaylistSyncStepRecord,
+    PlaylistSyncStepState,
+    StoredPlaylistSyncPlan,
 )
-from syncope.application.playlists.sync_planner import PlaylistSyncPreparation
-from syncope.application.playlists.sync_ports import (
+from syncope.application.playlists.sync.planner import PlaylistSyncPreparation
+from syncope.application.playlists.sync.ports import (
     PlaylistDiscoveryOutcome,
     PlaylistSyncApplyOutcome,
     PlaylistSyncInspectOutcome,
@@ -278,6 +281,16 @@ class TaskManager:
         """Newest recorded scan of a device, even if it was removed from YAML."""
         async with self._uow_factory() as uow:
             return await uow.tasks.latest_for_device(device_id)
+
+    async def get_playlist_plan(self, plan_id: str) -> StoredPlaylistSyncPlan | None:
+        """Read one sealed playlist plan without claiming or mutating it."""
+        async with self._uow_factory() as uow:
+            return await uow.playlist_sync.get(plan_id)
+
+    async def playlist_steps(self, plan_id: str) -> tuple[PlaylistSyncStepRecord, ...]:
+        """Read the durable ledger steps of one playlist plan."""
+        async with self._uow_factory() as uow:
+            return await uow.playlist_sync.list_steps(plan_id)
 
     # ----------------------------------------------------------------- submit
 
@@ -945,6 +958,7 @@ class TaskManager:
             if stored.apply_task_id is not None:
                 raise PlaylistSyncPlanConsumedError(f"playlist sync plan is already claimed: {plan_id}")
             plan = stored.plan
+            await self._playlist_sync.validate_apply(plan)
             left_entry = self.validate_scan(plan.left_device_id)
             right_entry = self.validate_scan(plan.right_device_id)
             task_id = self._id_factory()
@@ -1464,7 +1478,13 @@ class TaskManager:
         progress: PlaylistSyncTaskProgress,
     ) -> PlaylistSyncTaskSummary:
         done = sum(1 for outcome in report.outcomes if outcome.state.value == "done")
-        blocked = sum(1 for pair in plan.pairs if pair.blocking)
+        writes = tuple(sorted(plan.writes, key=lambda write: (write.pair_id, write.target.location.device_id.value)))
+        pending_pairs = {
+            writes[outcome.action_index].pair_id
+            for outcome in report.outcomes
+            if outcome.state is PlaylistSyncStepState.PENDING and outcome.action_index < len(writes)
+        }
+        blocked = len({pair.pair_id for pair in plan.pairs if pair.blocking} | pending_pairs)
         duplicates = sum(len(pair.duplicates) for pair in plan.pairs)
         removed = sum(1 for pair in plan.pairs for item in pair.duplicates if item.removed)
         return PlaylistSyncTaskSummary(
@@ -1680,6 +1700,7 @@ class TaskManager:
                     else PlaylistSyncTaskProgress(pairs_total=pairs, pairs_done=pairs, blocked_pairs=blocked)
                 )
                 updated = replace(current.succeed(now, discovery_summary), progress=discovery_progress)
+                await uow.playlist_sync.save_discovery_report(current.task_id, report)
                 await journal.transition(
                     updated,
                     expected_state=current.state,

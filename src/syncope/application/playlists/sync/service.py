@@ -7,10 +7,11 @@ from pathlib import Path
 from syncope.application.devices.ports import DeviceTransportProviderProtocol
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.tasks import PlaylistSyncTaskProgress, TaskId
-from syncope.application.playlists.pairing import PlaylistPairDiscovery
-from syncope.application.playlists.sync_executor import PlaylistSyncExecutor
-from syncope.application.playlists.sync_planner import PlaylistSyncPlanner, PlaylistSyncPreparation
-from syncope.application.playlists.sync_ports import (
+from syncope.application.playlists.sync.executor import PlaylistSyncExecutor
+from syncope.application.playlists.sync.models import FrozenPlaylistPlan, PlaylistPlanStaleError
+from syncope.application.playlists.sync.pairing import PlaylistPairDiscovery
+from syncope.application.playlists.sync.planner import PlaylistSyncPlanner, PlaylistSyncPreparation
+from syncope.application.playlists.sync.ports import (
     PlaylistDiscoveryOutcome,
     PlaylistSyncApplyOutcome,
     PlaylistSyncInspectOutcome,
@@ -72,6 +73,19 @@ class PlaylistSyncService:
         pair_id: str | None,
     ) -> PlaylistSyncPreparation:
         return await self._planner.prepare(left.device_id, right.device_id, pair_id)
+
+    async def validate_apply(self, plan: FrozenPlaylistPlan) -> None:
+        """Require the live scope/config to still match the sealed fingerprint."""
+        try:
+            preparation = await self._planner.prepare(
+                plan.left_device_id,
+                plan.right_device_id,
+                plan.requested_pair_id,
+            )
+        except Exception as exc:
+            raise PlaylistPlanStaleError("the live playlist configuration no longer matches the stored plan") from exc
+        if preparation.config_fingerprint != plan.config_fingerprint:
+            raise PlaylistPlanStaleError("the live playlist configuration changed since planning")
 
     async def plan(
         self,

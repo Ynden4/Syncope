@@ -47,6 +47,10 @@ class InvalidDiscoveryInputError(DiscoveryError):
     """A candidate header or reservation is structurally invalid."""
 
 
+class DiscoveryReportInvalidError(DiscoveryError):
+    """A stored or encoded discovery report is malformed or noncanonical."""
+
+
 def normalize_playlist_name(name: str) -> str:
     """Normalize a display name for fuzzy comparison."""
     if not isinstance(name, str):
@@ -75,7 +79,7 @@ def _levenshtein(left: str, right: str) -> int:
 
 
 def name_score_bps(left: str, right: str) -> int:
-    """Score two display names in integer basis points (0…10 000)."""
+    """Score two display names in integer basis points (0вЂ¦10 000)."""
     left_name = normalize_playlist_name(left)
     right_name = normalize_playlist_name(right)
     if not left_name or not right_name:
@@ -170,6 +174,22 @@ class PlaylistPairProposal:
             raise InvalidDiscoveryInputError("proposal match kind is unknown")
         if self.status not in ("eligible", "ambiguous", "unverified"):
             raise InvalidDiscoveryInputError("proposal status is unknown")
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryReport:
+    """One discovery run's proposals and saved-row count."""
+
+    proposals: tuple[PlaylistPairProposal, ...]
+    saved_count: int
+    complete: bool
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "proposals", tuple(self.proposals))
+        if type(self.saved_count) is not int or self.saved_count < 0:
+            raise ValueError("saved_count must be a non-negative integer")
+        if type(self.complete) is not bool:
+            raise ValueError("complete must be a boolean")
 
 
 def discovery_pair_id(left: PlaylistCandidate, right: PlaylistCandidate) -> str:
@@ -309,6 +329,8 @@ __all__ = [
     "SAVE_MARGIN_BPS",
     "DiscoveryError",
     "DiscoveryLimitError",
+    "DiscoveryReport",
+    "DiscoveryReportInvalidError",
     "InvalidDiscoveryInputError",
     "MatchKind",
     "PlaylistCandidate",

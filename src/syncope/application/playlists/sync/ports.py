@@ -11,10 +11,10 @@ from syncope.application.dto.tasks import PlaylistSyncTaskProgress, TaskId
 
 if TYPE_CHECKING:
     from syncope.application.dto.devices import DeviceEntry
-    from syncope.application.playlists.pairing import DiscoveryReport
-    from syncope.application.playlists.sync_executor import ApplyReport, InspectReport
-    from syncope.application.playlists.sync_models import FrozenPlaylistPlan
-    from syncope.application.playlists.sync_planner import PlaylistSyncPreparation
+    from syncope.application.playlists.sync.discovery import DiscoveryReport
+    from syncope.application.playlists.sync.executor import ApplyReport, InspectReport
+    from syncope.application.playlists.sync.models import FrozenPlaylistPlan
+    from syncope.application.playlists.sync.planner import PlaylistSyncPreparation
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +69,8 @@ class PlaylistSyncTaskExecutorProtocol(Protocol):
         right: DeviceEntry,
         pair_id: str | None,
     ) -> PlaylistSyncPreparation: ...
+
+    async def validate_apply(self, plan: FrozenPlaylistPlan) -> None: ...
 
     async def plan(
         self,

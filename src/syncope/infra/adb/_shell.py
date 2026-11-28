@@ -245,7 +245,7 @@ async def probe_capabilities(gateway: AdbGateway) -> frozenset[str]:
     """Return the POSIX tools required by the transport."""
     shell = gateway.shell
     result: ShellResult = await shell(
-        "missing=''; for c in stat readlink dd touch ln mkdir rm rmdir cat find; do "
+        "missing=''; for c in stat readlink dd touch ln mkdir rm rmdir cat find mv; do "
         'command -v "$c" >/dev/null 2>&1 || missing="$missing $c"; done; printf \'%s\' "$missing"'
     )
     if result.status != 0:

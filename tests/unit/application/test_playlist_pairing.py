@@ -13,13 +13,13 @@ import pytest
 from factories.application import FakeProvider, FakeRegistry, make_entry
 from factories.paths import make_location
 from syncope.application.dto.playlists import PlaylistHeader, PlaylistPage
-from syncope.application.playlists.pairing import (
+from syncope.application.playlists.sync.models import TrackOccurrence
+from syncope.application.playlists.sync.pairing import (
     DiscoveryReport,
     PlaylistDiscoveryError,
     PlaylistPairDiscovery,
 )
-from syncope.application.playlists.sync_models import TrackOccurrence
-from syncope.application.playlists.sync_reads import (
+from syncope.application.playlists.sync.reads import (
     PlaylistCopyChangedError,
     PlaylistCopyUnresolvedError,
     PlaylistSyncReads,
@@ -178,11 +178,27 @@ class FakeCatalog:
     def __init__(self, owners: dict[tuple[str, str], Track]) -> None:
         self.owners = owners
         self.calls: list[tuple[tuple[str, str], ...]] = []
+        self.unique_digests: frozenset[str] | None = None
 
     async def lookup_locations(self, keys: Sequence[tuple[DeviceId, str]]):
         requested = tuple((device_id.value, path_key) for device_id, path_key in keys)
         self.calls.append(requested)
         return {key: self.owners[key] for key in requested if key in self.owners}
+
+    async def lookup_unique_full_digests(self, digests: Sequence[str]):
+        if self.unique_digests is not None:
+            return frozenset(set(digests) & self.unique_digests)
+        return frozenset(set(digests) & _observed_digests(self.owners.values()))
+
+
+def _observed_digests(tracks: Sequence[Track]) -> set[str]:
+    result: set[str] = set()
+    for track in tracks:
+        for observation in track.observations:
+            digest = observation.full_hash
+            if digest is not None and digest.algorithm == "sha256" and digest.prefix_bytes is None:
+                result.add(digest.digest)
+    return result
 
 
 class FakeTracks:

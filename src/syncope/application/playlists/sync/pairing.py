@@ -10,20 +10,20 @@ master or disabled records.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Protocol
 
 from syncope.application.devices.ports import DeviceRegistryProtocol, DeviceTransportProviderProtocol
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.playlists import PlaylistHeader
 from syncope.application.errors import DeviceDisabledError, InvalidRequestError, UnknownDeviceError
-from syncope.application.playlists.discovery import (
+from syncope.application.playlists.sync.discovery import (
     DiscoveryLimitError,
+    DiscoveryReport,
     PlaylistCandidate,
     PlaylistPairProposal,
     score_playlist_pairs,
 )
-from syncope.application.playlists.sync_reads import (
+from syncope.application.playlists.sync.reads import (
     PlaylistCopy,
     PlaylistReadBudget,
     PlaylistSyncReadError,
@@ -57,22 +57,6 @@ class PlaylistPairStoreProtocol(Protocol):
 
 class PlaylistDiscoveryError(InvalidRequestError):
     """Discovery request or save snapshot is invalid."""
-
-
-@dataclass(frozen=True, slots=True)
-class DiscoveryReport:
-    """One discovery run's proposals and saved-row count."""
-
-    proposals: tuple[PlaylistPairProposal, ...]
-    saved_count: int
-    complete: bool
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "proposals", tuple(self.proposals))
-        if type(self.saved_count) is not int or self.saved_count < 0:
-            raise ValueError("saved_count must be a non-negative integer")
-        if type(self.complete) is not bool:
-            raise ValueError("complete must be a boolean")
 
 
 def _reserved_sides(
@@ -284,7 +268,6 @@ class PlaylistPairDiscovery:
 
 
 __all__ = [
-    "DiscoveryReport",
     "PlaylistDiscoveryError",
     "PlaylistPairDiscovery",
     "PlaylistPairStoreProtocol",

@@ -43,6 +43,8 @@ ERROR_ACCESS_DENIED: Final = 5
 ERROR_ALREADY_EXISTS: Final = 183
 ERROR_FILE_EXISTS: Final = 80
 FILE_TYPE_DISK: Final = 1
+DRIVE_UNKNOWN: Final = 0
+DRIVE_REMOTE: Final = 4
 
 INVALID_HANDLE_VALUE: Final = ctypes.c_void_p(-1).value
 _FILETIME_EPOCH: Final = datetime(1601, 1, 1, tzinfo=UTC)
@@ -296,6 +298,21 @@ def file_type(handle: Handle) -> int:
     if result == 0:
         raise _win_error(handle.path, "GetFileType")
     return result
+
+
+def drive_type(path: str | PureWindowsPath) -> int:
+    """Return the Win32 drive type of a local path's anchor."""
+    pure = PureWindowsPath(path)
+    drive = pure.drive
+    if not drive or drive.startswith("\\\\"):
+        return DRIVE_UNKNOWN
+    api = _load_api()
+    method = getattr(api, "GetDriveTypeW", None)
+    if method is None:
+        return DRIVE_UNKNOWN
+    method.argtypes = [wintypes.LPCWSTR]
+    method.restype = wintypes.UINT
+    return int(method(drive))
 
 
 def filetime_to_datetime(value: FILETIME) -> datetime:

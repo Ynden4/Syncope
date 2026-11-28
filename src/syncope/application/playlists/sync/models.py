@@ -13,7 +13,7 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 from uuid import UUID
 
 from syncope.application.dto.tasks import TaskId
@@ -24,6 +24,9 @@ from syncope.domain.paths.models import DeviceLocation, location_keys
 from syncope.domain.playlists.render import MAX_RENDER_BYTES
 from syncope.domain.sync.models import FileEvidence
 from syncope.domain.tracks.models import TrackId
+
+if TYPE_CHECKING:
+    from syncope.application.playlists.sync.discovery import DiscoveryReport
 
 type DuplicateMode = Literal["off", "report", "remove"]
 type PairMode = Literal["master", "bidirectional"]
@@ -509,6 +512,10 @@ class PlaylistSyncRepositoryProtocol(Protocol):
     """Durable plan ledger used by planning, apply and recovery."""
 
     async def save(self, plan_task_id: TaskId, plan: FrozenPlaylistPlan) -> None: ...
+
+    async def save_discovery_report(self, task_id: TaskId, report: DiscoveryReport) -> None: ...
+
+    async def get_discovery_report(self, task_id: TaskId) -> DiscoveryReport | None: ...
 
     async def get(self, plan_id: str) -> StoredPlaylistSyncPlan | None: ...
 

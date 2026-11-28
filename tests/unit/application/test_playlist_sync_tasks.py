@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 from typing import cast
 
 import pytest
 
 from factories.application import FakeProvider, FakeRegistry, make_entry
+from factories.playlist_plans import make_pair, make_plan, make_write
 from syncope.application.dto.tasks import (
     PlaylistSyncTaskContext,
     TaskEventDraft,
@@ -17,11 +19,16 @@ from syncope.application.dto.tasks import (
     TaskRecord,
     TaskState,
 )
-from syncope.application.playlists.pairing import DiscoveryReport
-from syncope.application.playlists.sync_executor import ApplyReport, InspectReport
-from syncope.application.playlists.sync_models import PlaylistSyncPlanConsumedError, PlaylistSyncStepState
-from syncope.application.playlists.sync_planner import PlaylistSyncPreparation
-from syncope.application.playlists.sync_ports import (
+from syncope.application.errors import DeviceBusyError
+from syncope.application.playlists.sync.discovery import DiscoveryReport
+from syncope.application.playlists.sync.executor import ApplyReport, InspectReport
+from syncope.application.playlists.sync.models import (
+    PlaylistPlanStaleError,
+    PlaylistSyncPlanConsumedError,
+    PlaylistSyncStepState,
+)
+from syncope.application.playlists.sync.planner import PlaylistSyncPreparation
+from syncope.application.playlists.sync.ports import (
     PlaylistDiscoveryOutcome,
     PlaylistSyncApplyOutcome,
     PlaylistSyncInspectOutcome,
@@ -30,7 +37,6 @@ from syncope.application.playlists.sync_ports import (
 from syncope.application.tasks.manager import TaskManager
 from syncope.db.database import Database
 from syncope.domain.devices.models import DeviceId, DeviceKind
-from unit.application.test_playlist_merge import make_pair, make_plan, make_write
 
 
 class FakePlaylistSyncService:
@@ -52,6 +58,9 @@ class FakePlaylistSyncService:
 
     async def prepare(self, left, right, pair_id):
         return cast(PlaylistSyncPreparation, object())
+
+    async def validate_apply(self, plan) -> None:
+        return None
 
     async def plan(self, preparation, *, on_progress=None, is_stopping=lambda: False):
         self.plan_calls += 1
@@ -105,6 +114,9 @@ async def test_discover_task_succeeds_and_records_summary(database: Database) ->
     assert isinstance(outcome.record.context, PlaylistSyncTaskContext)
     assert outcome.record.context.save is True
     assert service.discover_calls == 1
+    async with database.unit_of_work() as uow:
+        stored = await uow.playlist_sync.get_discovery_report(record.task_id)
+    assert stored == DiscoveryReport(proposals=(), saved_count=1, complete=True)
     await manager_.shutdown()
 
 
@@ -200,4 +212,71 @@ async def test_recovery_marks_running_playlist_apply_uncertain(database: Databas
         steps = await uow.playlist_sync.list_steps(plan.plan_id)
     assert steps[0].state is PlaylistSyncStepState.UNCERTAIN
     assert steps[0].code == "playlist_executor_lost"
+    await manager_.shutdown()
+
+
+async def test_apply_revalidates_live_configuration_before_claiming(database: Database) -> None:
+    pair = make_pair(mode="master", leader_device_id=DeviceId("pc"))
+    write = make_write(pair_id="pair-1", target=pair.left, output="#EXTM3U\nC:\\Music\\A.flac\n")
+    plan = make_plan(pairs=(pair,), writes=(write,))
+
+    class StaleService(FakePlaylistSyncService):
+        async def validate_apply(self, plan) -> None:
+            raise PlaylistPlanStaleError("live configuration changed")
+
+    service = StaleService(plan)
+    manager_ = manager(database, service)
+    plan_record = await manager_.submit_playlist_sync_plan(DeviceId("pc"), DeviceId("phone"), pair_id=None)
+    await manager_.await_result(plan_record.task_id)
+
+    with pytest.raises(PlaylistPlanStaleError):
+        await manager_.submit_playlist_sync_apply(plan.plan_id)
+    async with database.unit_of_work() as uow:
+        stored = await uow.playlist_sync.get(plan.plan_id)
+        steps = await uow.playlist_sync.list_steps(plan.plan_id)
+    assert stored is not None and stored.apply_task_id is None
+    assert all(step.state is PlaylistSyncStepState.PENDING for step in steps)
+    assert service.apply_calls == 0
+    await manager_.shutdown()
+
+
+async def test_playlist_submissions_contend_with_reserved_scan_slot(database: Database) -> None:
+    pair = make_pair(mode="master", leader_device_id=DeviceId("pc"))
+    plan = make_plan(pairs=(pair,), writes=())
+    service = FakePlaylistSyncService(plan)
+    manager_ = manager(database, service)
+    manager_._reserve((DeviceId("pc"),), TaskId("scan-running"))
+    try:
+        with pytest.raises(DeviceBusyError):
+            await manager_.submit_playlist_discover(DeviceId("pc"), DeviceId("phone"), save=False)
+        with pytest.raises(DeviceBusyError):
+            await manager_.submit_playlist_sync_plan(DeviceId("pc"), DeviceId("phone"), pair_id=None)
+    finally:
+        manager_._release(TaskId("scan-running"))
+    await manager_.shutdown()
+
+
+async def test_cancellation_releases_queued_playlist_reservations(database: Database) -> None:
+    class BlockingService(FakePlaylistSyncService):
+        def __init__(self, plan) -> None:
+            super().__init__(plan)
+            self.started = asyncio.Event()
+
+        async def discover(self, left, right, *, save: bool, on_progress=None, is_stopping=lambda: False):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    service = BlockingService(make_plan(pairs=(), writes=()))
+    manager_ = manager(database, service)
+    record = await manager_.submit_playlist_discover(DeviceId("pc"), DeviceId("phone"), save=True)
+    await asyncio.wait_for(service.started.wait(), timeout=2)
+    with pytest.raises(DeviceBusyError):
+        await manager_.submit_playlist_discover(DeviceId("pc"), DeviceId("phone"), save=False)
+    await manager_.request_cancellation(record.task_id)
+    outcome = await manager_.await_result(record.task_id)
+    assert outcome.record.state is TaskState.CANCELLED
+    service.started.clear()
+    replacement = await manager_.submit_playlist_discover(DeviceId("pc"), DeviceId("phone"), save=False)
+    await manager_.request_cancellation(replacement.task_id)
+    await manager_.await_result(replacement.task_id)
     await manager_.shutdown()

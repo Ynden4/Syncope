@@ -21,15 +21,15 @@ from syncope.application.devices.ports import DeviceRegistryProtocol, DeviceTran
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.errors import DeviceDisabledError, InvalidRequestError
 from syncope.application.matching.service import MatchingService
-from syncope.application.playlists.discovery import DiscoveryLimitError
-from syncope.application.playlists.merge import (
+from syncope.application.playlists.sync.discovery import DiscoveryLimitError
+from syncope.application.playlists.sync.merge import (
     DedupeCandidate,
     DedupeResult,
     MergeTranslationError,
     dedupe_occurrences,
     merge_peer,
 )
-from syncope.application.playlists.sync_models import (
+from syncope.application.playlists.sync.models import (
     AudioGuard,
     DuplicateMode,
     DuplicateOccurrence,
@@ -41,7 +41,7 @@ from syncope.application.playlists.sync_models import (
     PlaylistWrite,
     TrackOccurrence,
 )
-from syncope.application.playlists.sync_reads import (
+from syncope.application.playlists.sync.reads import (
     PlaylistCopy,
     PlaylistCopyMissingError,
     PlaylistCopyUnresolvedError,
@@ -585,7 +585,9 @@ class PlaylistSyncPlanner:
                     break
                 text = output.decode("utf-8")
                 merge_removed = _merge_removed(copy.occurrences, pre_dedupe)
-                duplicates_removed = max(0, len(copy.occurrences) - len(final) - merge_removed)
+                duplicates_removed = sum(
+                    1 for duplicate in pair_duplicates if duplicate.removed and duplicate.device_id == device.device_id
+                )
                 pair_writes.append(
                     PlaylistWrite(
                         pair_id=frozen.pair_id,

@@ -11,20 +11,20 @@ import pytest
 
 import factories.playlist_sync as harness
 from factories.paths import make_location
+from factories.playlist_plans import CREATED, make_pair, make_plan, make_write
 from syncope.application.dto.tasks import TaskId
-from syncope.application.playlists.sync_executor import PlaylistSyncExecutor
-from syncope.application.playlists.sync_models import (
+from syncope.application.playlists.sync.executor import PlaylistSyncExecutor
+from syncope.application.playlists.sync.models import (
     PlaylistPlanInvalidError,
     PlaylistPlanLimitError,
     PlaylistSyncObservation,
     PlaylistSyncStepState,
     StoredPlaylistSyncPlan,
 )
-from syncope.application.playlists.sync_reads import PlaylistSyncReads
-from syncope.application.playlists.sync_writer import ApplyStepOutcome
+from syncope.application.playlists.sync.reads import PlaylistSyncReads
+from syncope.application.playlists.sync.writer import ApplyStepOutcome
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.sync.models import FileEvidence
-from unit.application.test_playlist_merge import CREATED, make_pair, make_plan, make_write
 
 
 class FakeRepo:
@@ -150,7 +150,7 @@ def test_inspect_observes_without_publishing_and_exports_exclusive_backup(
     async def fake_observe(device, transport, location):
         return FileEvidence(location=location, size=10, modified_at=CREATED, sha256=None)
 
-    monkeypatch.setattr("syncope.application.playlists.sync_executor.full_sha256", fake_hash)
+    monkeypatch.setattr("syncope.application.playlists.sync.executor.full_sha256", fake_hash)
     monkeypatch.setattr(executor._reads, "observe_file", fake_observe, raising=False)
     report = asyncio.run(executor.inspect(plan.plan_id, devices(), backup_dir=tmp_path))
     assert report.observations[0].observation is PlaylistSyncObservation.PUBLISHED

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -10,8 +11,15 @@ from sqlalchemy import text
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
 
+from factories.playlist_plans import CREATED, fact, make_pair, make_plan, make_write
 from syncope.application.dto.tasks import TaskId
-from syncope.application.playlists.sync_models import (
+from syncope.application.playlists.sync.discovery import (
+    DiscoveryReport,
+    PlaylistCandidate,
+    PlaylistPairProposal,
+    discovery_pair_id,
+)
+from syncope.application.playlists.sync.models import (
     AudioGuard,
     DuplicateOccurrence,
     Issue,
@@ -21,8 +29,9 @@ from syncope.application.playlists.sync_models import (
 )
 from syncope.db.database import Database
 from syncope.domain.devices.models import DeviceId
+from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.tracks.models import TrackId
-from unit.application.test_playlist_merge import CREATED, fact, make_pair, make_plan, make_write
 
 
 def _plan():
@@ -37,15 +46,29 @@ def _plan():
     return make_plan(pairs=(pair,), writes=(write,))
 
 
-async def _task(database: Database, task_id: str, *, kind: str, state: str = "succeeded") -> None:
+async def _task(
+    database: Database,
+    task_id: str,
+    *,
+    kind: str,
+    state: str = "succeeded",
+    context: dict[str, object] | None = None,
+    summary: dict[str, object] | None = None,
+) -> None:
     async with database.engine.begin() as connection:
         await connection.execute(
             text(
                 "INSERT INTO task_journal (task_id, kind, device_id, state, version, payload_version, "
-                "created_at, updated_at, context) VALUES (:task_id, :kind, 'pc', :state, 3, 1, "
-                "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '{}')"
+                "created_at, updated_at, context, summary) VALUES (:task_id, :kind, 'pc', :state, 3, 1, "
+                "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, :context, :summary)"
             ),
-            {"task_id": task_id, "kind": kind, "state": state},
+            {
+                "task_id": task_id,
+                "kind": kind,
+                "state": state,
+                "context": json.dumps(context or {}),
+                "summary": None if summary is None else json.dumps(summary),
+            },
         )
 
 
@@ -221,6 +244,57 @@ async def test_guard_physical_key_is_unique_per_plan(database: Database) -> None
                 ),
                 {"plan_id": plan.plan_id, "now": CREATED},
             )
+
+
+async def test_discovery_report_persists_canonical_rows_and_round_trips(database: Database) -> None:
+    left = PlaylistCandidate(
+        device_id=DeviceId("pc"),
+        location=DeviceLocation(DeviceId("pc"), r"C:\Music\Playlists\Mix.m3u8"),
+        name="Mix",
+        playlist_id=PlaylistId("left-id"),
+        identities=frozenset({hashlib.sha256(b"a").hexdigest()}),
+        complete=True,
+    )
+    right = PlaylistCandidate(
+        device_id=DeviceId("phone"),
+        location=DeviceLocation(DeviceId("phone"), "/storage/emulated/0/Music/Playlists/Mix.m3u8"),
+        name="Mix",
+        playlist_id=PlaylistId("right-id"),
+        identities=frozenset({hashlib.sha256(b"a").hexdigest()}),
+        complete=True,
+    )
+    proposal = PlaylistPairProposal(
+        pair_id=discovery_pair_id(left, right),
+        left=left,
+        right=right,
+        score_bps=10_000,
+        matched_by="content",
+        status="eligible",
+    )
+    report = DiscoveryReport(proposals=(proposal,), saved_count=1, complete=True)
+    await _task(
+        database,
+        "discover-task",
+        kind="playlist_discover",
+        context={"save": True},
+        summary={"complete": True},
+    )
+    async with database.unit_of_work() as uow:
+        await uow.playlist_sync.save_discovery_report(TaskId("discover-task"), report)
+        await uow.commit()
+    async with database.unit_of_work() as uow:
+        stored = await uow.playlist_sync.get_discovery_report(TaskId("discover-task"))
+    assert stored == report
+    async with database.unit_of_work() as uow:
+        assert await uow.playlist_sync.get_discovery_report(TaskId("missing-task")) is None
+
+
+async def test_discovery_report_is_absent_for_non_discovery_or_unsuccessful_tasks(database: Database) -> None:
+    await _task(database, "plan-task", kind="playlist_sync_plan")
+    await _task(database, "failed-discover", kind="playlist_discover", state="failed")
+    async with database.unit_of_work() as uow:
+        assert await uow.playlist_sync.get_discovery_report(TaskId("plan-task")) is None
+        assert await uow.playlist_sync.get_discovery_report(TaskId("failed-discover")) is None
 
 
 async def test_durable_restart_reads_the_same_plan(tmp_path: Path) -> None:

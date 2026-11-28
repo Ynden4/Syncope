@@ -8,6 +8,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
+from syncope.application.playlists.sync.models import PlaylistReplaceRequest
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, device_path
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition, ScanProgressCallback, ScanResult
@@ -379,6 +380,50 @@ class AndroidDevice(BaseDevice):
                 self.device,
                 self._path_map,
                 roots,
+            )
+
+    async def playlist_replace_supported(self, location: DeviceLocation) -> bool:
+        """Probe guarded no-copy playlist replacement on the target root."""
+        self._ensure_open()
+        async with self._coordination:
+            from syncope.infra.adb.playlist_publish import replace_supported
+
+            return await replace_supported(self._gateway, self.device, self._path_map, self._probe, location)
+
+    async def read_playlist(
+        self,
+        location: DeviceLocation,
+        expected: FilePrecondition,
+        *,
+        max_bytes: int,
+    ) -> bytes:
+        """Read one bounded playlist under the same coordination lock."""
+        self._ensure_open()
+        async with self._coordination:
+            from syncope.infra.adb.playlist_publish import read_playlist
+
+            return await read_playlist(
+                self._gateway,
+                self.device,
+                self._path_map,
+                self._probe,
+                location,
+                expected,
+                max_bytes,
+            )
+
+    async def replace_playlist(self, request: PlaylistReplaceRequest) -> None:
+        """Perform one guarded Android playlist replacement under the lock."""
+        self._ensure_open()
+        async with self._coordination:
+            from syncope.infra.adb.playlist_publish import replace_playlist
+
+            await replace_playlist(
+                self._gateway,
+                self.device,
+                self._path_map,
+                self._probe,
+                request,
             )
 
     def _snapshot_entry(self, fact: FileFact) -> TrackSnapshot:

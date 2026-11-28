@@ -7,7 +7,7 @@ from typing import cast
 import pytest
 
 from factories.paths import make_location
-from syncope.application.playlists.discovery import (
+from syncope.application.playlists.sync.discovery import (
     FUZZY_THRESHOLD_BPS,
     DiscoveryLimitError,
     InvalidDiscoveryInputError,

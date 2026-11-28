@@ -27,7 +27,7 @@ from syncope.application.dto.tasks import (
     TaskRecord,
     TaskState,
 )
-from syncope.application.playlists.sync_models import PlaylistSyncRepositoryProtocol
+from syncope.application.playlists.sync.models import PlaylistSyncRepositoryProtocol
 from syncope.application.sync.ports import SyncPlanRepositoryProtocol
 from syncope.domain.devices.models import DeviceId
 

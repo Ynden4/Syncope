@@ -49,6 +49,63 @@ def make_track(*, raw: str = r"C:\Music\song.mp3", size: int = 100, title: str =
     )
 
 
+def full_observation(loc: DeviceLocation, digest: str, *, size: int = 100) -> TrackLocationObservation:
+    return TrackLocationObservation(
+        location=loc,
+        size=size,
+        modified_at=NOW,
+        last_observed_at=NOW,
+        source_task_id="task-1",
+        full_hash=FileHash(digest=digest, hashed_bytes=size),
+    )
+
+
+def make_full_track(raw: str, digest: str) -> Track:
+    loc = location(raw)
+    return Track(
+        filename=raw.rsplit("\\", 1)[-1],
+        duration=TrackDuration(10),
+        tags=TrackTags(artist="Artist", title=raw),
+        locations=frozenset({loc}),
+        observations=(full_observation(loc, digest),),
+    )
+
+
+async def test_unique_full_digest_lookup_excludes_shared_and_prefix_hashes(database: Database) -> None:
+    unique_digest = "1" * 64
+    shared_digest = "2" * 64
+    prefix_digest = "3" * 64
+    prefix_track = make_full_track(r"C:\Music\prefix.mp3", prefix_digest)
+    prefix_observation = prefix_track.observations[0]
+    prefix_track = Track(
+        filename=prefix_track.filename,
+        duration=prefix_track.duration,
+        tags=prefix_track.tags,
+        locations=prefix_track.locations,
+        observations=(
+            TrackLocationObservation(
+                location=prefix_observation.location,
+                size=prefix_observation.size,
+                modified_at=prefix_observation.modified_at,
+                last_observed_at=prefix_observation.last_observed_at,
+                source_task_id=prefix_observation.source_task_id,
+                fast_hash=prefix_observation.fast_hash,
+                full_hash=FileHash(digest=prefix_digest, hashed_bytes=10, prefix_bytes=10),
+            ),
+        ),
+    )
+    first = make_full_track(r"C:\Music\first.mp3", unique_digest)
+    second = make_full_track(r"C:\Music\second.mp3", shared_digest)
+    third = make_full_track(r"C:\Music\third.mp3", shared_digest)
+    async with database.unit_of_work() as uow:
+        await uow.catalog.apply_batch([first, second, third, prefix_track], [])
+        await uow.commit()
+
+    async with database.unit_of_work() as uow:
+        unique = await uow.catalog.lookup_unique_full_digests((unique_digest, shared_digest, prefix_digest))
+    assert unique == frozenset({unique_digest})
+
+
 async def find(database: Database, track_id: TrackId) -> Track:
     async with database.unit_of_work() as uow:
         found = await uow.tracks.find(TrackQuery(filters=(TrackIdFilter(track_id),), include_deleted=True))

@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from syncope.application.playlists.sync_models import (
+from syncope.application.playlists.sync.models import (
     DuplicateEvidence,
     DuplicateMode,
     DuplicateOccurrence,

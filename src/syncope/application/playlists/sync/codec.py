@@ -12,9 +12,15 @@ import hashlib
 import json
 import re
 from datetime import UTC, datetime
-from typing import Any, Literal, NoReturn, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
-from syncope.application.playlists.sync_models import (
+from syncope.application.playlists.sync.discovery import (
+    DiscoveryReportInvalidError,
+    PlaylistCandidate,
+    PlaylistPairProposal,
+    discovery_pair_id,
+)
+from syncope.application.playlists.sync.models import (
     AudioGuard,
     DuplicateEvidence,
     DuplicateMode,
@@ -30,13 +36,19 @@ from syncope.application.playlists.sync_models import (
 )
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.paths.models import DeviceLocation, location_keys
+from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.sync.models import FileEvidence
 from syncope.domain.tracks.models import TrackId
 
+if TYPE_CHECKING:
+    from syncope.application.playlists.sync.discovery import DiscoveryReport
+
 MAX_PLAN_ARTIFACT_BYTES = 32 * 1024 * 1024
+MAX_DISCOVERY_REPORT_BYTES = 8 * 1024 * 1024
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
 _PLAN_ID = re.compile(r"[0-9a-f]{32}")
+_AUTO_PAIR_ID = re.compile(r"auto-[0-9a-f]{64}")
 
 _PLAN_KEYS = {
     "schema_version",
@@ -76,6 +88,18 @@ _WRITE_KEYS = {
     "entries_after",
     "merge_removed",
     "duplicates_removed",
+}
+_REPORT_KEYS = {"complete", "proposals", "saved_count"}
+_REPORT_PROPOSAL_KEYS = {"left", "right", "pair_id", "score_bps", "matched_by", "status"}
+_REPORT_CANDIDATE_KEYS = {
+    "complete",
+    "device_id",
+    "identities",
+    "name",
+    "path",
+    "playlist_id",
+    "reserved",
+    "verified",
 }
 
 
@@ -445,9 +469,225 @@ def decode_plan(
     return plan
 
 
+def _report_fail(message: str) -> NoReturn:
+    raise DiscoveryReportInvalidError(message)
+
+
+def _report_object(value: object, keys: set[str], context: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        _report_fail(f"{context} must be a JSON object")
+    actual = set(cast(dict[str, Any], value))
+    if actual != keys:
+        missing = sorted(keys - actual)
+        extra = sorted(actual - keys)
+        _report_fail(f"{context} has wrong fields (missing={missing}, extra={extra})")
+    return cast(dict[str, Any], value)
+
+
+def _report_string(value: object, context: str) -> str:
+    if not isinstance(value, str) or not value:
+        _report_fail(f"{context} must be a non-empty string")
+    return value
+
+
+def _report_boolean(value: object, context: str) -> bool:
+    if type(value) is not bool:
+        _report_fail(f"{context} must be a boolean")
+    return value
+
+
+def _report_integer(value: object, context: str, *, minimum: int = 0) -> int:
+    if type(value) is not int or value < minimum:
+        _report_fail(f"{context} must be an integer >= {minimum}")
+    return value
+
+
+def _report_candidate(value: object, context: str) -> PlaylistCandidate:
+    payload = _report_object(value, _REPORT_CANDIDATE_KEYS, context)
+    identities_raw = payload["identities"]
+    if not isinstance(identities_raw, list) or any(not isinstance(item, str) or not item for item in identities_raw):
+        _report_fail(f"{context}.identities must be an array of non-empty strings")
+    if identities_raw != sorted(identities_raw):
+        _report_fail(f"{context}.identities must be sorted")
+    playlist_id = payload["playlist_id"]
+    if playlist_id is not None and not isinstance(playlist_id, str):
+        _report_fail(f"{context}.playlist_id must be a string or null")
+    try:
+        return PlaylistCandidate(
+            device_id=DeviceId(_report_string(payload["device_id"], f"{context}.device_id")),
+            location=DeviceLocation(
+                device_id=DeviceId(_report_string(payload["device_id"], f"{context}.device_id")),
+                raw_path=_report_string(payload["path"], f"{context}.path"),
+            ),
+            name=_report_string(payload["name"], f"{context}.name"),
+            playlist_id=None if playlist_id is None else PlaylistId(playlist_id),
+            identities=frozenset(identities_raw),
+            complete=_report_boolean(payload["complete"], f"{context}.complete"),
+            reserved=_report_boolean(payload["reserved"], f"{context}.reserved"),
+            verified=_report_boolean(payload["verified"], f"{context}.verified"),
+        )
+    except Exception as exc:
+        raise DiscoveryReportInvalidError(f"{context} is not a valid candidate: {exc}") from exc
+
+
+def _report_proposal(value: object, context: str) -> PlaylistPairProposal:
+    payload = _report_object(value, _REPORT_PROPOSAL_KEYS, context)
+    pair_id = _report_string(payload["pair_id"], f"{context}.pair_id")
+    matched_by = _report_string(payload["matched_by"], f"{context}.matched_by")
+    status = _report_string(payload["status"], f"{context}.status")
+    if _AUTO_PAIR_ID.fullmatch(pair_id) is None:
+        _report_fail(f"{context}.pair_id is not an automatic pair id")
+    if matched_by not in ("name", "content"):
+        _report_fail(f"{context}.matched_by is unknown")
+    if status not in ("eligible", "ambiguous", "unverified"):
+        _report_fail(f"{context}.status is unknown")
+    left = _report_candidate(payload["left"], f"{context}.left")
+    right = _report_candidate(payload["right"], f"{context}.right")
+    if discovery_pair_id(left, right) != pair_id:
+        _report_fail(f"{context}.pair_id does not match its candidate sides")
+    try:
+        return PlaylistPairProposal(
+            pair_id=pair_id,
+            left=left,
+            right=right,
+            score_bps=_report_integer(payload["score_bps"], f"{context}.score_bps"),
+            matched_by=cast(Literal["name", "content"], matched_by),
+            status=cast(Literal["eligible", "ambiguous", "unverified"], status),
+        )
+    except Exception as exc:
+        raise DiscoveryReportInvalidError(f"{context} is not a valid proposal: {exc}") from exc
+
+
+def _candidate_payload(candidate: PlaylistCandidate) -> dict[str, object]:
+    return {
+        "complete": candidate.complete,
+        "device_id": candidate.device_id.value,
+        "identities": sorted(candidate.identities),
+        "name": candidate.name,
+        "path": candidate.location.raw_path,
+        "playlist_id": None if candidate.playlist_id is None else candidate.playlist_id.value,
+        "reserved": candidate.reserved,
+        "verified": candidate.verified,
+    }
+
+
+def _proposal_payload(proposal: PlaylistPairProposal) -> dict[str, object]:
+    return {
+        "left": _candidate_payload(proposal.left),
+        "right": _candidate_payload(proposal.right),
+        "pair_id": proposal.pair_id,
+        "score_bps": proposal.score_bps,
+        "matched_by": proposal.matched_by,
+        "status": proposal.status,
+    }
+
+
+def encode_discovery_proposal(proposal: PlaylistPairProposal) -> str:
+    """Encode one discovery proposal as canonical JSON for the report ledger."""
+    if type(proposal) is not PlaylistPairProposal:
+        raise DiscoveryReportInvalidError("only a PlaylistPairProposal can be encoded")
+    return json.dumps(
+        _proposal_payload(proposal),
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+
+
+def decode_discovery_proposal(artifact: str | bytes) -> PlaylistPairProposal:
+    """Strictly decode one stored discovery proposal."""
+    if isinstance(artifact, bytes):
+        try:
+            text = artifact.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise DiscoveryReportInvalidError("discovery proposal is not valid UTF-8") from exc
+    elif isinstance(artifact, str):
+        text = artifact
+    else:
+        raise DiscoveryReportInvalidError("discovery proposal must be text or bytes")
+    try:
+        proposal = _report_proposal(_loads_strict(text), "proposal")
+    except PlaylistPlanInvalidError as exc:
+        raise DiscoveryReportInvalidError(str(exc)) from exc
+    if encode_discovery_proposal(proposal) != text:
+        raise DiscoveryReportInvalidError("discovery proposal is not in canonical order or form")
+    return proposal
+
+
+def encode_discovery_report(report: DiscoveryReport) -> str:
+    """Encode a discovery report as compact canonical JSON for persistence."""
+    from syncope.application.playlists.sync.discovery import DiscoveryReport
+
+    if type(report) is not DiscoveryReport:
+        raise DiscoveryReportInvalidError("only a DiscoveryReport can be encoded")
+    payload = {
+        "complete": report.complete,
+        "proposals": [_proposal_payload(proposal) for proposal in report.proposals],
+        "saved_count": report.saved_count,
+    }
+    artifact = json.dumps(
+        payload,
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    if len(artifact.encode("utf-8")) > MAX_DISCOVERY_REPORT_BYTES:
+        raise DiscoveryReportInvalidError(f"discovery report exceeds {MAX_DISCOVERY_REPORT_BYTES} bytes")
+    return artifact
+
+
+def decode_discovery_report(artifact: str | bytes) -> DiscoveryReport:
+    """Strictly decode a canonical discovery report artifact."""
+    from syncope.application.playlists.sync.discovery import DiscoveryReport
+
+    if isinstance(artifact, bytes):
+        if len(artifact) > MAX_DISCOVERY_REPORT_BYTES:
+            raise DiscoveryReportInvalidError(f"discovery report exceeds {MAX_DISCOVERY_REPORT_BYTES} bytes")
+        try:
+            text = artifact.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise DiscoveryReportInvalidError("discovery report is not valid UTF-8") from exc
+    elif isinstance(artifact, str):
+        text = artifact
+        if len(artifact.encode("utf-8")) > MAX_DISCOVERY_REPORT_BYTES:
+            raise DiscoveryReportInvalidError(f"discovery report exceeds {MAX_DISCOVERY_REPORT_BYTES} bytes")
+    else:
+        raise DiscoveryReportInvalidError("discovery report must be text or bytes")
+    try:
+        payload = _report_object(_loads_strict(text), _REPORT_KEYS, "report")
+    except PlaylistPlanInvalidError as exc:
+        raise DiscoveryReportInvalidError(str(exc)) from exc
+    proposals_raw = payload["proposals"]
+    if not isinstance(proposals_raw, list):
+        _report_fail("report.proposals must be a JSON array")
+    try:
+        report = DiscoveryReport(
+            proposals=tuple(
+                _report_proposal(item, f"report.proposals[{index}]") for index, item in enumerate(proposals_raw)
+            ),
+            saved_count=_report_integer(payload["saved_count"], "report.saved_count"),
+            complete=_report_boolean(payload["complete"], "report.complete"),
+        )
+    except DiscoveryReportInvalidError:
+        raise
+    except Exception as exc:
+        raise DiscoveryReportInvalidError(f"report model is invalid: {exc}") from exc
+    canonical = encode_discovery_report(report)
+    if canonical != text:
+        raise DiscoveryReportInvalidError("discovery report is not in canonical order or form")
+    return report
+
+
 __all__ = [
+    "MAX_DISCOVERY_REPORT_BYTES",
     "MAX_PLAN_ARTIFACT_BYTES",
     "artifact_sha256",
+    "decode_discovery_proposal",
+    "decode_discovery_report",
     "decode_plan",
+    "encode_discovery_proposal",
+    "encode_discovery_report",
     "encode_plan",
 ]

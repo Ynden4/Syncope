@@ -20,13 +20,13 @@ from syncope.application.dto.playlists import PlaylistCursor, PlaylistDetails, P
 from syncope.application.dto.tasks import TaskId
 from syncope.application.matching.ports import MatchingOutcome
 from syncope.application.matching.service import MatchingService
-from syncope.application.playlists.discovery import (
+from syncope.application.playlists.ports import PlaylistReaderFactory
+from syncope.application.playlists.sync.discovery import (
     MAX_HEADERS_PER_SIDE,
     MAX_VERIFIED_READ_BYTES,
     DiscoveryLimitError,
 )
-from syncope.application.playlists.ports import PlaylistReaderFactory
-from syncope.application.playlists.sync_models import AudioGuard, PlaylistSyncError, TrackOccurrence
+from syncope.application.playlists.sync.models import AudioGuard, PlaylistSyncError, TrackOccurrence
 from syncope.application.sync.evidence import HashingBudget, TransportEvidenceReader, full_sha256
 from syncope.domain.devices.models import Device, DeviceId
 from syncope.domain.devices.ports import BaseDevice
@@ -110,6 +110,8 @@ class PlaylistReadRepository(Protocol):
 
 class CatalogOwnerLookup(Protocol):
     async def lookup_locations(self, keys: Sequence[tuple[DeviceId, str]]) -> Mapping[tuple[str, str], Track]: ...
+
+    async def lookup_unique_full_digests(self, digests: Sequence[str]) -> frozenset[str]: ...
 
 
 type PlaylistSyncUnitOfWorkFactory = Callable[[], PlaylistSyncReadUnitOfWorkProtocol]
@@ -261,7 +263,7 @@ class PlaylistSyncReads:
                         continue
                     headers.append(header)
                     if len(headers) > limit:
-                        from syncope.application.playlists.discovery import DiscoveryLimitError
+                        from syncope.application.playlists.sync.discovery import DiscoveryLimitError
 
                         raise DiscoveryLimitError(f"playlist discovery accepts at most {limit} headers per side")
                 if page.next_cursor is None:
@@ -476,14 +478,26 @@ class PlaylistSyncReads:
             )
             digests.append(_verified_catalog_digest(track, audio_location, audio_fact))
             facts.append(audio_fact)
+        unique_digests = await self._unique_catalog_digests(tuple(digest for digest in digests if digest is not None))
+        resolved_digests = tuple(
+            digest if digest is not None and digest in unique_digests else None for digest in digests
+        )
         return PlaylistCopy(
             device=device,
             location=location,
             evidence=sealed,
             occurrences=tuple(occurrences),
-            catalog_digests=tuple(digests),
+            catalog_digests=resolved_digests,
             audio_facts=tuple(facts),
         )
+
+    async def _unique_catalog_digests(self, digests: Sequence[str]) -> frozenset[str]:
+        """Require a shared full digest to identify exactly one catalog track."""
+        if not digests:
+            return frozenset()
+        async with self._uow_factory() as uow:
+            await uow.begin_read()
+            return await uow.catalog.lookup_unique_full_digests(tuple(sorted(set(digests))))
 
     @staticmethod
     async def _lookup_owners(

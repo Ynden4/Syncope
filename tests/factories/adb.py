@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import shlex
 import stat
@@ -55,6 +56,11 @@ class FakeGateway:
         self.stat_errors: dict[str, AdbDeviceError] = {}
         self.stat_hook: Callable[[str], None] | None = None
         self.hardlink_supported = True
+        self.rename_supported = True
+        self.rename_uncertain = False
+        self.rename_cancelled = False
+        self.stage_rename_uncertain = False
+        self.stage_rename_cancelled = False
         self.exclusive_failure_code: int | None = None
         self.publish_failure_code: int | None = None
         self.publish_replace_hook: Callable[[str], None] | None = None
@@ -254,6 +260,41 @@ class FakeGateway:
             return ShellResult(b"", 0)
         if command.startswith("dd if="):
             return self._dd(command)
+        if command.startswith("mv "):
+            parsed = shlex.split(command)
+            if parsed[:4] != ["mv", "--no-copy", "-fT", "--"] or len(parsed) != 6:
+                return ShellResult(b"unsupported mv syntax", 1)
+            if not self.rename_supported:
+                return ShellResult(b"mv: unrecognized option --no-copy", 1)
+            source, target = parsed[4], parsed[5]
+            node = self.node(source)
+            if node is None or not stat.S_ISREG(node.mode):
+                return ShellResult(b"No such file", 1)
+            existing = self.node(target)
+            if existing is not None and (existing.is_dir or not stat.S_ISREG(existing.mode)):
+                return ShellResult(b"cannot replace a non-regular target", 1)
+            pure = PurePosixPath(target)
+            parent = self.node(str(pure.parent))
+            if parent is None:
+                return ShellResult(b"No such file", 1)
+            self._detach(source)
+            replaced = FakeNode(
+                stat.S_IFREG | stat.S_IMODE(node.mode),
+                data=node.data,
+                mtime=node.mtime,
+                ino=self._ino(),
+            )
+            self.nodes[str(pure)] = replaced
+            parent.children[pure.name] = replaced
+            if self.rename_cancelled:
+                raise asyncio.CancelledError
+            if self.stage_rename_cancelled and ".syncope-playlist-stage-" in source:
+                raise asyncio.CancelledError
+            if self.rename_uncertain:
+                return ShellResult(b"", 1)
+            if self.stage_rename_uncertain and ".syncope-playlist-stage-" in source:
+                return ShellResult(b"", 1)
+            return ShellResult(b"", 0)
         if command.startswith("mkdir "):
             path = shlex.split(command)[1]
             if self.node(path) is not None:

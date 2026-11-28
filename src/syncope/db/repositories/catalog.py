@@ -20,7 +20,9 @@ from syncope.db.mappers.tracks import observation_values, track_scalar_values, t
 from syncope.db.models.tracks import TrackLocationRow, TrackRow
 from syncope.db.repositories._integrity import raise_mapped
 from syncope.domain.devices.models import DeviceId
-from syncope.domain.tracks.models import Track
+from syncope.domain.tracks.models import HASH_ALGORITHM_VERSION, Track
+
+_DIGEST_CHUNK = 500
 
 _TRACKS = cast(Table, TrackRow.__table__)
 _TRACK_LOCATIONS = cast(Table, TrackLocationRow.__table__)
@@ -73,6 +75,43 @@ class SqlCatalogRepository:
             raise_mapped(exc, operation="lookup catalog locations")
         tracks = {row.track_id: track_to_domain(row) for row in track_rows}
         return {pair: tracks[track_id] for pair, track_id in owners.items() if track_id in tracks}
+
+    async def lookup_unique_full_digests(self, digests: Sequence[str]) -> frozenset[str]:
+        """Return digests owned by exactly one nondeleted catalog track.
+
+        Percent-prefix hashes and other algorithm versions are not exact full
+        identities and are never returned. A digest shared by two tracks is
+        ambiguous and is excluded instead of being used as a content hint.
+        """
+        candidates = {digest for digest in digests if isinstance(digest, str) and digest}
+        unique: set[str] = set()
+        try:
+            for start in range(0, len(candidates), _DIGEST_CHUNK):
+                chunk = tuple(sorted(candidates)[start : start + _DIGEST_CHUNK])
+                rows = (
+                    await self._session.execute(
+                        select(TrackLocationRow.full_hash_digest, TrackLocationRow.track_id)
+                        .join(TrackRow, TrackRow.track_id == TrackLocationRow.track_id)
+                        .where(
+                            TrackLocationRow.full_hash_digest.in_(chunk),
+                            TrackLocationRow.full_hash_algorithm == "sha256",
+                            TrackLocationRow.full_hash_version == HASH_ALGORITHM_VERSION,
+                            TrackLocationRow.full_hash_prefix_bytes.is_(None),
+                            TrackRow.is_deleted.is_(False),
+                        )
+                    )
+                ).all()
+        except SQLAlchemyError as exc:
+            raise_mapped(exc, operation="lookup unique catalog digests")
+        owners: dict[str, set[str]] = {}
+        for digest, track_id in rows:
+            if digest is None:
+                continue
+            owners.setdefault(digest, set()).add(track_id)
+        for digest, track_ids in owners.items():
+            if len(track_ids) == 1:
+                unique.add(digest)
+        return frozenset(unique)
 
     async def apply_batch(self, created: Sequence[Track], updated: Sequence[Track]) -> None:
         """Insert new tracks and update existing metadata/observations in place."""

@@ -1,9 +1,10 @@
 """Fail-stop create-only execution of a sealed synchronization plan (ADR-0030).
 
-The executor performs one full read-only precheck before the first mutation.
+The executor validates the sealed plan and ledger before the first mutation.
 Every action then moves through the durable CAS ledger `pending -> running ->
-done|failed|uncertain`; there is no retry and no delete. A failure leaves the
-remaining steps pending and requires a new plan.
+done|failed|uncertain`; there is no retry and no delete. Each action is guarded
+by its own exact source/target precheck immediately before dispatch. A failure
+leaves the remaining steps pending and requires a new plan.
 """
 
 from __future__ import annotations
@@ -133,7 +134,7 @@ class SyncExecutor:
         on_progress: Callable[[SyncTaskProgress], None] | None = None,
         is_stopping: Callable[[], bool] = lambda: False,
     ) -> SyncExecutionResult:
-        """Precheck every action, then execute COPY actions without retry."""
+        """Validate the plan and ledger, then execute COPY actions without retry."""
         del task_id  # the ledger is addressed by the plan id; kept for audit symmetry
         if plan.blockers:
             return self._precheck_result(plan, "sync_plan_blocked", "plan has global blockers")
@@ -159,7 +160,7 @@ class SyncExecutor:
             )
         workspace: CatalogWorkspace | None = None
         try:
-            precheck = await self._precheck(plan, steps, devices, leases)
+            precheck = await self._validate_plan(plan, steps)
             if precheck is not None:
                 return self._precheck_result(
                     plan,
@@ -268,7 +269,7 @@ class SyncExecutor:
                 finally:
                     self._report(plan, steps, on_progress)
             if not is_stopping():
-                postcheck = await self._postcheck(plan, steps, devices, leases)
+                postcheck = await self._postcheck(steps, devices, leases)
                 if postcheck is not None and error is None:
                     error = postcheck
             counts = _counts(steps)
@@ -316,13 +317,12 @@ class SyncExecutor:
         plan.validate_for_execution(tuple(devices.values()))
         return devices, leases
 
-    async def _precheck(
+    async def _validate_plan(
         self,
         plan: FrozenSyncPlan,
         steps: list[SyncStep],
-        devices: dict[DeviceId, Device],
-        leases: dict[DeviceId, TransportLeaseProtocol],
     ) -> TaskError | None:
+        """Validate the sealed plan and step ledger without transport I/O."""
         if len(plan.actions) != len(steps):
             return TaskError("sync_plan_invalid", "sealed action count changed")
         try:
@@ -338,33 +338,6 @@ class SyncExecutor:
                 return TaskError("sync_plan_invalid", "only COPY actions are executable")
             if action.expected_size is None or action.expected_size > self._max_cache_bytes:
                 return TaskError("sync_staging_budget", "action exceeds the staging budget")
-            source_transport = leases[action.source.device_id].device
-            target_transport = leases[action.target.device_id].device
-            try:
-                source_entry = await _observe_exact(source_transport, devices[action.source.device_id], action.source)
-            except Exception as exc:
-                return TaskError("sync_source_unverified", f"source observation failed: {type(exc).__name__}")
-            if source_entry is None:
-                return TaskError("sync_source_changed", f"source is absent: {action.source.raw_path}")
-            expected_modified = action.expected_modified_at
-            assert expected_modified is not None
-            if source_entry.size != action.expected_size or not _timestamp_matches(
-                source_entry.modified_at, expected_modified, devices[action.source.device_id]
-            ):
-                return TaskError("sync_source_changed", f"source changed: {action.source.raw_path}")
-            if action.expected_sha256 is not None:
-                try:
-                    digest = await _hash_source(source_transport, action.source, source_entry.size)
-                except Exception as exc:
-                    return TaskError("sync_source_unverified", f"source digest failed: {type(exc).__name__}")
-                if digest != action.expected_sha256:
-                    return TaskError("sync_source_changed", f"source digest changed: {action.source.raw_path}")
-            try:
-                target_entry = await _observe_exact(target_transport, devices[action.target.device_id], action.target)
-            except Exception as exc:
-                return TaskError("sync_target_unverified", f"target observation failed: {type(exc).__name__}")
-            if target_entry is not None:
-                return TaskError("sync_target_exists", f"target already exists: {action.target.raw_path}")
         return None
 
     async def _precheck_action(
@@ -475,20 +448,16 @@ class SyncExecutor:
 
     async def _postcheck(
         self,
-        plan: FrozenSyncPlan,
         steps: list[SyncStep],
         devices: dict[DeviceId, Device],
         leases: dict[DeviceId, TransportLeaseProtocol],
     ) -> TaskError | None:
-        """Exact targeted verification of every source and target after the loop."""
+        """Exact target facts verification after the loop; no source re-read or re-hash."""
         for step in steps:
             if step.state is not SyncStepState.DONE:
                 continue
             action = step.action
-            source = action.source
-            assert source is not None
             try:
-                source_entry = await _observe_exact(leases[source.device_id].device, devices[source.device_id], source)
                 target_entry = await _observe_exact(
                     leases[action.target.device_id].device,
                     devices[action.target.device_id],
@@ -496,27 +465,14 @@ class SyncExecutor:
                 )
             except Exception as exc:
                 return TaskError("sync_postcheck_failed", f"postcheck observation failed: {type(exc).__name__}")
-            if source_entry is None or target_entry is None:
+            if target_entry is None:
                 return TaskError("sync_postcheck_failed", f"postcheck object is absent: {action.path.path.value}")
             expected_modified = action.expected_modified_at
             assert expected_modified is not None
-            if (
-                source_entry.size != action.expected_size
-                or not _timestamp_matches(source_entry.modified_at, expected_modified, devices[source.device_id])
-                or target_entry.size != action.expected_size
-                or not _timestamp_matches(target_entry.modified_at, expected_modified, devices[action.target.device_id])
+            if target_entry.size != action.expected_size or not _timestamp_matches(
+                target_entry.modified_at, expected_modified, devices[action.target.device_id]
             ):
                 return TaskError("sync_postcheck_failed", f"postcheck facts changed: {action.path.path.value}")
-            if action.expected_sha256 is not None:
-                source_digest = await _hash_source(leases[source.device_id].device, source, source_entry.size)
-                target_digest = await _hash_source(
-                    leases[action.target.device_id].device, action.target, target_entry.size
-                )
-                if source_digest != action.expected_sha256 or target_digest != action.expected_sha256:
-                    return TaskError(
-                        "sync_postcheck_failed",
-                        f"postcheck digest differs: {action.path.path.value}",
-                    )
         return None
 
     async def _transition(

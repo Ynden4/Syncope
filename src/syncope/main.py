@@ -13,6 +13,7 @@ import json
 import sys
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
+from typing import cast
 
 from syncope.application.dto.catalog import DEFAULT_CATALOG_LIMIT, TrackCursor
 from syncope.application.dto.playlists import DEFAULT_PLAYLIST_LIMIT, PlaylistCursor
@@ -46,14 +47,17 @@ from syncope.application.errors import (
     TaskJournalError,
 )
 from syncope.application.matching.ports import MatchingOutcome
-from syncope.application.playlists.discovery import DiscoveryLimitError, PlaylistPairProposal
-from syncope.application.playlists.sync_codec import encode_plan as encode_playlist_plan
-from syncope.application.playlists.sync_models import (
+from syncope.application.playlists.sync.codec import encode_plan as encode_playlist_plan
+from syncope.application.playlists.sync.discovery import DiscoveryLimitError, PlaylistPairProposal
+from syncope.application.playlists.sync.models import (
+    FrozenPlaylistPlan,
+    Issue,
     PlaylistSyncPlanConsumedError,
     PlaylistSyncPlanNotFoundError,
 )
-from syncope.application.playlists.sync_ports import (
+from syncope.application.playlists.sync.ports import (
     PlaylistDiscoveryOutcome,
+    PlaylistSyncApplyOutcome,
     PlaylistSyncPlanOutcome,
 )
 from syncope.application.sync.codec import encode_plan
@@ -774,9 +778,27 @@ def _proposal_json(proposal: PlaylistPairProposal) -> dict[str, object]:
     }
 
 
+def _plan_json(plan: FrozenPlaylistPlan) -> dict[str, object]:
+    """Plan wire without the raw M3U8 body."""
+    payload = cast(dict[str, object], json.loads(encode_playlist_plan(plan)))
+    writes = cast(list[dict[str, object]], payload.get("writes", ()))
+    for write in writes:
+        write.pop("output_utf8", None)
+    return payload
+
+
+def _issue_json(issue: Issue) -> dict[str, object]:
+    return {
+        "code": issue.code,
+        "device_id": None if issue.device_id is None else issue.device_id.value,
+        "line": issue.line,
+        "blocking": issue.blocking,
+    }
+
+
 async def _playlists_discover(args: argparse.Namespace) -> int:
     last_print = [0.0]
-    async with open_runtime(config_path=args.config, execute=True) as runtime:
+    async with open_runtime(config_path=args.config, execute=True, with_playlist_sync=True) as runtime:
         if runtime.playlist_sync is None:
             raise InvalidRequestError("playlist discovery requires configured devices")
         record = await runtime.manager.submit_playlist_discover(
@@ -830,7 +852,7 @@ async def _playlists_discover(args: argparse.Namespace) -> int:
 
 async def _playlists_sync_plan(args: argparse.Namespace) -> int:
     last_print = [0.0]
-    async with open_runtime(config_path=args.config, execute=True) as runtime:
+    async with open_runtime(config_path=args.config, execute=True, with_playlist_sync=True) as runtime:
         if runtime.playlist_sync is None:
             raise InvalidRequestError("playlist sync planning requires configured devices")
         record = await runtime.manager.submit_playlist_sync_plan(
@@ -864,17 +886,14 @@ async def _playlists_sync_plan(args: argparse.Namespace) -> int:
             render.dump_json(
                 {
                     "task_id": outcome.record.task_id.value,
-                    "plan": json.loads(encode_playlist_plan(plan)),
+                    "plan": _plan_json(plan),
                     "apply_available": result.apply_available,
                 }
             )
         )
     else:
         print(render.format_task(outcome.record))
-        for pair in plan.pairs:
-            blocked = "blocked" if pair.blocking else "clean"
-            print(f"{pair.pair_id}: {pair.mode} {blocked}")
-        print(f"writes: {len(plan.writes)}")
+        print(render.format_playlist_sync_plan(plan))
     if any(pair.blocking for pair in plan.pairs):
         return render.EXIT_PARTIAL
     return render.EXIT_OK
@@ -883,16 +902,22 @@ async def _playlists_sync_plan(args: argparse.Namespace) -> int:
 async def _playlists_sync_apply(args: argparse.Namespace) -> int:
     plan_id = _require_plan_id(args.plan_id)
     last_print = [0.0]
-    async with open_runtime(config_path=args.config, execute=True) as runtime:
+    async with open_runtime(config_path=args.config, execute=True, with_playlist_sync=True) as runtime:
         if runtime.playlist_sync is None:
             raise InvalidRequestError("playlist sync apply requires configured devices")
+        stored = await runtime.manager.get_playlist_plan(plan_id)
+        if stored is None:
+            raise PlaylistSyncPlanNotFoundError(f"unknown or unusable playlist sync plan: {plan_id}")
+        plan = stored.plan
         record = await runtime.manager.submit_playlist_sync_apply(
             plan_id,
             on_progress=_playlist_sync_presenter(last_print),
         )
         outcome = await runtime.manager.await_result(record.task_id)
+        steps = await runtime.manager.playlist_steps(plan_id)
     summary = outcome.record.summary
-    if not isinstance(summary, PlaylistSyncTaskSummary):
+    result = outcome.result
+    if not isinstance(summary, PlaylistSyncTaskSummary) or not isinstance(result, PlaylistSyncApplyOutcome):
         if args.json:
             error = outcome.record.error
             print(
@@ -910,6 +935,36 @@ async def _playlists_sync_apply(args: argparse.Namespace) -> int:
         else:
             print(render.format_task(outcome.record))
         return render.scan_exit_code(outcome.record)
+    write_by_index = tuple(
+        sorted(plan.writes, key=lambda write: (write.pair_id, write.target.location.device_id.value))
+    )
+    steps_json = [
+        {
+            "action_index": step.action_index,
+            "state": step.state.value,
+            "code": step.code,
+            "backup_available": step.backup_sha256 is not None,
+            "observation": None if step.observation is None else step.observation.value,
+        }
+        for step in steps
+    ]
+    pending_pairs = {
+        write_by_index[index].pair_id
+        for index, step in enumerate(steps)
+        if step.state.value == "pending" and index < len(write_by_index)
+    }
+    blocked_pairs = [
+        {"pair_id": pair.pair_id, "issues": [_issue_json(issue) for issue in pair.issues]}
+        for pair in plan.pairs
+        if pair.blocking or pair.pair_id in pending_pairs
+    ]
+    rescan_devices = sorted(
+        {
+            write_by_index[index].target.location.device_id.value
+            for index, step in enumerate(steps)
+            if step.state.value == "done" and index < len(write_by_index)
+        }
+    )
     if args.json:
         error = outcome.record.error
         print(
@@ -918,19 +973,20 @@ async def _playlists_sync_apply(args: argparse.Namespace) -> int:
                     "task_id": outcome.record.task_id.value,
                     "plan_id": plan_id,
                     "state": outcome.record.state.value,
-                    "writes": summary.writes_total,
-                    "done": summary.writes_done,
-                    "failed": summary.failed,
-                    "uncertain": summary.uncertain,
-                    "complete": summary.complete,
+                    "steps": steps_json,
+                    "blocked_pairs": blocked_pairs,
                     "requires_new_plan": summary.requires_new_plan,
+                    "rescan_device_ids": rescan_devices,
                     "error": None if error is None else {"code": error.code, "message": escape_control(error.message)},
                 }
             )
         )
     else:
-        print(render.format_task(outcome.record))
+        print(render.format_playlist_sync_apply(outcome.record, plan, steps, summary))
     if outcome.record.state is TaskState.FAILED:
+        codes = {step.code for step in steps if step.code is not None}
+        if codes and codes <= {"replace_unavailable"}:
+            return render.EXIT_PARTIAL
         return render.EXIT_FAILURE
     if not summary.complete or summary.requires_new_plan or summary.failed or summary.uncertain:
         return render.EXIT_PARTIAL
@@ -940,7 +996,7 @@ async def _playlists_sync_apply(args: argparse.Namespace) -> int:
 async def _playlists_sync_inspect(args: argparse.Namespace) -> int:
     plan_id = _require_plan_id(args.plan_id)
     backup_dir = None if args.backup_dir is None else Path(args.backup_dir)
-    async with open_runtime(config_path=args.config, execute=True) as runtime:
+    async with open_runtime(config_path=args.config, execute=True, with_playlist_sync=True) as runtime:
         if runtime.playlist_sync is None:
             raise InvalidRequestError("playlist sync inspect requires configured devices")
         outcome = await runtime.manager.inspect_playlist_sync(plan_id, backup_dir=backup_dir)
@@ -950,7 +1006,7 @@ async def _playlists_sync_inspect(args: argparse.Namespace) -> int:
             render.dump_json(
                 {
                     "plan_id": plan_id,
-                    "observations": [
+                    "steps": [
                         {
                             "action_index": item.action_index,
                             "observation": item.observation.value,
@@ -964,7 +1020,8 @@ async def _playlists_sync_inspect(args: argparse.Namespace) -> int:
         )
     else:
         for item in report.observations:
-            print(f"{item.action_index}: {item.observation.value}")
+            backup = " backup=available" if item.backup_available else ""
+            print(f"step {item.action_index}: observation={item.observation.value}{backup}")
         for path in report.exported:
             print(f"backup: {escape_control(path)}")
     if any(item.observation.value in ("divergent", "absent", "unknown") for item in report.observations):

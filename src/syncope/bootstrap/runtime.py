@@ -27,18 +27,22 @@ from syncope.application.devices.service import DeviceCatalogService
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.errors import DeviceNotRunnableError, ExecutorBusyError, UnknownDeviceError
 from syncope.application.matching.service import MatchingService
-from syncope.application.playlists.pairing import PlaylistPairDiscovery
 from syncope.application.playlists.ports import (
     PlaylistFileReaderProtocol,
     PlaylistReaderFactory,
     PlaylistUnitOfWorkFactory,
 )
 from syncope.application.playlists.service import PlaylistService
-from syncope.application.playlists.sync_executor import PlaylistSyncExecutor
-from syncope.application.playlists.sync_planner import PlaylistSyncPlanner
-from syncope.application.playlists.sync_reads import PlaylistSyncReads, PlaylistSyncUnitOfWorkFactory
-from syncope.application.playlists.sync_service import PlaylistSyncService
-from syncope.application.playlists.sync_writer import PlaylistReplacePublisherProtocol, PlaylistSyncWriter
+from syncope.application.playlists.sync.executor import PlaylistSyncExecutor
+from syncope.application.playlists.sync.pairing import PlaylistPairDiscovery
+from syncope.application.playlists.sync.planner import PlaylistSyncPlanner
+from syncope.application.playlists.sync.reads import PlaylistSyncReads, PlaylistSyncUnitOfWorkFactory
+from syncope.application.playlists.sync.service import PlaylistSyncService
+from syncope.application.playlists.sync.writer import (
+    PlaylistReplacePublisherProtocol,
+    PlaylistSyncWriter,
+    PublisherFactory,
+)
 from syncope.application.sync.service import SyncTaskExecutor
 from syncope.application.tasks.manager import TaskManager
 from syncope.bootstrap.registry import YamlDeviceRegistry
@@ -109,9 +113,12 @@ async def open_runtime(
     *,
     execute: bool = False,
     with_devices: bool = True,
+    with_playlist_sync: bool = False,
     config_path: str | None = None,
     env: Mapping[str, str] | None = None,
     transports: DeviceTransportProviderProtocol | None = None,
+    playlist_reader_factory: PlaylistReaderFactory | None = None,
+    playlist_publisher_factory: PublisherFactory | None = None,
 ) -> AsyncIterator[CliRuntime]:
     """Open the runtime; `execute=True` acquires the lock and runs recovery."""
     source_root = Path(__file__).resolve().parents[3]
@@ -179,7 +186,9 @@ async def open_runtime(
             max_cache_bytes=playlist_options.max_file_bytes,
         )
 
-    playlist_reader_factory: PlaylistReaderFactory = build_playlist_reader
+    selected_playlist_reader_factory: PlaylistReaderFactory = (
+        playlist_reader_factory if playlist_reader_factory is not None else build_playlist_reader
+    )
 
     logging_runtime: LoggingRuntime = await start_logging(logging_options(runtime_config, base_dir))
     ownership: FileExecutorOwnership | InProcessExecutorOwnership | None = None
@@ -205,7 +214,7 @@ async def open_runtime(
         music_catalog = CatalogService(database.unit_of_work, reader_factory, catalog_options)
         playlists = PlaylistService(
             cast(PlaylistUnitOfWorkFactory, database.unit_of_work),
-            playlist_reader_factory,
+            selected_playlist_reader_factory,
             playlist_options,
         )
         matching = MatchingService(database.unit_of_work, runtime_config.matching, pairs)
@@ -227,24 +236,27 @@ async def open_runtime(
                 max_cache_bytes=catalog_options.hashing.max_cache_bytes,
             )
         playlist_sync: PlaylistSyncService | None = None
-        if pairs is not None:
+        if pairs is not None and with_playlist_sync:
             pair_store = PlaylistPairStore(store.config_files().playlist_pairs, base_dir=base_dir)
             pair_config = await pair_store.load_or_empty()
             sync_reads = PlaylistSyncReads(
                 cast(PlaylistSyncUnitOfWorkFactory, database.unit_of_work),
-                playlist_reader_factory,
+                selected_playlist_reader_factory,
                 max_file_bytes=playlist_options.max_file_bytes,
                 max_entries=playlist_options.max_entries,
             )
 
-            def publisher_factory(device: Device) -> PlaylistReplacePublisherProtocol:
+            def publisher_factory(device: Device, transport: BaseDevice) -> PlaylistReplacePublisherProtocol:
                 if device.kind is DeviceKind.WINDOWS:
                     from syncope.infra.fs.windows.playlist_publish import WindowsPlaylistPublisher
 
                     return WindowsPlaylistPublisher(device)
+                from syncope.infra.adb.android_device import AndroidDevice
                 from syncope.infra.adb.playlist_publish import AdbPlaylistPublisher
 
-                return AdbPlaylistPublisher()
+                if not isinstance(transport, AndroidDevice):
+                    raise DeviceNotRunnableError(f"device {device.device_id.value!r} has no Android playlist transport")
+                return AdbPlaylistPublisher(transport)
 
             discovery = PlaylistPairDiscovery(sync_reads, registry, provider, pair_store)
             planner = PlaylistSyncPlanner(
@@ -258,7 +270,10 @@ async def open_runtime(
             executor = PlaylistSyncExecutor(
                 database.unit_of_work,
                 sync_reads,
-                PlaylistSyncWriter(sync_reads, publisher_factory),
+                PlaylistSyncWriter(
+                    sync_reads,
+                    playlist_publisher_factory if playlist_publisher_factory is not None else publisher_factory,
+                ),
             )
             playlist_sync = PlaylistSyncService(discovery, planner, executor, provider)
         manager = TaskManager(

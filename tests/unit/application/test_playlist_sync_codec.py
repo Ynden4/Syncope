@@ -8,13 +8,23 @@ from uuid import uuid4
 
 import pytest
 
-from syncope.application.playlists.sync_codec import (
+from factories.playlist_plans import digest, fact, make_pair, make_plan, make_write
+from syncope.application.playlists.sync.codec import (
     MAX_PLAN_ARTIFACT_BYTES,
     artifact_sha256,
+    decode_discovery_report,
     decode_plan,
+    encode_discovery_report,
     encode_plan,
 )
-from syncope.application.playlists.sync_models import (
+from syncope.application.playlists.sync.discovery import (
+    DiscoveryReport,
+    DiscoveryReportInvalidError,
+    PlaylistCandidate,
+    PlaylistPairProposal,
+    discovery_pair_id,
+)
+from syncope.application.playlists.sync.models import (
     AudioGuard,
     DuplicateOccurrence,
     FrozenPlaylistPlan,
@@ -23,8 +33,9 @@ from syncope.application.playlists.sync_models import (
     PlaylistPlanLimitError,
 )
 from syncope.domain.devices.models import DeviceId
+from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.tracks.models import TrackId
-from unit.application.test_playlist_merge import digest, fact, make_pair, make_plan, make_write
 
 
 def full_plan():
@@ -128,3 +139,56 @@ def test_decode_rejects_oversized_artifact_before_parsing() -> None:
 def test_encode_rejects_non_plan_objects() -> None:
     with pytest.raises(PlaylistPlanInvalidError):
         encode_plan(cast(FrozenPlaylistPlan, object()))
+
+
+def discovery_report() -> DiscoveryReport:
+    left = PlaylistCandidate(
+        device_id=DeviceId("pc"),
+        location=DeviceLocation(DeviceId("pc"), r"C:\Music\Playlists\Mix.m3u8"),
+        name="Mix",
+        playlist_id=PlaylistId("left-id"),
+        identities=frozenset({digest("a"), digest("b")}),
+        complete=True,
+    )
+    right = PlaylistCandidate(
+        device_id=DeviceId("phone"),
+        location=DeviceLocation(DeviceId("phone"), "/storage/emulated/0/Music/Playlists/Mix.m3u8"),
+        name="Mix",
+        playlist_id=PlaylistId("right-id"),
+        identities=frozenset({digest("a"), digest("b")}),
+        complete=True,
+    )
+    proposal = PlaylistPairProposal(
+        pair_id=discovery_pair_id(left, right),
+        left=left,
+        right=right,
+        score_bps=10_000,
+        matched_by="content",
+        status="eligible",
+    )
+    return DiscoveryReport(proposals=(proposal,), saved_count=1, complete=True)
+
+
+def test_discovery_report_round_trips_through_canonical_json() -> None:
+    report = discovery_report()
+    artifact = encode_discovery_report(report)
+    assert decode_discovery_report(artifact) == report
+    assert decode_discovery_report(artifact.encode("utf-8")) == report
+    assert artifact == encode_discovery_report(decode_discovery_report(artifact))
+    payload = json.loads(artifact)
+    assert list(payload) == sorted(payload)
+    assert payload["proposals"][0]["pair_id"].startswith("auto-")
+
+
+def test_discovery_report_rejects_noncanonical_and_tampered_payloads() -> None:
+    artifact = encode_discovery_report(discovery_report())
+    payload = json.loads(artifact)
+    payload["proposals"][0]["pair_id"] = "auto-" + "0" * 64
+    tampered = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    with pytest.raises(DiscoveryReportInvalidError):
+        decode_discovery_report(tampered)
+    payload = json.loads(artifact)
+    payload["saved_count"] = len(payload["proposals"]) + 1
+    noncanonical = json.dumps(payload, ensure_ascii=False, sort_keys=False, indent=2)
+    with pytest.raises(DiscoveryReportInvalidError):
+        decode_discovery_report(noncanonical)

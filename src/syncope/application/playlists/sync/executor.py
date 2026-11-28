@@ -16,7 +16,7 @@ from typing import Protocol, Self
 
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.tasks import TaskId
-from syncope.application.playlists.sync_models import (
+from syncope.application.playlists.sync.models import (
     PlaylistPlanInvalidError,
     PlaylistPlanLimitError,
     PlaylistSyncObservation,
@@ -24,8 +24,8 @@ from syncope.application.playlists.sync_models import (
     PlaylistSyncStepState,
     PlaylistWrite,
 )
-from syncope.application.playlists.sync_reads import PlaylistSyncReads
-from syncope.application.playlists.sync_writer import ApplyStepOutcome, PlaylistSyncWriter
+from syncope.application.playlists.sync.reads import PlaylistSyncReads
+from syncope.application.playlists.sync.writer import ApplyStepOutcome, PlaylistSyncWriter
 from syncope.application.sync.evidence import HashingBudget, full_sha256
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind
 from syncope.domain.devices.ports import BaseDevice
@@ -111,7 +111,10 @@ class PlaylistSyncExecutor:
                     raise PlaylistPlanLimitError("a playlist backup exceeds the per-action limit")
                 if total > MAX_PLAN_BACKUP_BYTES:
                     raise PlaylistPlanLimitError("playlist backups exceed the per-plan limit")
-            if not await repository.claim(plan_id, apply_task_id, len(plan.writes)):
+            if stored.apply_task_id is None:
+                if not await repository.claim(plan_id, apply_task_id, len(plan.writes)):
+                    raise PlaylistPlanInvalidError(f"playlist sync plan is already claimed: {plan_id!r}")
+            elif stored.apply_task_id != apply_task_id:
                 raise PlaylistPlanInvalidError(f"playlist sync plan is already claimed: {plan_id!r}")
             await uow.commit()
 
@@ -139,13 +142,18 @@ class PlaylistSyncExecutor:
         )
         failed = sum(1 for outcome in outcomes if outcome.state is PlaylistSyncStepState.FAILED)
         uncertain = sum(1 for outcome in outcomes if outcome.state is PlaylistSyncStepState.UNCERTAIN)
-        complete = len(outcomes) == len(plan.writes) and failed == 0 and uncertain == 0
+        complete = len(outcomes) == len(plan.writes) and all(
+            outcome.state is PlaylistSyncStepState.DONE for outcome in outcomes
+        )
+        requires_new_plan = len(outcomes) != len(plan.writes) or any(
+            outcome.state is not PlaylistSyncStepState.DONE for outcome in outcomes
+        )
         return ApplyReport(
             outcomes=outcomes,
             complete=complete,
             failed=failed,
             uncertain=uncertain,
-            requires_new_plan=failed > 0 or uncertain > 0,
+            requires_new_plan=requires_new_plan,
         )
 
     async def inspect(

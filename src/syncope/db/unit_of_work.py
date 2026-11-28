@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from syncope.application.catalog.ports import CatalogRepositoryProtocol
     from syncope.application.matching.ports import MatchingReadRepositoryProtocol
     from syncope.application.playlists.ports import PlaylistReadRepositoryProtocol
-    from syncope.application.playlists.sync_models import PlaylistSyncRepositoryProtocol
+    from syncope.application.playlists.sync.models import PlaylistSyncRepositoryProtocol
     from syncope.application.sync.ports import SyncPlanRepositoryProtocol
     from syncope.application.tasks.ports import TaskJournalProtocol
 

@@ -828,8 +828,8 @@ class TaskRecord:
             if self.summary is not None and not isinstance(self.summary, PlaylistSyncTaskSummary):
                 raise InvalidTaskDataError("playlist sync tasks require a sync summary")
             if self.kind is TaskKind.PLAYLIST_DISCOVER:
-                if not self.context.save or self.context.plan_id is not None:
-                    raise InvalidTaskDataError("playlist discovery tasks require save=true and no plan id")
+                if self.context.plan_id is not None:
+                    raise InvalidTaskDataError("playlist discovery tasks must not carry a plan id")
             elif self.kind is TaskKind.PLAYLIST_SYNC_PLAN:
                 if self.context.save or self.context.plan_id is not None:
                     raise InvalidTaskDataError("playlist planning tasks require save=false and no plan id")

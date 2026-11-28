@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from syncope.application.playlists.discovery import DiscoveryLimitError
-from syncope.application.playlists.sync_models import PlaylistSyncPlanNotFoundError
+from syncope.application.playlists.sync.discovery import DiscoveryLimitError
+from syncope.application.playlists.sync.models import PlaylistSyncPlanNotFoundError
 from syncope.main import _exit_code, build_parser
 from syncope.ui.cli import render
 

@@ -11,7 +11,7 @@ from pathlib import Path
 from factories.application import make_entry
 from factories.paths import make_location
 from syncope.application.dto.playlists import PlaylistHeader, PlaylistPage
-from syncope.application.playlists.sync_reads import PlaylistReadBudget, PlaylistSyncReads
+from syncope.application.playlists.sync.reads import PlaylistReadBudget, PlaylistSyncReads
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation, location_keys
@@ -181,11 +181,27 @@ class FakeCatalog:
     def __init__(self, owners: dict[tuple[str, str], Track]) -> None:
         self.owners = owners
         self.calls: list[tuple[tuple[str, str], ...]] = []
+        self.unique_digests: frozenset[str] | None = None
 
     async def lookup_locations(self, keys: Sequence[tuple[DeviceId, str]]):
         requested = tuple((device_id.value, path_key) for device_id, path_key in keys)
         self.calls.append(requested)
         return {key: self.owners[key] for key in requested if key in self.owners}
+
+    async def lookup_unique_full_digests(self, digests: Sequence[str]):
+        known = {digest for track in self.owners.values() for digest in _observed_digests(track)}
+        if self.unique_digests is not None:
+            return frozenset(set(digests) & self.unique_digests)
+        return frozenset(set(digests) & known)
+
+
+def _observed_digests(track: Track) -> set[str]:
+    result: set[str] = set()
+    for observation in track.observations:
+        digest = observation.full_hash
+        if digest is not None and digest.algorithm == "sha256" and digest.prefix_bytes is None:
+            result.add(digest.digest)
+    return result
 
 
 class FakeTracks:

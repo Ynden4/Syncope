@@ -10,8 +10,8 @@ import pytest
 
 import factories.playlist_sync as harness
 from syncope.application.errors import DeviceDisabledError, InvalidRequestError
-from syncope.application.playlists.sync_models import FrozenPlaylistPlan
-from syncope.application.playlists.sync_planner import PlaylistSyncPlanner
+from syncope.application.playlists.sync.models import FrozenPlaylistPlan
+from syncope.application.playlists.sync.planner import PlaylistSyncPlanner
 from syncope.config.models import AppConfig
 from syncope.config.pairs import PlaylistPairsConfig
 from syncope.domain.devices.models import DeviceId
