@@ -227,9 +227,7 @@ async def test_postcheck_checks_target_facts_without_source_hash(database: Datab
     assert pc.device is not None and phone.device is not None
     pc_device = _FakeDevice(pc.device, {r"C:\Music\a.mp3": (b"1234", _NOW)})
     phone_device = _FakeDevice(phone.device, {})
-    phone_device.after_push = lambda: pc_device.files.__setitem__(
-        r"C:\Music\a.mp3", (b"changed after copy", _NOW)
-    )
+    phone_device.after_push = lambda: pc_device.files.__setitem__(r"C:\Music\a.mp3", (b"changed after copy", _NOW))
     registry, provider = await _prepared(database, plan, pc_device, phone_device)
     executor = SyncExecutor(registry, provider, database.unit_of_work, temp_root=tmp_path)
 
