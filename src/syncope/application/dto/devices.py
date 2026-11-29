@@ -53,6 +53,7 @@ class DeviceEntry:
     serial: str | None = None
     device: Device | None = None
     config_error: str | None = None
+    playlist_target_root: DeviceRoot | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "roots", tuple(self.roots))

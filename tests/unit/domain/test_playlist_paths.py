@@ -6,15 +6,47 @@ import pytest
 
 from factories.devices import make_android_device, make_root, make_windows_device
 from factories.paths import make_location
+from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, RootRole
 from syncope.domain.playlists.errors import (
     InvalidPlaylistPathError,
     UnsupportedPlaylistReferenceError,
 )
-from syncope.domain.playlists.paths import resolve_playlist_entry
+from syncope.domain.playlists.paths import resolve_playlist_entry, validate_playlist_location
 
 
 def windows_device(*, excluded: tuple = ()):
     return make_windows_device(excluded=excluded)
+
+
+def test_playlist_only_root_is_valid_for_playlist_but_not_for_entries() -> None:
+    root = DeviceRoot(raw=r"C:\Music\Playlists", slot="playlists", roles=frozenset({RootRole.PLAYLISTS}))
+    device = Device(device_id=DeviceId("pc"), kind=DeviceKind.WINDOWS, roots=(root,))
+
+    validate_playlist_location(device, make_location("pc", r"C:\Music\Playlists\Mix.m3u8"))
+    with pytest.raises(InvalidPlaylistPathError):
+        resolve_playlist_entry(
+            r"C:\Music\Playlists\one.flac",
+            device=device,
+            playlist_location=make_location("pc", r"C:\Music\Playlists\Mix.m3u8"),
+        )
+
+
+def test_playlist_may_reference_tracks_from_a_nested_tracks_root() -> None:
+    parent = DeviceRoot(raw=r"C:\Music", slot="music", roles=frozenset({RootRole.TRACKS}))
+    child = DeviceRoot(raw=r"C:\Music\Playlists", slot="playlists", roles=frozenset({RootRole.PLAYLISTS}))
+    device = Device(
+        device_id=DeviceId("pc"),
+        kind=DeviceKind.WINDOWS,
+        roots=(parent, child),
+        target_root=parent,
+    )
+
+    location = resolve_playlist_entry(
+        r"C:\Music\Album\one.flac",
+        device=device,
+        playlist_location=make_location("pc", r"C:\Music\Playlists\Mix.m3u8"),
+    )
+    assert location.raw_path == r"C:\Music\Album\one.flac"
 
 
 def test_windows_relative_entry_resolves_from_playlist_directory() -> None:

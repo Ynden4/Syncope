@@ -12,7 +12,13 @@ from __future__ import annotations
 import re
 from pathlib import PurePath, PurePosixPath, PureWindowsPath
 
-from syncope.domain.devices.models import Device, DeviceKind
+from syncope.domain.devices.models import (
+    Device,
+    DeviceKind,
+    DeviceRoot,
+    RootRole,
+    normalize_android_storage,
+)
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.paths.normalize import to_canonical
 from syncope.domain.playlists.errors import (
@@ -24,13 +30,6 @@ from syncope.exceptions import DomainError
 _URI_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 _WINDOWS_FORBIDDEN = frozenset('<>:"|?*')
 _WINDOWS_NAMESPACES = ("\\\\?\\", "\\\\.\\", "//?/", "//./")
-_ANDROID_EMULATED = re.compile(r"^/storage/emulated/\d+(?=/|$)")
-_ANDROID_STORAGE_ALIASES = (
-    "/sdcard",
-    "/storage/self/primary",
-    "/mnt/sdcard",
-    "/storage/emulated/legacy",
-)
 
 
 def _pure(kind: DeviceKind, raw: str) -> PurePath:
@@ -53,43 +52,9 @@ def _classify_windows(raw: str) -> PurePath | None:
     return None
 
 
-def _android_storage_prefix(device: Device) -> str | None:
-    """Pick the storage form used by configured roots (emulated user or alias)."""
-    for root in device.roots:
-        match = _ANDROID_EMULATED.match(root.raw)
-        if match is not None:
-            return match.group(0)
-    for root in device.roots:
-        for alias in _ANDROID_STORAGE_ALIASES:
-            if root.raw == alias or root.raw.startswith(alias + "/"):
-                return alias
-    return None
-
-
 def _canonicalize_android_storage(raw: str, device: Device) -> str:
-    """Rewrite standard Android storage aliases to the configured root spelling.
-
-    `/sdcard`, `/storage/self/primary`, `/mnt/sdcard` and the legacy path all
-    name the same primary storage as `/storage/emulated/<user>`. Playlists
-    written by Android apps commonly use `/sdcard` while a catalog scan stores
-    `/storage/emulated/0`; without this lexical rewrite every such entry would
-    be rejected as outside the configured roots. An explicit path for another
-    emulated user is never remapped.
-    """
-    canonical = _android_storage_prefix(device)
-    if canonical is None:
-        return raw
-    for alias in _ANDROID_STORAGE_ALIASES:
-        if raw == alias or raw.startswith(alias + "/"):
-            return canonical + raw[len(alias) :]
-    match = _ANDROID_EMULATED.match(raw)
-    if match is not None:
-        if _ANDROID_EMULATED.match(canonical):
-            return raw
-        if match.group(0) != "/storage/emulated/0":
-            return raw
-        return canonical + raw[len(match.group(0)) :]
-    return raw
+    """Rewrite standard Android storage aliases to the configured root spelling."""
+    return normalize_android_storage(device, raw)
 
 
 def _classify_posix(raw: str) -> PurePath | None:
@@ -110,13 +75,13 @@ def _classify(kind: DeviceKind, raw: str) -> PurePath | None:
     return _classify_windows(raw) if kind is DeviceKind.WINDOWS else _classify_posix(raw)
 
 
-def _deepest_root(device: Device, path: PurePath) -> tuple[str, PurePath] | None:
-    best: tuple[str, PurePath] | None = None
+def _deepest_root(device: Device, path: PurePath) -> tuple[DeviceRoot, PurePath] | None:
+    best: tuple[DeviceRoot, PurePath] | None = None
     best_parts = -1
     for root in device.roots:
         root_path = _pure(device.kind, root.raw)
         if path.is_relative_to(root_path) and len(root_path.parts) > best_parts:
-            best = (root.slot, root_path)
+            best = (root, root_path)
             best_parts = len(root_path.parts)
     return best
 
@@ -148,8 +113,12 @@ def _resolve_relative(kind: DeviceKind, raw: str, root: PurePath, playlist_dir: 
     return root.joinpath(*stack)
 
 
-def validate_playlist_location(device: Device, playlist_location: DeviceLocation) -> None:
-    """Require the playlist to be an owned, managed, non-excluded file location."""
+def normalize_playlist_location(device: Device, playlist_location: DeviceLocation) -> DeviceLocation:
+    """Normalize one playlist ref to the canonical spelling of its managed root.
+
+    This is deliberately not the track-entry resolver: a playlist ref needs the
+    `playlists` role but must not require the `tracks` role.
+    """
     if not isinstance(device, Device) or not isinstance(playlist_location, DeviceLocation):
         raise InvalidPlaylistPathError("a device and its playlist location are required")
     if playlist_location.device_id != device.device_id:
@@ -157,13 +126,21 @@ def validate_playlist_location(device: Device, playlist_location: DeviceLocation
     raw = playlist_location.raw_path
     if device.kind is DeviceKind.ANDROID:
         raw = _canonicalize_android_storage(raw, device)
-    playlist_path = _pure(device.kind, raw)
+    return DeviceLocation(device_id=device.device_id, raw_path=str(_pure(device.kind, raw)))
+
+
+def validate_playlist_location(device: Device, playlist_location: DeviceLocation) -> None:
+    """Require the playlist to be an owned, managed, non-excluded file location."""
+    normalized = normalize_playlist_location(device, playlist_location)
+    playlist_path = _pure(device.kind, normalized.raw_path)
     if not playlist_path.is_absolute():
         raise InvalidPlaylistPathError("playlist location must be absolute")
-    if _deepest_root(device, playlist_path) is None:
+    owner = _deepest_root(device, playlist_path)
+    if owner is None:
         raise InvalidPlaylistPathError("playlist location is outside configured roots")
-    roots = tuple(_pure(device.kind, root.raw) for root in device.roots)
-    if playlist_path in roots:
+    if RootRole.PLAYLISTS not in owner[0].roles:
+        raise InvalidPlaylistPathError("playlist location is not inside a playlists-role root")
+    if playlist_path == owner[1]:
         raise InvalidPlaylistPathError("a root directory cannot be a playlist file")
     excluded = tuple(_pure(device.kind, root.raw) for root in device.excluded)
     if any(playlist_path.is_relative_to(item) for item in excluded):
@@ -210,6 +187,8 @@ def resolve_playlist_entry(
         raise InvalidPlaylistPathError(
             "entry is outside configured roots; add its folder to directory_pairs and run catalog scan"
         )
+    if RootRole.TRACKS not in final_owner[0].roles:
+        raise InvalidPlaylistPathError("playlist entry is not inside a tracks-role root")
     roots = tuple(_pure(device.kind, root.raw) for root in device.roots)
     if candidate in roots:
         raise InvalidPlaylistPathError("a root directory cannot be a playlist entry")
@@ -225,4 +204,4 @@ def resolve_playlist_entry(
     return location
 
 
-__all__ = ["resolve_playlist_entry", "validate_playlist_location"]
+__all__ = ["normalize_playlist_location", "resolve_playlist_entry", "validate_playlist_location"]

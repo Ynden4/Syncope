@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -61,6 +62,8 @@ def setup_world(
     pc_entries: tuple[str, ...] = ("A", "B"),
     phone_duplicates: str | None = None,
     phone_supported: bool = True,
+    phone_missing: bool = False,
+    create_missing: bool = False,
 ) -> tuple[Path, Path]:
     directory = tmp_path / "runtime"
     directory.mkdir()
@@ -77,6 +80,7 @@ def setup_world(
                 {"id": "phone", "kind": "android", "name": "Phone", "enabled": True, "serial": "fake"},
             ],
         },
+        "playlists": {"create_missing": create_missing},
     }
     config_path = directory / "config.yaml"
     config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -124,6 +128,9 @@ def setup_world(
     for name, data in AUDIO_BYTES.items():
         state.write("pc", PC_AUDIO[name], data, MTIME)
         state.write("phone", PHONE_AUDIO[name], data, MTIME)
+    if phone_missing:
+        state.devices["phone"].files.pop(PHONE_PLAYLIST, None)
+        state.save()
 
     migrate(directory / "journal.sqlite3")
     _seed_catalog(directory / "journal.sqlite3", pc_entries, phone_entries)
@@ -375,6 +382,118 @@ def test_stale_target_is_rejected_without_touching_audio(tmp_path: Path) -> None
     world = PlaylistState.load(state)
     assert world.file("phone", PHONE_PLAYLIST).data == changed
     assert world.file("phone", PHONE_AUDIO["A"]).data == AUDIO_BYTES["A"]
+
+
+def test_create_missing_playlist_apply_has_no_backup_and_reports_link_state(tmp_path: Path) -> None:
+    config, state = setup_world(
+        tmp_path,
+        manual=True,
+        master="pc",
+        phone_missing=True,
+        create_missing=True,
+    )
+    plan_process = run_cli(
+        config,
+        state,
+        "playlists",
+        "sync",
+        "plan",
+        "--left-device",
+        "pc",
+        "--right-device",
+        "phone",
+        "--pair",
+        "manual-mix",
+        "--json",
+    )
+    assert plan_process.returncode == 0, plan_process.stdout + plan_process.stderr
+    plan_payload = _payload(plan_process)["plan"]
+    write = plan_payload["writes"][0]
+    assert write["kind"] == "create"
+    assert write["entries_before"] == 0
+    assert write["link"] is None
+    assert "sha256" not in write["target"]
+    plan_id = plan_payload["plan_id"]
+
+    apply_process = run_cli(config, state, "playlists", "sync", "apply", plan_id, "--json")
+    assert apply_process.returncode == 0, apply_process.stderr
+    assert _payload(apply_process)["steps"][0]["observation"] == "published"
+    world = PlaylistState.load(state)
+    assert world.file("phone", PHONE_PLAYLIST).data == _absolute_playlist_bytes("phone", ("A", "B"))
+
+    inspected = run_cli(config, state, "playlists", "sync", "inspect", plan_id, "--json")
+    assert inspected.returncode == 0, inspected.stderr
+    inspected_step = _payload(inspected)["steps"][0]
+    assert inspected_step["observation"] == "published"
+    assert inspected_step["backup_available"] is False
+    assert inspected_step["link_state"] == "not_required"
+
+
+def test_unpaired_playlist_without_discovery_proposal_creates_a_saved_link(tmp_path: Path) -> None:
+    config, state = setup_world(
+        tmp_path,
+        manual=False,
+        master="pc",
+        phone_missing=True,
+        create_missing=True,
+    )
+    database = config.parent / "journal.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "DELETE FROM playlist_entries WHERE playlist_id = (SELECT id FROM playlists WHERE playlist_id = ?)",
+            (PHONE_ID,),
+        )
+        connection.execute("DELETE FROM playlists WHERE playlist_id = ?", (PHONE_ID,))
+        connection.commit()
+
+    plan_process = run_cli(
+        config,
+        state,
+        "playlists",
+        "sync",
+        "plan",
+        "--left-device",
+        "pc",
+        "--right-device",
+        "phone",
+        "--json",
+    )
+    assert plan_process.returncode == 0, plan_process.stdout + plan_process.stderr
+    plan_payload = _payload(plan_process)["plan"]
+    write = plan_payload["writes"][0]
+    assert write["kind"] == "create"
+    assert write["link"]["expected"] is None
+    assert write["link"]["desired"]["source"] == "auto"
+    assert write["link"]["desired"]["matched_by"] == "created"
+    assert write["link"]["desired"]["confidence"] is None
+
+    apply_process = run_cli(config, state, "playlists", "sync", "apply", plan_payload["plan_id"], "--json")
+    assert apply_process.returncode == 0, apply_process.stdout + apply_process.stderr
+    world = PlaylistState.load(state)
+    assert world.file("phone", PHONE_PLAYLIST).data == _absolute_playlist_bytes("phone", ("A", "B"))
+    pairs = _load_yaml(config.parent / "playlist_pairs.yaml")["pairs"]
+    created = next(pair for pair in pairs if pair["matched_by"] == "created")
+    assert created["source"] == "auto"
+    assert set(created["refs"]) == {"pc", "phone"}
+
+    inspected = run_cli(config, state, "playlists", "sync", "inspect", plan_payload["plan_id"], "--json")
+    assert inspected.returncode == 0, inspected.stdout + inspected.stderr
+    assert _payload(inspected)["steps"][0]["link_state"] == "saved"
+
+    second = run_cli(
+        config,
+        state,
+        "playlists",
+        "sync",
+        "plan",
+        "--left-device",
+        "pc",
+        "--right-device",
+        "phone",
+        "--json",
+    )
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert _payload(second)["plan"]["writes"] == []
 
 
 def test_unsupported_phone_reports_partial_and_keeps_playlist(tmp_path: Path) -> None:

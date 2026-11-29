@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import cast
 from uuid import uuid4
 
 import pytest
 
+from factories.paths import make_location
 from factories.playlist_plans import digest, fact, make_pair, make_plan, make_write
 from syncope.application.playlists.sync.codec import (
     MAX_PLAN_ARTIFACT_BYTES,
@@ -26,13 +28,19 @@ from syncope.application.playlists.sync.discovery import (
 )
 from syncope.application.playlists.sync.models import (
     AudioGuard,
+    CreatedPairLink,
     DuplicateOccurrence,
+    FrozenPairPlan,
     FrozenPlaylistPlan,
     Issue,
+    MissingPlaylistTarget,
     PlaylistPlanInvalidError,
     PlaylistPlanLimitError,
+    PlaylistWrite,
+    PlaylistWriteKind,
 )
-from syncope.domain.devices.models import DeviceId
+from syncope.config.pairs import PlaylistPairsConfig
+from syncope.domain.devices.models import DeviceId, DeviceRoot
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.tracks.models import TrackId
@@ -68,6 +76,86 @@ def test_full_plan_round_trips_with_all_sections() -> None:
     assert decoded.pairs[0].issues == plan.pairs[0].issues
     assert decoded.pairs[0].duplicates == plan.pairs[0].duplicates
     assert decoded.writes[0].output_utf8 == "#EXTM3U\nC:\\Music\\A.flac\n"
+
+
+def test_create_plan_round_trips_with_link_and_absent_target() -> None:
+    source = fact("pc", r"C:\Music\Lists\Mix.m3u8")
+    target = make_location("phone", "/storage/emulated/0/Music/Lists/Mix.m3u8")
+    desired = PlaylistPairsConfig.model_validate(
+        {
+            "schema_version": 1,
+            "pairs": [
+                {
+                    "id": "created-1",
+                    "name": "Mix",
+                    "source": "auto",
+                    "confidence": None,
+                    "matched_by": "created",
+                    "master": None,
+                    "enabled": True,
+                    "refs": {
+                        "pc": {"path": source.location.raw_path, "name": "Mix"},
+                        "phone": {"path": target.raw_path, "name": "Mix"},
+                    },
+                }
+            ],
+        }
+    ).pairs[0]
+    output = "#EXTM3U\n/storage/emulated/0/Music/A.flac\n"
+    pair = FrozenPairPlan(
+        pair_id="created-1",
+        mode="bidirectional",
+        leader_device_id=None,
+        left=source,
+        right=None,
+        left_duplicates="off",
+        right_duplicates="off",
+    )
+    write = PlaylistWrite(
+        pair_id="created-1",
+        target=MissingPlaylistTarget(
+            location=target,
+            root=DeviceRoot(raw="/storage/emulated/0/Music", slot="music"),
+        ),
+        output_utf8=output,
+        output_sha256=digest(output),
+        entries_before=0,
+        entries_after=1,
+        merge_removed=0,
+        duplicates_removed=0,
+        kind=PlaylistWriteKind.CREATE,
+        link=CreatedPairLink(expected=None, desired=desired),
+    )
+    plan = make_plan(pairs=(pair,), writes=(write,))
+    artifact = encode_plan(plan)
+    assert decode_plan(artifact) == plan
+    assert '"kind":"create"' in artifact
+    assert '"expected":null' in artifact
+
+
+def test_schema_v1_artifact_decodes_to_replace_only_plan() -> None:
+    plan = full_plan()
+    legacy = replace(plan, schema_version=1, algorithm_version=1)
+    artifact = encode_plan(legacy)
+    payload = json.loads(artifact)
+    assert payload["schema_version"] == 1
+    assert "kind" not in payload["writes"][0]
+    assert "link" not in payload["writes"][0]
+    decoded = decode_plan(artifact)
+    assert decoded.schema_version == 1
+    assert decoded.writes[0].kind.value == "replace"
+    assert decoded.writes[0].link is None
+
+
+def test_schema_v1_rejects_v2_only_issue_codes() -> None:
+    plan = full_plan()
+    pair = replace(
+        plan.pairs[0],
+        issues=(Issue("playlist_create_no_target", DeviceId("pc"), None, False),),
+    )
+    legacy = replace(plan, schema_version=1, algorithm_version=1, pairs=(pair,))
+    with pytest.raises(PlaylistPlanInvalidError):
+        decode_plan(encode_plan(legacy))
 
 
 def test_artifact_is_compact_sorted_json_and_six_digit_utc() -> None:
@@ -106,7 +194,7 @@ def test_decode_rejects_unknown_and_missing_fields() -> None:
 
 def test_decode_rejects_duplicate_json_keys() -> None:
     artifact = encode_plan(full_plan())
-    duplicated = artifact.replace('"schema_version":1', '"schema_version":1,"schema_version":1', 1)
+    duplicated = artifact.replace('"schema_version":2', '"schema_version":2,"schema_version":2', 1)
     with pytest.raises(PlaylistPlanInvalidError, match="duplicate JSON key"):
         decode_plan(duplicated)
 

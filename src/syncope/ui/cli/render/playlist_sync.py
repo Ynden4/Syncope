@@ -3,7 +3,19 @@
 from __future__ import annotations
 
 from syncope.application.dto.tasks import PlaylistSyncTaskSummary, TaskRecord, escape_control
-from syncope.application.playlists.sync.models import FrozenPlaylistPlan, PlaylistSyncStepRecord
+from syncope.application.playlists.sync.models import CreatedPairLink, FrozenPlaylistPlan, PlaylistSyncStepRecord
+
+
+def _link_paths(link: CreatedPairLink) -> str:
+    desired = ",".join(
+        f"{device_id}:{escape_control(ref.path)}" for device_id, ref in sorted(link.desired.refs.items())
+    )
+    if link.expected is None:
+        return f"expected=- desired={desired}"
+    expected = ",".join(
+        f"{device_id}:{escape_control(ref.path)}" for device_id, ref in sorted(link.expected.refs.items())
+    )
+    return f"expected={expected} desired={desired}"
 
 
 def format_playlist_sync_plan(plan: FrozenPlaylistPlan) -> str:
@@ -31,12 +43,13 @@ def format_playlist_sync_plan(plan: FrozenPlaylistPlan) -> str:
                 f"evidence={duplicate.evidence} {removed}"
             )
     for write in plan.writes:
+        link = "" if write.link is None else f" link=({_link_paths(write.link)})"
         lines.append(
-            f"write pair={write.pair_id} device={write.target.location.device_id.value} "
+            f"write pair={write.pair_id} kind={write.kind.value} device={write.target.location.device_id.value} "
             f"path={escape_control(write.target.location.raw_path)} "
             f"entries={write.entries_before}->{write.entries_after} "
             f"merge_removed={write.merge_removed} duplicates_removed={write.duplicates_removed} "
-            f"sha256={write.output_sha256}"
+            f"sha256={write.output_sha256}{link}"
         )
     return "\n".join(lines)
 
@@ -60,9 +73,12 @@ def format_playlist_sync_apply(
     for index, step in enumerate(steps):
         write = writes[index] if index < len(writes) else None
         target = "" if write is None else f" device={write.target.location.device_id.value}"
-        backup = "" if step.backup_sha256 is None else " backup=available"
+        kind = "" if write is None else f" kind={write.kind.value}"
+        backup = " backup=none" if step.backup_sha256 is None else " backup=available"
         code = "" if step.code is None else f" code={step.code}"
-        lines.append(f"  step {step.action_index} state={step.state.value}{target}{backup}{code}")
+        lines.append(f"  step {step.action_index} state={step.state.value}{kind}{target}{backup}{code}")
+        if write is not None and write.link is not None and step.code == "playlist_link_unsaved":
+            lines.append(f"    link {_link_paths(write.link)}")
     pending_pairs = {
         writes[index].pair_id
         for index, step in enumerate(steps)
@@ -70,7 +86,12 @@ def format_playlist_sync_apply(
     }
     for pair in plan.pairs:
         if pair.blocking or pair.pair_id in pending_pairs:
-            reasons = ",".join(issue.code for issue in pair.issues) or "replace_unavailable"
+            default = (
+                "create_unavailable"
+                if any(write.pair_id == pair.pair_id and write.kind.value == "create" for write in writes)
+                else "replace_unavailable"
+            )
+            reasons = ",".join(issue.code for issue in pair.issues) or default
             lines.append(f"blocked pair={pair.pair_id} reasons={reasons}")
     if record.error is not None:
         lines.append(f"error code={record.error.code} message={escape_control(record.error.message)}")

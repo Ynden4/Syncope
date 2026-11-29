@@ -108,11 +108,10 @@ def test_matching_run_reports_candidates_and_leaves_catalog_unchanged(tmp_path: 
     payload = json.loads(result.stdout)
     assert payload["task"]["kind"] == "matching"
     assert payload["task"]["state"] == "succeeded"
-    assert payload["task"]["summary"]["candidate_pairs"] == 2
+    assert payload["task"]["summary"]["candidate_pairs"] == 1
     report = payload["report"]
     assert report["version"] == 1
     assert [(item["local_track_id"], item["remote_track_id"]) for item in report["candidates"]] == [
-        ("pc-outside", "laptop-song"),
         ("pc-song", "laptop-song"),
     ]
     assert all(item["accepted"] for item in report["candidates"])

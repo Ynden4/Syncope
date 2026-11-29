@@ -188,7 +188,7 @@ class FakeCatalog:
         self.calls.append(requested)
         return {key: self.owners[key] for key in requested if key in self.owners}
 
-    async def lookup_unique_full_digests(self, digests: Sequence[str]):
+    async def lookup_unique_full_digests(self, digests: Sequence[str], *, scopes=()):
         known = {digest for track in self.owners.values() for digest in _observed_digests(track)}
         if self.unique_digests is not None:
             return frozenset(set(digests) & self.unique_digests)

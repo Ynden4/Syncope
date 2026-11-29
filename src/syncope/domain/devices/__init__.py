@@ -11,7 +11,23 @@ Domain errors are intentionally not re-exported; import them from
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, device_path, path_key
+from syncope.domain.devices.models import (
+    Device,
+    DeviceId,
+    DeviceKind,
+    DeviceRoot,
+    RootRole,
+    device_path,
+    is_excluded_path,
+    non_track_roots,
+    normalize_android_storage,
+    normalized_device_path,
+    owning_root,
+    path_key,
+    playlist_roots,
+    roles_for_path,
+    track_roots,
+)
 
 if TYPE_CHECKING:
     from syncope.domain.devices.ports import BaseDevice
@@ -43,6 +59,7 @@ __all__ = [
     "DeviceKind",
     "DeviceRoot",
     "FilePrecondition",
+    "RootRole",
     "ScanIssue",
     "ScanIssueKind",
     "ScanPhase",
@@ -50,7 +67,15 @@ __all__ = [
     "ScanProgressCallback",
     "ScanResult",
     "device_path",
+    "is_excluded_path",
+    "non_track_roots",
+    "normalize_android_storage",
+    "normalized_device_path",
+    "owning_root",
     "path_key",
+    "playlist_roots",
+    "roles_for_path",
+    "track_roots",
 ]
 
 

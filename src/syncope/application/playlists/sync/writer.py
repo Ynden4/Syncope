@@ -18,14 +18,17 @@ from typing import Protocol
 
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.playlists.sync.models import (
+    CreatedPairLink,
     FrozenPlaylistPlan,
+    MissingPlaylistTarget,
     PlaylistPlanInvalidError,
     PlaylistPlanStaleError,
     PlaylistSyncObservation,
     PlaylistSyncStepState,
     PlaylistWrite,
+    PlaylistWriteKind,
 )
-from syncope.application.playlists.sync.reads import PlaylistSyncReads
+from syncope.application.playlists.sync.reads import PlaylistSyncReads, PlaylistTargetState
 from syncope.application.sync.evidence import HashingBudget
 from syncope.domain.devices.models import Device, DeviceId
 from syncope.domain.devices.ports import BaseDevice
@@ -36,6 +39,7 @@ from syncope.domain.playlists.publish import (
     PlaylistPublishUncertain,
     PlaylistReplaceRequest,
 )
+from syncope.domain.sync.models import FileEvidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,9 +70,20 @@ class PlaylistReplacePublisherProtocol(Protocol):
         raise NotImplementedError
 
 
+class PlaylistCreatePublisherProtocol(Protocol):
+    """Optional no-replace create capability next to the replace protocol."""
+
+    async def supports_create(self, location: DeviceLocation) -> bool:
+        raise NotImplementedError
+
+    async def create(self, target: DeviceLocation, content: bytes) -> None:
+        raise NotImplementedError
+
+
 type PublisherFactory = Callable[[Device, BaseDevice], PlaylistReplacePublisherProtocol]
-type StartCallback = Callable[[int, PlaylistWrite, bytes], Awaitable[None]]
+type StartCallback = Callable[[int, PlaylistWrite, bytes | None], Awaitable[None]]
 type FinishCallback = Callable[[int, ApplyStepOutcome], Awaitable[None]]
+type LinkPersister = Callable[[CreatedPairLink], Awaitable[None]]
 
 
 class PlaylistSyncWriter:
@@ -78,9 +93,12 @@ class PlaylistSyncWriter:
         self,
         reads: PlaylistSyncReads,
         publisher_factory: PublisherFactory,
+        *,
+        link_persister: LinkPersister | None = None,
     ) -> None:
         self._reads = reads
         self._publisher_factory = publisher_factory
+        self._link_persister = link_persister
 
     async def apply(
         self,
@@ -101,8 +119,28 @@ class PlaylistSyncWriter:
         budget = hashing if hashing is not None else HashingBudget()
         writable_pairs = {write.pair_id for write in writes}
 
-        for pair in plan.pairs:
-            if pair.pair_id not in writable_pairs:
+        pair_by_id = {pair.pair_id: pair for pair in plan.pairs}
+        for write in writes:
+            pair = pair_by_id.get(write.pair_id)
+            if pair is None:
+                return await self._fail_all(writes, "playlist_plan_stale", on_finish)
+            if write.kind is PlaylistWriteKind.CREATE:
+                present = tuple(fact for fact in (pair.left, pair.right) if fact is not None)
+                if len(present) != 1:
+                    return await self._fail_all(writes, "playlist_plan_stale", on_finish)
+                fact = present[0]
+                _device_entry, device, transport = self._device(devices, fact.location.device_id)
+                if not await self._reads.verify_playlist_fact(
+                    fact,
+                    device,
+                    transport,
+                    hashing=budget,
+                ):
+                    return await self._fail_all(writes, "playlist_plan_stale", on_finish)
+                device_entry, device, transport = self._device(devices, write.target.location.device_id)
+                probe = await self._reads.probe_playlist_target(device_entry, transport, write.target.location)
+                if probe.state is not PlaylistTargetState.MISSING:
+                    return await self._fail_all(writes, "playlist_plan_stale", on_finish)
                 continue
             if pair.left is None or pair.right is None:
                 return await self._fail_all(writes, "playlist_plan_stale", on_finish)
@@ -124,6 +162,10 @@ class PlaylistSyncWriter:
                 if not await self._reads.verify_audio_guard(guard, device, transport, hashing=budget):
                     return await self._fail_all(writes, "playlist_plan_stale", on_finish)
         for write in writes:
+            if write.kind is PlaylistWriteKind.CREATE:
+                continue
+            if not isinstance(write.target, FileEvidence):
+                return await self._fail_all(writes, "playlist_plan_stale", on_finish)
             _device_entry, device, transport = self._device(devices, write.target.location.device_id)
             if not await self._reads.verify_playlist_fact(
                 write.target,
@@ -142,7 +184,17 @@ class PlaylistSyncWriter:
                 _device_entry, device, transport = self._device(devices, device_id)
                 publisher = self._publisher_factory(device, transport)
                 publishers[device_id] = publisher
-            capabilities.append(await publisher.supports(write.target.location))
+            if write.kind is PlaylistWriteKind.CREATE:
+                supports_create = getattr(publisher, "supports_create", None)
+                if supports_create is None:
+                    capabilities.append(False)
+                    continue
+                try:
+                    capabilities.append(bool(await supports_create(write.target.location)))
+                except Exception:
+                    capabilities.append(False)
+            else:
+                capabilities.append(await publisher.supports(write.target.location))
 
         blocked_pairs = {write.pair_id for index, write in enumerate(writes) if not capabilities[index]}
         outcomes: list[ApplyStepOutcome | None] = [None] * len(writes)
@@ -151,7 +203,7 @@ class PlaylistSyncWriter:
                 outcome = ApplyStepOutcome(
                     index,
                     PlaylistSyncStepState.PENDING,
-                    "replace_unavailable",
+                    "create_unavailable" if write.kind is PlaylistWriteKind.CREATE else "replace_unavailable",
                     None,
                 )
                 outcomes[index] = outcome
@@ -232,6 +284,17 @@ class PlaylistSyncWriter:
         publisher = publishers.get(device.device_id)
         if publisher is None:
             raise PlaylistPlanInvalidError(f"no publisher for playlist device {device.device_id.value!r}")
+        if write.kind is PlaylistWriteKind.CREATE:
+            return await self._create_one(
+                index,
+                write,
+                publisher,
+                devices,
+                on_start,
+                on_finish,
+            )
+        if not isinstance(write.target, FileEvidence):
+            return ApplyStepOutcome(index, PlaylistSyncStepState.FAILED, "playlist_plan_stale", None)
         if write.target.sha256 is None:
             return ApplyStepOutcome(index, PlaylistSyncStepState.FAILED, "playlist_plan_stale", None)
         request = PlaylistReplaceRequest(
@@ -319,6 +382,76 @@ class PlaylistSyncWriter:
             PlaylistSyncObservation.PUBLISHED,
         )
 
+    async def _create_one(
+        self,
+        index: int,
+        write: PlaylistWrite,
+        publisher: PlaylistReplacePublisherProtocol,
+        devices: Mapping[DeviceId, tuple[DeviceEntry, BaseDevice]],
+        on_start: StartCallback | None,
+        on_finish: FinishCallback | None,
+    ) -> ApplyStepOutcome:
+        device_entry, _device, transport = self._device(devices, write.target.location.device_id)
+        if not isinstance(write.target, MissingPlaylistTarget):
+            return ApplyStepOutcome(index, PlaylistSyncStepState.FAILED, "playlist_plan_stale", None)
+        create = getattr(publisher, "create", None)
+        if create is None:
+            return ApplyStepOutcome(index, PlaylistSyncStepState.PENDING, "create_unavailable", None)
+        if on_start is not None:
+            await on_start(index, write, None)
+        probe = await self._reads.probe_playlist_target(device_entry, transport, write.target.location)
+        if probe.state is not PlaylistTargetState.MISSING:
+            return ApplyStepOutcome(index, PlaylistSyncStepState.FAILED, "playlist_publish_failed", None)
+        content = write.output_utf8.encode("utf-8")
+        try:
+            await create(write.target.location, content)
+        except asyncio.CancelledError:
+            outcome = ApplyStepOutcome(
+                index,
+                PlaylistSyncStepState.UNCERTAIN,
+                "create_uncertain",
+                None,
+            )
+            if on_finish is not None:
+                await on_finish(index, outcome)
+            raise
+        except PlaylistPublishUncertain:
+            return ApplyStepOutcome(index, PlaylistSyncStepState.UNCERTAIN, "create_uncertain", None)
+        except PlaylistPublishRejected:
+            return ApplyStepOutcome(index, PlaylistSyncStepState.FAILED, "playlist_publish_failed", None)
+        except Exception:
+            return ApplyStepOutcome(index, PlaylistSyncStepState.FAILED, "playlist_publish_failed", None)
+        if not await self._verify_published(write, devices):
+            return ApplyStepOutcome(
+                index,
+                PlaylistSyncStepState.UNCERTAIN,
+                "playlist_postcheck_failed",
+                PlaylistSyncObservation.DIVERGENT,
+            )
+        if write.link is not None:
+            if self._link_persister is None:
+                return ApplyStepOutcome(
+                    index,
+                    PlaylistSyncStepState.UNCERTAIN,
+                    "playlist_link_unsaved",
+                    PlaylistSyncObservation.PUBLISHED,
+                )
+            try:
+                await self._link_persister(write.link)
+            except Exception:
+                return ApplyStepOutcome(
+                    index,
+                    PlaylistSyncStepState.UNCERTAIN,
+                    "playlist_link_unsaved",
+                    PlaylistSyncObservation.PUBLISHED,
+                )
+        return ApplyStepOutcome(
+            index,
+            PlaylistSyncStepState.DONE,
+            None,
+            PlaylistSyncObservation.PUBLISHED,
+        )
+
     @staticmethod
     def _device(
         devices: Mapping[DeviceId, tuple[DeviceEntry, BaseDevice]],
@@ -346,6 +479,8 @@ class PlaylistSyncWriter:
 
 __all__ = [
     "ApplyStepOutcome",
+    "LinkPersister",
+    "PlaylistCreatePublisherProtocol",
     "PlaylistReplacePublisherProtocol",
     "PlaylistSyncWriter",
     "PublisherFactory",

@@ -102,6 +102,7 @@ class TaskRunner:
                             left_entry,
                             right_entry,
                             save=execution.playlist_save,
+                            accept_unverified=execution.playlist_accept_unverified,
                             on_progress=self._progress.playlist_sync_callback(execution),
                             is_stopping=lambda: execution.finalizing,
                         )

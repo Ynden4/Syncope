@@ -21,7 +21,9 @@ from syncope.application.playlists.sync.discovery import (
     discovery_pair_id,
 )
 from syncope.application.playlists.sync.models import (
+    ISSUE_CODES,
     AudioGuard,
+    CreatedPairLink,
     DuplicateEvidence,
     DuplicateMode,
     DuplicateOccurrence,
@@ -29,12 +31,15 @@ from syncope.application.playlists.sync.models import (
     FrozenPlaylistPlan,
     InvalidPlaylistSyncPlanError,
     Issue,
+    MissingPlaylistTarget,
     PairMode,
     PlaylistPlanInvalidError,
     PlaylistPlanLimitError,
     PlaylistWrite,
+    PlaylistWriteKind,
 )
-from syncope.domain.devices.models import DeviceId
+from syncope.config.pairs import PlaylistPairConfig
+from syncope.domain.devices.models import DeviceId, DeviceRoot, RootRole
 from syncope.domain.paths.models import DeviceLocation, location_keys
 from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.sync.models import FileEvidence
@@ -79,7 +84,7 @@ _LOCATION_KEYS = {"device_id", "path"}
 _ISSUE_KEYS = {"code", "device_id", "line", "blocking"}
 _DUPLICATE_KEYS = {"device_id", "kept_position", "duplicate_position", "evidence", "removed"}
 _GUARD_KEYS = {"fact", "track_id"}
-_WRITE_KEYS = {
+_WRITE_KEYS_V1 = {
     "pair_id",
     "target",
     "output_utf8",
@@ -89,6 +94,23 @@ _WRITE_KEYS = {
     "merge_removed",
     "duplicates_removed",
 }
+_WRITE_KEYS_V2 = _WRITE_KEYS_V1 | {"kind", "link"}
+_TARGET_KINDS = {"file", "missing"}
+_MISSING_KEYS = {"kind", "location", "root"}
+_ROOT_KEYS = {"raw", "slot", "roles"}
+_LINK_KEYS = {"expected", "desired"}
+_V2_ISSUE_CODES = frozenset(
+    {
+        "playlist_create_wrong_direction",
+        "playlist_create_no_target",
+        "playlist_create_ambiguous",
+        "playlist_create_incomplete",
+        "create_unavailable",
+        "create_uncertain",
+        "playlist_link_unsaved",
+    }
+)
+_V1_ISSUE_CODES = ISSUE_CODES - _V2_ISSUE_CODES
 _REPORT_KEYS = {"complete", "proposals", "saved_count"}
 _REPORT_PROPOSAL_KEYS = {"left", "right", "pair_id", "score_bps", "matched_by", "status"}
 _REPORT_CANDIDATE_KEYS = {
@@ -189,12 +211,15 @@ def _fact(value: object, context: str, *, digest_required: bool = False) -> File
         raise PlaylistPlanInvalidError(f"{context} is not valid file evidence: {exc}") from exc
 
 
-def _issue(value: object, context: str) -> Issue:
+def _issue(value: object, context: str, allowed: frozenset[str] = ISSUE_CODES) -> Issue:
     payload = _object(value, _ISSUE_KEYS, context)
+    code = _string(payload["code"], f"{context}.code")
+    if code not in allowed:
+        _fail(f"{context}.code is not supported by this plan version")
     device = payload["device_id"]
     line = payload["line"]
     return Issue(
-        code=_string(payload["code"], f"{context}.code"),
+        code=code,
         device_id=None if device is None else DeviceId(_string(device, f"{context}.device_id")),
         line=None if line is None else _integer(line, f"{context}.line", minimum=1),
         blocking=_boolean(payload["blocking"], f"{context}.blocking"),
@@ -223,7 +248,11 @@ def _guard(value: object, context: str) -> AudioGuard:
     )
 
 
-def _pair(value: object, context: str) -> FrozenPairPlan:
+def _pair(
+    value: object,
+    context: str,
+    issue_codes: frozenset[str] = ISSUE_CODES,
+) -> FrozenPairPlan:
     payload = _object(value, _PAIR_KEYS, context)
     leader = payload["leader_device_id"]
     return FrozenPairPlan(
@@ -239,7 +268,7 @@ def _pair(value: object, context: str) -> FrozenPairPlan:
             for index, item in enumerate(_array(payload["audio_guards"], f"{context}.audio_guards"))
         ),
         issues=tuple(
-            _issue(item, f"{context}.issues[{index}]")
+            _issue(item, f"{context}.issues[{index}]", issue_codes)
             for index, item in enumerate(_array(payload["issues"], f"{context}.issues"))
         ),
         duplicates=tuple(
@@ -255,8 +284,8 @@ def _array(value: object, context: str) -> list[Any]:
     return value
 
 
-def _write(value: object, context: str) -> PlaylistWrite:
-    payload = _object(value, _WRITE_KEYS, context)
+def _write_v1(value: object, context: str) -> PlaylistWrite:
+    payload = _object(value, _WRITE_KEYS_V1, context)
     return PlaylistWrite(
         pair_id=_string(payload["pair_id"], f"{context}.pair_id"),
         target=_fact(payload["target"], f"{context}.target", digest_required=True),
@@ -267,6 +296,98 @@ def _write(value: object, context: str) -> PlaylistWrite:
         merge_removed=_integer(payload["merge_removed"], f"{context}.merge_removed"),
         duplicates_removed=_integer(payload["duplicates_removed"], f"{context}.duplicates_removed"),
     )
+
+
+def _root(value: object, context: str) -> DeviceRoot:
+    payload = _object(value, _ROOT_KEYS, context)
+    roles_raw = _array(payload["roles"], f"{context}.roles")
+    roles: list[RootRole] = []
+    for index, item in enumerate(roles_raw):
+        role = _string(item, f"{context}.roles[{index}]")
+        try:
+            roles.append(RootRole(role))
+        except ValueError:
+            _fail(f"{context}.roles[{index}] is unknown")
+    if not roles:
+        _fail(f"{context}.roles must not be empty")
+    try:
+        return DeviceRoot(
+            raw=_string(payload["raw"], f"{context}.raw"),
+            slot=_string(payload["slot"], f"{context}.slot"),
+            roles=frozenset(roles),
+        )
+    except InvalidPlaylistSyncPlanError:
+        raise
+    except Exception as exc:
+        raise PlaylistPlanInvalidError(f"{context} is not a valid device root: {exc}") from exc
+
+
+def _missing_target(value: object, context: str) -> MissingPlaylistTarget:
+    payload = _object(value, _MISSING_KEYS, context)
+    if _string(payload["kind"], f"{context}.kind") != "missing":
+        _fail(f"{context}.kind must be 'missing'")
+    try:
+        return MissingPlaylistTarget(
+            location=_location(payload["location"], f"{context}.location"),
+            root=_root(payload["root"], f"{context}.root"),
+        )
+    except InvalidPlaylistSyncPlanError as exc:
+        raise PlaylistPlanInvalidError(str(exc)) from exc
+
+
+def _pair_config(value: object, context: str) -> PlaylistPairConfig:
+    if not isinstance(value, dict):
+        _fail(f"{context} must be a JSON object")
+    try:
+        return PlaylistPairConfig.model_validate(value)
+    except Exception as exc:
+        raise PlaylistPlanInvalidError(f"{context} is not a valid playlist pair: {exc}") from exc
+
+
+def _link(value: object, context: str) -> CreatedPairLink:
+    payload = _object(value, _LINK_KEYS, context)
+    expected = None if payload["expected"] is None else _pair_config(payload["expected"], f"{context}.expected")
+    try:
+        return CreatedPairLink(expected=expected, desired=_pair_config(payload["desired"], f"{context}.desired"))
+    except InvalidPlaylistSyncPlanError as exc:
+        raise PlaylistPlanInvalidError(str(exc)) from exc
+
+
+def _write_v2(value: object, context: str) -> PlaylistWrite:
+    payload = _object(value, _WRITE_KEYS_V2, context)
+    kind_value = _string(payload["kind"], f"{context}.kind")
+    try:
+        kind = PlaylistWriteKind(kind_value)
+    except ValueError:
+        _fail(f"{context}.kind is unknown")
+    target_raw = payload["target"]
+    if kind is PlaylistWriteKind.REPLACE:
+        target: FileEvidence | MissingPlaylistTarget = _fact(
+            target_raw,
+            f"{context}.target",
+            digest_required=True,
+        )
+        if payload["link"] is not None:
+            _fail(f"{context}.link must be null for a replacement")
+        link = None
+    else:
+        target = _missing_target(target_raw, f"{context}.target")
+        link = None if payload["link"] is None else _link(payload["link"], f"{context}.link")
+    try:
+        return PlaylistWrite(
+            pair_id=_string(payload["pair_id"], f"{context}.pair_id"),
+            target=target,
+            output_utf8=_string(payload["output_utf8"], f"{context}.output_utf8"),
+            output_sha256=_string(payload["output_sha256"], f"{context}.output_sha256"),
+            entries_before=_integer(payload["entries_before"], f"{context}.entries_before"),
+            entries_after=_integer(payload["entries_after"], f"{context}.entries_after"),
+            merge_removed=_integer(payload["merge_removed"], f"{context}.merge_removed"),
+            duplicates_removed=_integer(payload["duplicates_removed"], f"{context}.duplicates_removed"),
+            kind=kind,
+            link=link,
+        )
+    except InvalidPlaylistSyncPlanError as exc:
+        raise PlaylistPlanInvalidError(str(exc)) from exc
 
 
 def _pairs(plan: FrozenPlaylistPlan) -> list[FrozenPairPlan]:
@@ -342,10 +463,40 @@ def _pair_payload(pair: FrozenPairPlan) -> dict[str, object]:
     }
 
 
-def _write_payload(write: PlaylistWrite) -> dict[str, object]:
+def _root_payload(root: DeviceRoot) -> dict[str, object]:
+    return {"raw": root.raw, "slot": root.slot, "roles": sorted(role.value for role in root.roles)}
+
+
+def _missing_payload(target: MissingPlaylistTarget) -> dict[str, object]:
     return {
+        "kind": "missing",
+        "location": _location_payload(target.location),
+        "root": _root_payload(target.root),
+    }
+
+
+def _pair_config_payload(pair: PlaylistPairConfig) -> dict[str, object]:
+    payload = pair.model_dump(mode="json", exclude={"refs"})
+    payload["refs"] = {device_id: ref.model_dump(mode="json") for device_id, ref in pair.refs.items()}
+    return payload
+
+
+def _link_payload(link: CreatedPairLink) -> dict[str, object]:
+    return {
+        "expected": None if link.expected is None else _pair_config_payload(link.expected),
+        "desired": _pair_config_payload(link.desired),
+    }
+
+
+def _write_payload(write: PlaylistWrite, schema_version: int) -> dict[str, object]:
+    target_payload = (
+        _missing_payload(write.target)
+        if isinstance(write.target, MissingPlaylistTarget)
+        else _fact_payload(write.target)
+    )
+    payload: dict[str, object] = {
         "pair_id": write.pair_id,
-        "target": _fact_payload(write.target),
+        "target": target_payload,
         "output_utf8": write.output_utf8,
         "output_sha256": write.output_sha256,
         "entries_before": write.entries_before,
@@ -353,6 +504,10 @@ def _write_payload(write: PlaylistWrite) -> dict[str, object]:
         "merge_removed": write.merge_removed,
         "duplicates_removed": write.duplicates_removed,
     }
+    if schema_version == 2:
+        payload["kind"] = write.kind.value
+        payload["link"] = None if write.link is None else _link_payload(write.link)
+    return payload
 
 
 def encode_plan(plan: FrozenPlaylistPlan) -> str:
@@ -369,7 +524,7 @@ def encode_plan(plan: FrozenPlaylistPlan) -> str:
         "requested_pair_id": plan.requested_pair_id,
         "config_fingerprint": plan.config_fingerprint,
         "pairs": [_pair_payload(pair) for pair in _pairs(plan)],
-        "writes": [_write_payload(write) for write in _writes(plan)],
+        "writes": [_write_payload(write, plan.schema_version) for write in _writes(plan)],
     }
     artifact = json.dumps(
         payload,
@@ -438,15 +593,15 @@ def decode_plan(
     writes_value = _array(payload["writes"], "plan.writes")
     schema_version = _integer(payload["schema_version"], "plan.schema_version")
     algorithm_version = _integer(payload["algorithm_version"], "plan.algorithm_version")
-    if schema_version != 1 or algorithm_version != 1:
+    if (schema_version, algorithm_version) not in ((1, 1), (2, 2)):
         _fail("plan version is unsupported")
     fingerprint = _digest(payload["config_fingerprint"], "plan.config_fingerprint")
     if fingerprint is None:
         _fail("plan.config_fingerprint is required")
     try:
         plan = FrozenPlaylistPlan(
-            schema_version=cast(Literal[1], schema_version),
-            algorithm_version=cast(Literal[1], algorithm_version),
+            schema_version=cast(Literal[1, 2], schema_version),
+            algorithm_version=cast(Literal[1, 2], algorithm_version),
             plan_id=plan_id,
             created_at=_timestamp(payload["created_at"], "plan.created_at"),
             left_device_id=DeviceId(_string(payload["left_device_id"], "plan.left_device_id")),
@@ -455,8 +610,18 @@ def decode_plan(
             if payload["requested_pair_id"] is None
             else _string(payload["requested_pair_id"], "plan.requested_pair_id"),
             config_fingerprint=fingerprint,
-            pairs=tuple(_pair(item, f"plan.pairs[{index}]") for index, item in enumerate(pairs_value)),
-            writes=tuple(_write(item, f"plan.writes[{index}]") for index, item in enumerate(writes_value)),
+            pairs=tuple(
+                _pair(
+                    item,
+                    f"plan.pairs[{index}]",
+                    _V1_ISSUE_CODES if schema_version == 1 else ISSUE_CODES,
+                )
+                for index, item in enumerate(pairs_value)
+            ),
+            writes=tuple(
+                (_write_v1 if schema_version == 1 else _write_v2)(item, f"plan.writes[{index}]")
+                for index, item in enumerate(writes_value)
+            ),
         )
     except InvalidPlaylistSyncPlanError as exc:
         raise PlaylistPlanInvalidError(f"plan model is invalid: {exc}") from exc

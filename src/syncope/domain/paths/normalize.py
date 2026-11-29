@@ -83,9 +83,9 @@ def to_locations(canonical: CanonicalPath, device: Device) -> tuple[DeviceLocati
 
 
 def to_target(canonical: CanonicalPath, device: Device) -> DeviceLocation | None:
-    """Location under the device's main (target) root; `None` when the slots differ."""
+    """Location under the device's main (target) root; `None` when there is no matching target."""
     root = device.target_root
-    if root.slot != canonical.slot:
+    if root is None or root.slot != canonical.slot:
         return None
     return _join(canonical, device, root)
 

@@ -13,17 +13,24 @@ import pytest
 
 import factories.playlist_sync as harness
 from factories.devices import make_root, make_windows_device
+from factories.paths import make_location
 from factories.playlist_plans import CREATED, fact, make_pair, make_plan, make_write
 from syncope.application.playlists.sync.models import (
     AudioGuard,
+    CreatedPairLink,
+    FrozenPairPlan,
+    MissingPlaylistTarget,
     PlaylistPlanStaleError,
     PlaylistPublishRejected,
     PlaylistReplaceRequest,
     PlaylistSyncObservation,
     PlaylistSyncStepState,
+    PlaylistWrite,
+    PlaylistWriteKind,
 )
-from syncope.application.playlists.sync.reads import PlaylistSyncReads
+from syncope.application.playlists.sync.reads import PlaylistSyncReads, PlaylistTargetProbe, PlaylistTargetState
 from syncope.application.playlists.sync.writer import PlaylistSyncWriter
+from syncope.config.pairs import PlaylistPairsConfig
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
@@ -42,6 +49,7 @@ class FakePublisher:
         reads: FakeReads | None = None,
         unsupported_paths: set[str] | None = None,
         cancel: bool = False,
+        create_supported: bool = True,
     ) -> None:
         self.supported = supported
         self.data = data
@@ -49,7 +57,9 @@ class FakePublisher:
         self.reads = reads
         self.unsupported_paths = unsupported_paths or set()
         self.cancel = cancel
+        self.create_supported = create_supported
         self.requests: list[PlaylistReplaceRequest] = []
+        self.created: list[tuple[DeviceLocation, bytes]] = []
 
     async def supports(self, location: DeviceLocation) -> bool:
         return self.supported and location.raw_path not in self.unsupported_paths
@@ -66,6 +76,16 @@ class FakePublisher:
         if self.reads is not None:
             self.reads.current = self.data
             self.reads.files[request.location.raw_path] = self.data
+
+    async def supports_create(self, location: DeviceLocation) -> bool:
+        return self.create_supported and location.raw_path not in self.unsupported_paths
+
+    async def create(self, target: DeviceLocation, content: bytes) -> None:
+        self.created.append((target, content))
+        self.data = content
+        if self.reads is not None:
+            self.reads.current = content
+            self.reads.files[target.raw_path] = content
 
 
 class FakeReads:
@@ -98,6 +118,20 @@ class FakeReads:
             modified_at=CREATED,
             sha256=None,
         )
+
+    async def probe_playlist_target(self, entry, transport, location) -> PlaylistTargetProbe:
+        del entry, transport
+        if location.raw_path in self.files:
+            return PlaylistTargetProbe(
+                state=PlaylistTargetState.OCCUPIED,
+                fact=FileEvidence(
+                    location=location,
+                    size=len(self.files[location.raw_path]),
+                    modified_at=CREATED,
+                    sha256=None,
+                ),
+            )
+        return PlaylistTargetProbe(state=PlaylistTargetState.MISSING)
 
 
 def plan_with_write(output: str = "#EXTM3U\nC:\\Music\\A.flac\n"):
@@ -329,3 +363,76 @@ def test_local_publisher_replaces_atomically_and_rejects_stale_bytes(tmp_path: P
     with pytest.raises(PlaylistPublishRejected):
         asyncio.run(publisher.replace(stale))
     assert target.read_bytes() == output
+
+
+def test_writer_persists_created_link_after_verified_publication() -> None:
+    source = fact("pc", r"C:\Music\Lists\Mix.m3u8")
+    target = make_location("phone", "/storage/emulated/0/Music/Lists/Mix.m3u8")
+    root = make_root("/storage/emulated/0/Music")
+    output = "#EXTM3U\n/storage/emulated/0/Music/A.flac\n"
+    desired = PlaylistPairsConfig.model_validate(
+        {
+            "schema_version": 1,
+            "pairs": [
+                {
+                    "id": "pair-1",
+                    "name": "Mix",
+                    "source": "auto",
+                    "confidence": None,
+                    "matched_by": "created",
+                    "master": None,
+                    "enabled": True,
+                    "refs": {
+                        "pc": {"path": source.location.raw_path, "name": "Mix"},
+                        "phone": {"path": target.raw_path, "name": "Mix"},
+                    },
+                }
+            ],
+        }
+    ).pairs[0]
+    pair = FrozenPairPlan(
+        pair_id="pair-1",
+        mode="master",
+        leader_device_id=DeviceId("pc"),
+        left=source,
+        right=None,
+        left_duplicates="off",
+        right_duplicates="off",
+    )
+    write = PlaylistWrite(
+        pair_id="pair-1",
+        target=MissingPlaylistTarget(location=target, root=root),
+        output_utf8=output,
+        output_sha256=hashlib.sha256(output.encode("utf-8")).hexdigest(),
+        entries_before=0,
+        entries_after=1,
+        merge_removed=0,
+        duplicates_removed=0,
+        kind=PlaylistWriteKind.CREATE,
+        link=CreatedPairLink(expected=None, desired=desired),
+    )
+    plan = make_plan(pairs=(pair,), writes=(write,))
+    reads = FakeReads()
+    publisher = FakePublisher(data=None, reads=reads)
+    persisted: list[CreatedPairLink] = []
+    writer = PlaylistSyncWriter(
+        reads,
+        lambda _device, _transport: publisher,
+        link_persister=lambda link: _record_link(persisted, link),
+    )
+    started: list[bytes | None] = []
+
+    async def on_start(index, write, original):
+        del index, write
+        started.append(original)
+
+    outcomes = asyncio.run(writer.apply(plan, devices(), on_start=on_start))
+    assert [outcome.state for outcome in outcomes] == [PlaylistSyncStepState.DONE]
+    assert started == [None]
+    assert publisher.created == [(target, output.encode("utf-8"))]
+    assert [link.desired.id for link in persisted] == ["pair-1"]
+    assert reads.files[target.raw_path] == output.encode("utf-8")
+
+
+async def _record_link(target: list[CreatedPairLink], link: CreatedPairLink) -> None:
+    target.append(link)

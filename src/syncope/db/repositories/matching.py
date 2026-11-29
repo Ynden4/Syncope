@@ -67,10 +67,8 @@ class SqlMatchingReadRepository:
 
     @staticmethod
     def _in_scope(scope: MatchingSideScope, raw_path: str) -> bool:
-        if not scope.roots:
-            return True
         try:
-            return scope_contains(scope.kind, raw_path, scope.roots, scope.excluded)
+            return scope_contains(scope.kind, raw_path, scope.roots, scope.excluded, scope.denied)
         except DomainError as exc:
             raise DatabaseMappingError(f"invalid stored location {raw_path!r}: {exc}") from exc
 

@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from syncope.config.errors import ConfigValidationError
+from syncope.config.errors import ConfigConflictError, ConfigValidationError
 from syncope.config.pairs import PlaylistPairConfig, PlaylistPairSource
 from syncope.config.pairs_store import PlaylistPairStore
 from unit.config.helpers import write_text
@@ -34,6 +34,28 @@ def detected(
             "matched_by": "name",
             "master": None,
             "refs": refs,
+        }
+    )
+
+
+def created_pair(
+    pair_id: str = "created-1",
+    pc_path: str = "C:\\Music\\Playlists\\Created.m3u8",
+    phone_path: str = "/storage/emulated/0/Music/Playlists/Created.m3u8",
+) -> PlaylistPairConfig:
+    return PlaylistPairConfig.model_validate(
+        {
+            "id": pair_id,
+            "name": "Created",
+            "source": "auto",
+            "confidence": None,
+            "matched_by": "created",
+            "master": None,
+            "enabled": True,
+            "refs": {
+                "pc": {"path": pc_path, "name": "Created"},
+                "phone": {"path": phone_path, "name": "Created"},
+            },
         }
     )
 
@@ -97,6 +119,30 @@ async def test_merge_auto_creates_the_file_with_null_master(tmp_path: Path) -> N
     assert len(merged.pairs) == 1
     assert merged.pairs[0].master is None
     assert merged.pairs[0].source is PlaylistPairSource.AUTO
+
+
+async def test_merge_auto_keeps_created_pairs_when_detection_is_complete(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+    pair = created_pair()
+    await store.persist_created_ref(None, pair)
+
+    merged = await store.merge_auto([], complete=True)
+
+    assert [item.id for item in merged.pairs] == ["created-1"]
+
+
+async def test_persist_created_ref_is_idempotent_and_cas_checked(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+    pair = created_pair()
+    first = await store.persist_created_ref(None, pair)
+    second = await store.persist_created_ref(None, pair)
+    assert first.pairs == second.pairs == (pair,)
+
+    changed = pair.model_copy(update={"name": "Other"})
+    with pytest.raises(ConfigConflictError):
+        await store.persist_created_ref(None, changed)
 
 
 async def test_manual_pairs_are_preserved_and_win_intersections(tmp_path: Path) -> None:

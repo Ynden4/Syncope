@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
 
+from factories.paths import make_location
 from factories.playlist_plans import CREATED, fact, make_pair, make_plan, make_write
 from syncope.application.dto.tasks import TaskId
 from syncope.application.playlists.sync.discovery import (
@@ -22,13 +23,17 @@ from syncope.application.playlists.sync.discovery import (
 from syncope.application.playlists.sync.models import (
     AudioGuard,
     DuplicateOccurrence,
+    FrozenPairPlan,
     Issue,
+    MissingPlaylistTarget,
     PlaylistPlanInvalidError,
     PlaylistSyncObservation,
     PlaylistSyncStepState,
+    PlaylistWrite,
+    PlaylistWriteKind,
 )
 from syncope.db.database import Database
-from syncope.domain.devices.models import DeviceId
+from syncope.domain.devices.models import DeviceId, DeviceRoot
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.tracks.models import TrackId
@@ -43,6 +48,36 @@ def _plan():
         issues=(Issue("duplicate_check_partial", DeviceId("pc"), None, False),),
     )
     write = make_write(pair_id="pair-1", target=pair.left, output="#EXTM3U\nC:\\Music\\A.flac\n")
+    return make_plan(pairs=(pair,), writes=(write,))
+
+
+def _create_plan():
+    source = fact("pc", r"C:\Music\Playlists\Mix.m3u8")
+    target = make_location("phone", "/storage/emulated/0/Music/Playlists/Mix.m3u8")
+    output = "#EXTM3U\n/storage/emulated/0/Music/A.flac\n"
+    pair = FrozenPairPlan(
+        pair_id="created-1",
+        mode="master",
+        leader_device_id=DeviceId("pc"),
+        left=source,
+        right=None,
+        left_duplicates="off",
+        right_duplicates="off",
+    )
+    write = PlaylistWrite(
+        pair_id="created-1",
+        target=MissingPlaylistTarget(
+            location=target,
+            root=DeviceRoot(raw="/storage/emulated/0/Music", slot="music"),
+        ),
+        output_utf8=output,
+        output_sha256=hashlib.sha256(output.encode("utf-8")).hexdigest(),
+        entries_before=0,
+        entries_after=1,
+        merge_removed=0,
+        duplicates_removed=0,
+        kind=PlaylistWriteKind.CREATE,
+    )
     return make_plan(pairs=(pair,), writes=(write,))
 
 
@@ -184,6 +219,23 @@ async def test_backup_is_persisted_only_with_running_and_validated(database: Dat
         assert steps[0].state is PlaylistSyncStepState.DONE
 
 
+async def test_empty_original_playlist_is_a_valid_backup(database: Database) -> None:
+    plan = _plan()
+    await _task(database, "plan-task", kind="playlist_sync_plan")
+    async with database.unit_of_work() as uow:
+        await uow.playlist_sync.save(TaskId("plan-task"), plan)
+        await uow.commit()
+    original = b""
+    digest = hashlib.sha256(original).hexdigest()
+    async with database.unit_of_work() as uow:
+        await uow.playlist_sync.start(plan.plan_id, 0, original, digest)
+        assert await uow.playlist_sync.get_backup(plan.plan_id, 0) == original
+        await uow.commit()
+    async with database.unit_of_work() as uow:
+        steps = await uow.playlist_sync.list_steps(plan.plan_id)
+        assert steps[0].backup_sha256 == digest
+
+
 async def test_backup_digest_corruption_is_rejected(database: Database) -> None:
     plan = _plan()
     await _task(database, "plan-task", kind="playlist_sync_plan")
@@ -321,3 +373,55 @@ async def test_durable_restart_reads_the_same_plan(tmp_path: Path) -> None:
             assert stored is not None and stored.plan == plan
     finally:
         await second.close()
+
+
+async def test_create_start_has_no_backup(database: Database) -> None:
+    plan = _create_plan()
+    await _task(database, "plan-task", kind="playlist_sync_plan")
+    async with database.unit_of_work() as uow:
+        await uow.playlist_sync.save(TaskId("plan-task"), plan)
+        await uow.commit()
+    async with database.unit_of_work() as uow:
+        await uow.playlist_sync.start(plan.plan_id, 0, None, None)
+        assert await uow.playlist_sync.get_backup(plan.plan_id, 0) is None
+        await uow.commit()
+    async with database.unit_of_work() as uow:
+        steps = await uow.playlist_sync.list_steps(plan.plan_id)
+        assert steps[0].state is PlaylistSyncStepState.RUNNING
+        assert steps[0].backup_sha256 is None
+        await uow.playlist_sync.finish(plan.plan_id, 0, PlaylistSyncStepState.DONE, None)
+        await uow.commit()
+    async with database.unit_of_work() as uow:
+        assert (await uow.playlist_sync.list_steps(plan.plan_id))[0].state is PlaylistSyncStepState.DONE
+
+
+async def test_replace_start_rejects_null_backup(database: Database) -> None:
+    plan = _plan()
+    await _task(database, "plan-task", kind="playlist_sync_plan")
+    async with database.unit_of_work() as uow:
+        await uow.playlist_sync.save(TaskId("plan-task"), plan)
+        await uow.commit()
+    async with database.unit_of_work() as uow:
+        with pytest.raises(PlaylistPlanInvalidError):
+            await uow.playlist_sync.start(plan.plan_id, 0, None, None)
+
+
+async def test_running_create_is_recovered_as_uncertain(database: Database) -> None:
+    plan = _create_plan()
+    await _task(database, "plan-task", kind="playlist_sync_plan")
+    await _task(database, "apply-task", kind="playlist_sync_apply")
+    async with database.unit_of_work() as uow:
+        await uow.playlist_sync.save(TaskId("plan-task"), plan)
+        await uow.commit()
+    async with database.unit_of_work() as uow:
+        assert await uow.playlist_sync.claim(plan.plan_id, TaskId("apply-task"), 1) is True
+        await uow.playlist_sync.start(plan.plan_id, 0, None, None)
+        await uow.commit()
+    async with database.unit_of_work() as uow:
+        await uow.playlist_sync.recover_apply(TaskId("apply-task"), "playlist_executor_lost")
+        await uow.commit()
+    async with database.unit_of_work() as uow:
+        steps = await uow.playlist_sync.list_steps(plan.plan_id)
+        assert steps[0].state is PlaylistSyncStepState.UNCERTAIN
+        assert steps[0].code == "playlist_executor_lost"
+        assert steps[0].backup_sha256 is None

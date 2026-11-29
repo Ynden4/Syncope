@@ -1,15 +1,24 @@
 # Syncope directory_pairs.yaml - schema version 1.
 # Maps library roots between devices by device id. One side may be omitted.
+# Roles are tracks | playlists; an omitted roles entry means both.
+# The deepest matching root decides the role of a file.
 
 schema_version: 1
 
 targets:
-  pc: 'C:\Music'                          # must be one of the pc roots
-  phone: /storage/emulated/0/Music         # must be one of the phone roots
+  pc: 'C:\Music'                          # track target, must have the tracks role
+  phone: /storage/emulated/0/Music         # track target, must have the tracks role
+
+playlist_targets:
+  pc: 'C:\Music\Playlists'                # playlist folder used for missing-pair creation
+  phone: /storage/emulated/0/Music/Playlists
 
 pairs:
   - id: music
     slot: music
+    roles:
+      pc: [tracks, playlists]               # a shared root is valid
+      phone: [tracks]
     paths:
       pc: 'C:\Music'
       phone: /storage/emulated/0/Music
@@ -21,6 +30,9 @@ pairs:
 
   - id: playlists
     slot: playlists
+    roles:
+      pc: [playlists]
+      phone: [playlists]
     paths:
       pc: 'C:\Music\Playlists'
       phone: /storage/emulated/0/Music/Playlists

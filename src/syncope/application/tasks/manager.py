@@ -259,6 +259,7 @@ class TaskManager:
         right: DeviceId,
         *,
         save: bool,
+        accept_unverified: bool = False,
         on_progress: PlaylistSyncPresenter | None = None,
     ) -> TaskRecord:
         """Submit one durable automatic playlist discovery run."""
@@ -266,6 +267,7 @@ class TaskManager:
             left,
             right,
             save=save,
+            accept_unverified=accept_unverified,
             on_progress=on_progress,
         )
 

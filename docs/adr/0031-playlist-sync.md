@@ -1,6 +1,6 @@
 # ADR-0031: Playlist synchronization slice
 
-**Status:** Accepted (2026-11-27)
+**Status:** Accepted (2026-11-29)
 
 ## Context
 
@@ -33,11 +33,38 @@ mutate audio. Existing `sync` handles file-tree publication only.
    the original bytes as a step backup before dispatch, performs one conditional
    same-directory atomic replacement, re-reads and verifies the output, and
    stops on the first failure. Windows uses `ReplaceIfExists` with no fallback.
-   Android reports `replace_unavailable` rather than copying or deleting.
+   Android prefers `mv --no-copy -fT`; Toybox `mv -fT` is accepted only when an
+   owned-scratch probe proves the source inode/dev survives at the destination,
+   so a copy fallback is rejected. Otherwise Android reports
+   `replace_unavailable` rather than copying or deleting.
 7. **Automatic discovery is explicit.** Name/content scoring is pure; `--save`
-   appends only eligible mutual-top proposals with a 500-bps margin. Existing
-   manual/auto/disabled rows reserve their physical sides, including Android
-   aliases. Dry runs never write YAML or a device.
+   appends eligible mutual-top proposals with a 500-bps margin, and
+   `--accept-unverified` explicitly confirms otherwise unverified name matches.
+   Existing manual/auto/disabled rows reserve their physical sides, including
+   Android aliases. Dry runs never write YAML or a device.
+8. **Root roles bound every traversal.** Each configured root has `tracks`
+   and/or `playlists`; the deepest matching root decides the role. Playlist
+   matching, catalog ingestion, translated refs and sync scope use only the
+   allowed track area. An explicitly empty allow set matches nothing, and a
+   playlist-only root nested inside a track root is denied unless a deeper
+   tracks root re-allows it. Cache fingerprints include roles, track target and
+   playlist target.
+9. **Plans are versioned.** Schema/algorithm v2 adds `kind` (`replace` or
+   `create`), an absent-target variant, and a created-pair link snapshot.
+   Replace writes still require the original digest; create writes start with
+   `entries_before: 0` and carry the proof of the single existing source copy.
+   V1 artifacts remain inspectable/exportable but apply rejects them as stale.
+10. **Creation is proven and linked last.** With `playlists.create_missing`,
+    an absent follower is recreated from a leader/peer copy; an unpaired
+    playlist is synthesized only when the live listing matches the catalog and
+    every discovery proposal is empty. Unresolvable entries block the whole
+    create. Windows stages in the final directory and uses a no-replace rename;
+    Android uses an owned probe plus same-filesystem hard-link publication
+    (never `mv -n` or a copy), or reports `create_unavailable`. The durable step
+    starts before mkdir/dispatch, carries no backup for create, and the pair
+    link is compare-and-swap persisted only after verified publication. A lost
+    link is `playlist_link_unsaved` with `published` observation plus exact
+    desired paths; recovery is rescan-only, never an automatic replay.
 
 ## Consequences
 

@@ -47,6 +47,32 @@ def make_publisher(tmp_path: Path) -> WindowsPlaylistPublisher:
     return WindowsPlaylistPublisher(make_windows_device(roots=(make_root(str(tmp_path), "music"),)))
 
 
+def test_create_publishes_absent_playlist_after_guarded_mkdir(tmp_path: Path) -> None:
+    playlist = tmp_path / "Nested" / "Lists" / "Mix.m3u8"
+    publisher = make_publisher(tmp_path)
+    target = DeviceLocation(DeviceId("pc"), str(playlist))
+    content = b"#EXTM3U\nC:\\Music\\A.flac\n"
+
+    assert asyncio.run(publisher.supports_create(target))
+    asyncio.run(publisher.create(target, content))
+
+    assert playlist.read_bytes() == content
+    assert not any(path.name.startswith(".syncope-playlist-") for path in playlist.parent.iterdir())
+
+
+def test_create_never_replaces_an_occupied_target(tmp_path: Path) -> None:
+    playlist = tmp_path / "Lists" / "Mix.m3u8"
+    playlist.parent.mkdir()
+    playlist.write_bytes(b"foreign")
+    publisher = make_publisher(tmp_path)
+    target = DeviceLocation(DeviceId("pc"), str(playlist))
+
+    with pytest.raises(PlaylistPublishRejected):
+        asyncio.run(publisher.create(target, b"#EXTM3U\n"))
+    assert playlist.read_bytes() == b"foreign"
+    assert not any(path.name.startswith(".syncope-playlist-") for path in playlist.parent.iterdir())
+
+
 def test_checked_replace_keeps_original_until_one_verified_swap(tmp_path: Path) -> None:
     playlist = tmp_path / "Playlists" / "Mix.m3u8"
     playlist.parent.mkdir()
@@ -157,3 +183,19 @@ def test_junction_target_is_not_supported(tmp_path: Path) -> None:
         assert pending.read_bytes() == b"#EXTM3U\n"
     finally:
         junction.rmdir()
+
+
+def test_create_blocks_a_symlinked_parent(tmp_path: Path) -> None:
+    real = tmp_path / "Real"
+    real.mkdir()
+    link = tmp_path / "Linked"
+    try:
+        os.symlink(real, link, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink creation is unavailable")
+    publisher = make_publisher(tmp_path)
+    target = DeviceLocation(DeviceId("pc"), str(link / "Mix.m3u8"))
+
+    with pytest.raises(PlaylistPublishRejected):
+        asyncio.run(publisher.create(target, b"#EXTM3U\n"))
+    assert not (real / "Mix.m3u8").exists()

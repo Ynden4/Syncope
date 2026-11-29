@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -15,15 +16,19 @@ from factories.playlist_plans import CREATED, make_pair, make_plan, make_write
 from syncope.application.dto.tasks import TaskId
 from syncope.application.playlists.sync.executor import PlaylistSyncExecutor
 from syncope.application.playlists.sync.models import (
+    MissingPlaylistTarget,
     PlaylistPlanInvalidError,
     PlaylistPlanLimitError,
+    PlaylistPlanStaleError,
     PlaylistSyncObservation,
     PlaylistSyncStepState,
+    PlaylistWrite,
+    PlaylistWriteKind,
     StoredPlaylistSyncPlan,
 )
 from syncope.application.playlists.sync.reads import PlaylistSyncReads
 from syncope.application.playlists.sync.writer import ApplyStepOutcome
-from syncope.domain.devices.models import DeviceId
+from syncope.domain.devices.models import DeviceId, DeviceRoot
 from syncope.domain.sync.models import FileEvidence
 
 
@@ -31,7 +36,7 @@ class FakeRepo:
     def __init__(self, plan) -> None:
         self.plan = plan
         self.claimed = 0
-        self.started: list[tuple[int, bytes, str]] = []
+        self.started: list[tuple[int, bytes | None, str | None]] = []
         self.finished: list[tuple[int, PlaylistSyncStepState, str | None]] = []
         self.observed: list[tuple[int, PlaylistSyncObservation]] = []
         self.backups: dict[int, bytes] = {}
@@ -43,9 +48,10 @@ class FakeRepo:
         self.claimed += 1
         return self.claimed == 1
 
-    async def start(self, plan_id: str, index: int, original: bytes, digest: str) -> None:
+    async def start(self, plan_id: str, index: int, original: bytes | None, digest: str | None) -> None:
         self.started.append((index, original, digest))
-        self.backups[index] = original
+        if original is not None:
+            self.backups[index] = original
 
     async def finish(self, plan_id: str, index: int, state: PlaylistSyncStepState, code: str | None) -> None:
         self.finished.append((index, state, code))
@@ -80,7 +86,7 @@ class FakeWriter:
         self.calls += 1
         outcomes = []
         for index, write in enumerate(plan.writes):
-            original = b"audio"
+            original = None if write.kind is PlaylistWriteKind.CREATE else b"audio"
             if on_start is not None:
                 await on_start(index, write, original)
             outcome = ApplyStepOutcome(index, PlaylistSyncStepState.DONE, None, PlaylistSyncObservation.PUBLISHED)
@@ -93,6 +99,27 @@ class FakeWriter:
 def plan_with_write():
     pair = make_pair(mode="master", leader_device_id=DeviceId("pc"))
     write = make_write(pair_id="pair-1", target=pair.left, output="#EXTM3U\nC:\\Music\\A.flac\n")
+    return make_plan(pairs=(pair,), writes=(write,))
+
+
+def create_plan():
+    pair = replace(make_pair(mode="master", leader_device_id=DeviceId("pc")), right=None)
+    target = make_location("phone", "/storage/emulated/0/Music/Playlists/Mix.m3u8")
+    output = "#EXTM3U\n/storage/emulated/0/Music/A.flac\n"
+    write = PlaylistWrite(
+        pair_id="pair-1",
+        target=MissingPlaylistTarget(
+            location=target,
+            root=DeviceRoot(raw="/storage/emulated/0/Music", slot="music"),
+        ),
+        output_utf8=output,
+        output_sha256=hashlib.sha256(output.encode("utf-8")).hexdigest(),
+        entries_before=0,
+        entries_after=1,
+        merge_removed=0,
+        duplicates_removed=0,
+        kind=PlaylistWriteKind.CREATE,
+    )
     return make_plan(pairs=(pair,), writes=(write,))
 
 
@@ -158,3 +185,36 @@ def test_inspect_observes_without_publishing_and_exports_exclusive_backup(
     assert (tmp_path / f"{plan.plan_id}-0.m3u8").read_bytes() == b"audio"
     with pytest.raises(PlaylistPlanInvalidError):
         asyncio.run(executor.inspect(plan.plan_id, devices(), backup_dir=tmp_path))
+
+
+def test_apply_create_starts_without_backup() -> None:
+    plan = create_plan()
+    repo = FakeRepo(plan)
+    executor = PlaylistSyncExecutor(lambda: FakeUoW(repo), cast(PlaylistSyncReads, FakeReads()), FakeWriter())
+
+    report = asyncio.run(executor.apply(plan.plan_id, TaskId("apply-task"), devices()))
+
+    assert report.complete is True
+    assert repo.started == [(0, None, None)]
+    assert repo.backups == {}
+    assert repo.finished == [(0, PlaylistSyncStepState.DONE, None)]
+
+
+def test_inspect_create_reports_link_not_required_and_no_backup() -> None:
+    plan = create_plan()
+    repo = FakeRepo(plan)
+    executor = PlaylistSyncExecutor(lambda: FakeUoW(repo), cast(PlaylistSyncReads, FakeReads()), FakeWriter())
+
+    report = asyncio.run(executor.inspect(plan.plan_id, devices()))
+
+    assert report.observations[0].backup_available is False
+    assert report.observations[0].link_state == "not_required"
+
+
+def test_apply_rejects_schema_v1_plan() -> None:
+    plan = replace(plan_with_write(), schema_version=1, algorithm_version=1)
+    repo = FakeRepo(plan)
+    executor = PlaylistSyncExecutor(lambda: FakeUoW(repo), cast(PlaylistSyncReads, FakeReads()), FakeWriter())
+
+    with pytest.raises(PlaylistPlanStaleError):
+        asyncio.run(executor.apply(plan.plan_id, TaskId("apply-task"), devices()))

@@ -96,6 +96,7 @@ class TaskExecution:
     playlist_plan_id: str | None = None
     playlist_plan: FrozenPlaylistPlan | None = None
     playlist_save: bool = False
+    playlist_accept_unverified: bool = False
     write_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     journal_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     presenter_wakeup: asyncio.Event = field(default_factory=asyncio.Event)

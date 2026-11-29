@@ -138,20 +138,25 @@ class YamlConfigStore[T: BaseModel]:
             raise ConfigConflictError(f"{self._path}: the configuration file changed on disk; reload and retry")
         return document
 
+    async def _update_section_locked(self, section: Sequence[str], value: Any) -> T:
+        """Replace one branch while the caller holds `_lock`; no notification."""
+        if self._current is None:
+            raise ConfigError(f"{self._path}: load() must be called before update_section()")
+        document = await asyncio.to_thread(self._read_for_update)
+        replace_section(document, section, value)
+        text = dump_document(document)
+        parsed = parse_document(text, str(self._path))
+        updated = validate_model(parsed, self._model, str(self._path))
+        await asyncio.to_thread(atomic_write, self._path, text)
+        self._current = updated
+        self._hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        self._version += 1
+        return updated
+
     async def update_section(self, section: Sequence[str], value: Any) -> T:
         """Atomically replace one branch, validate the result and publish it."""
         async with self._lock:
-            if self._current is None:
-                raise ConfigError(f"{self._path}: load() must be called before update_section()")
-            document = await asyncio.to_thread(self._read_for_update)
-            replace_section(document, section, value)
-            text = dump_document(document)
-            parsed = parse_document(text, str(self._path))
-            updated = validate_model(parsed, self._model, str(self._path))
-            await asyncio.to_thread(atomic_write, self._path, text)
-            self._current = updated
-            self._hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            self._version += 1
+            updated = await self._update_section_locked(section, value)
             subscribers = list(self._subscribers)
         await self._notify(subscribers, updated)
         return updated

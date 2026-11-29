@@ -79,6 +79,64 @@ def playlist_pairs() -> dict[str, Any]:
     return deepcopy(PLAYLIST_PAIRS)
 
 
+def test_root_roles_default_to_both_and_may_be_narrowed() -> None:
+    data = directory_pairs()
+    data["pairs"][0]["roles"] = {"pc": ["tracks"], "phone": ["tracks"]}
+    data["pairs"][1]["roles"] = {"pc": ["playlists"], "phone": ["playlists"]}
+    config = DirectoryPairsConfig.model_validate(data)
+
+    assert config.pairs[0].roles_for("pc") == ("tracks",)
+    assert config.pairs[1].roles_for("phone") == ("playlists",)
+    assert config.pairs[0].roles_for("missing") == ("tracks", "playlists")
+
+
+def test_root_roles_reject_empty_duplicate_unknown_and_unknown_device_keys() -> None:
+    for roles in (
+        {"pc": []},
+        {"pc": ["tracks", "tracks"]},
+        {"pc": ["audio"]},
+        {"unknown": ["tracks"]},
+    ):
+        data = directory_pairs()
+        data["pairs"][0]["roles"] = roles
+        with pytest.raises(ValidationError):
+            DirectoryPairsConfig.model_validate(data)
+
+
+def test_playlist_target_requires_a_playlists_role_root() -> None:
+    data = directory_pairs()
+    data["targets"] = {"pc": "C:\\Music", "phone": "/storage/emulated/0/Music"}
+    data["playlist_targets"] = {"pc": "C:\\Music", "phone": "/storage/emulated/0/Music"}
+    data["pairs"][0]["roles"] = {"pc": ["tracks"], "phone": ["tracks"]}
+    data["pairs"][1]["roles"] = {"pc": ["playlists"], "phone": ["playlists"]}
+    with pytest.raises(ValidationError):
+        DirectoryPairsConfig.model_validate(data)
+
+    data["playlist_targets"] = {"pc": "C:\\Music\\Playlists", "phone": "/storage/emulated/0/Music/Playlists"}
+    config = DirectoryPairsConfig.model_validate(data)
+    assert config.playlist_targets.root["phone"] == "/storage/emulated/0/Music/Playlists"
+
+
+def test_tracks_target_requires_a_tracks_role_root() -> None:
+    data = directory_pairs()
+    data["pairs"][0]["roles"] = {"pc": ["playlists"], "phone": ["playlists"]}
+    data["pairs"][1]["roles"] = {"pc": ["tracks"], "phone": ["tracks"]}
+    with pytest.raises(ValidationError):
+        DirectoryPairsConfig.model_validate(data)
+
+
+def test_created_auto_pair_requires_null_confidence() -> None:
+    data = playlist_pairs()
+    data["pairs"][0]["matched_by"] = "created"
+    data["pairs"][0]["confidence"] = None
+    config = PlaylistPairsConfig.model_validate(data)
+    assert config.pairs[0].matched_by.value == "created"
+
+    data["pairs"][0]["confidence"] = 0.9
+    with pytest.raises(ValidationError):
+        PlaylistPairsConfig.model_validate(data)
+
+
 def test_directory_pairs_example_is_valid() -> None:
     config = DirectoryPairsConfig.model_validate(directory_pairs())
     assert [pair.id for pair in config.pairs] == ["music", "playlists"]
@@ -258,6 +316,10 @@ def test_master_must_be_one_of_the_referenced_devices() -> None:
     data["pairs"][0]["master"] = "phone"
     config = PlaylistPairsConfig.model_validate(data)
     assert config.pairs[0].master == "phone"
+
+    data["pairs"][0]["master"] = "bidirectional"
+    config = PlaylistPairsConfig.model_validate(data)
+    assert config.pairs[0].master == "bidirectional"
 
 
 def test_playlist_paths_must_be_absolute() -> None:

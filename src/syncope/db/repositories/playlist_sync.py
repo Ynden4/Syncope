@@ -31,6 +31,7 @@ from syncope.application.playlists.sync.models import (
     PlaylistSyncStepRecord,
     PlaylistSyncStepState,
     PlaylistWrite,
+    PlaylistWriteKind,
     StoredPlaylistSyncPlan,
 )
 from syncope.db.models.playlist_sync import (
@@ -259,23 +260,34 @@ class SqlPlaylistSyncRepository:
         await self._session.flush()
         return True
 
-    async def start(self, plan_id: str, index: int, original: bytes, digest: str) -> None:
-        """CAS pending->running while persisting the exact original backup."""
-        if not isinstance(original, bytes) or not original:
-            raise PlaylistPlanInvalidError("playlist backup must be non-empty bytes")
-        if len(original) > MAX_BACKUP_BYTES:
-            raise PlaylistPlanLimitError("playlist backup exceeds the per-action limit")
-        if _digest(original) != digest or not isinstance(digest, str) or len(digest) != 64:
-            raise PlaylistPlanInvalidError("playlist backup digest does not match its bytes")
-        used = (
-            await self._session.execute(
-                select(func.coalesce(func.sum(func.length(PlaylistSyncStepRow.backup)), 0)).where(
-                    PlaylistSyncStepRow.plan_id == plan_id
+    async def start(
+        self,
+        plan_id: str,
+        index: int,
+        original: bytes | None,
+        digest: str | None,
+    ) -> None:
+        """CAS pending->running; create and replace have distinct backup contracts."""
+        write = await self._write_for(plan_id, index)
+        if write.kind is PlaylistWriteKind.CREATE:
+            if original is not None or digest is not None:
+                raise PlaylistPlanInvalidError("a create step must not have an original backup")
+        else:
+            if not isinstance(original, bytes):
+                raise PlaylistPlanInvalidError("playlist backup must be bytes")
+            if len(original) > MAX_BACKUP_BYTES:
+                raise PlaylistPlanLimitError("playlist backup exceeds the per-action limit")
+            if not isinstance(digest, str) or len(digest) != 64 or _digest(original) != digest:
+                raise PlaylistPlanInvalidError("playlist backup digest does not match its bytes")
+            used = (
+                await self._session.execute(
+                    select(func.coalesce(func.sum(func.length(PlaylistSyncStepRow.backup)), 0)).where(
+                        PlaylistSyncStepRow.plan_id == plan_id
+                    )
                 )
-            )
-        ).scalar_one()
-        if int(used) + len(original) > MAX_PLAN_BACKUP_BYTES:
-            raise PlaylistPlanLimitError("playlist backups exceed the per-plan limit")
+            ).scalar_one()
+            if int(used) + len(original) > MAX_PLAN_BACKUP_BYTES:
+                raise PlaylistPlanLimitError("playlist backups exceed the per-plan limit")
         result = await self._session.execute(
             update(PlaylistSyncStepRow)
             .where(
@@ -294,6 +306,16 @@ class SqlPlaylistSyncRepository:
         if result.scalar_one_or_none() is None:
             raise PlaylistPlanStaleError(f"playlist sync step {index} is not pending")
         await self._session.flush()
+
+    async def _write_for(self, plan_id: str, index: int) -> PlaylistWrite:
+        row = await self._session.get(PlaylistSyncPlanRow, plan_id)
+        if row is None:
+            raise PlaylistPlanStaleError(f"unknown playlist sync plan: {plan_id!r}")
+        plan = decode_plan(row.artifact, expected_plan_id=plan_id)
+        writes = _ordered_writes(plan)
+        if type(index) is not int or not 0 <= index < len(writes):
+            raise PlaylistPlanInvalidError(f"unknown playlist sync step: {plan_id}/{index}")
+        return writes[index]
 
     async def finish(
         self,

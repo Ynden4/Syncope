@@ -85,14 +85,17 @@ def _target_location(canonical: CanonicalPath, device: Device, mode: FileStructu
     if mode is FileStructureMode.PRESERVE_TREE:
         location = to_target(canonical, device)
         if location is None:
+            target_slot = None if device.target_root is None else device.target_root.slot
             if any(root.slot == canonical.slot for root in device.roots):
                 raise SyncPlanningError(
                     f"device {device.device_id.value!r} has no target root for slot {canonical.slot!r}; "
-                    f"its target root belongs to slot {device.target_root.slot!r}"
+                    f"its target root belongs to slot {target_slot!r}"
                 )
             raise SyncPlanningError(f"device {device.device_id.value!r} has no root for slot {canonical.slot!r}")
         return location
     root = device.target_root
+    if root is None:
+        raise SyncPlanningError(f"device {device.device_id.value!r} has no target root for flat layout")
     if root.slot != canonical.slot:
         raise SyncPlanningError(
             f"device {device.device_id.value!r} cannot use flat layout for slot {canonical.slot!r}; "

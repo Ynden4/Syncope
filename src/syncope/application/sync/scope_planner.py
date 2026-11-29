@@ -1,6 +1,5 @@
 """Scope-aware dry synchronization planning and stable plan projection."""
 
-
 from __future__ import annotations
 
 from collections import defaultdict
@@ -89,7 +88,6 @@ class ScopeSnapshotProvider:
 
 def _target_root_for(slot_scope: SyncSlotScope, side: _SideFacts, left_id: DeviceId) -> DeviceRoot | None:
     return slot_scope.left_target if side.device.device_id == left_id else slot_scope.right_target
-
 
 
 async def _plan_slot(

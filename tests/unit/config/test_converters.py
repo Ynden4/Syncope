@@ -192,6 +192,29 @@ def test_domain_devices_support_multiple_devices_of_one_kind() -> None:
     assert devices[1].target_root.raw == "D:\\Music"
 
 
+def test_domain_devices_carry_roles_and_playlist_target() -> None:
+    data = deepcopy(DIRECTORY_PAIRS)
+    pairs = data["pairs"]
+    assert isinstance(pairs, list)
+    pairs[0]["roles"] = {"pc": ["tracks"], "phone": ["tracks"]}
+    pairs[1]["roles"] = {"pc": ["playlists"], "phone": ["playlists"]}
+    data["playlist_targets"] = {
+        "pc": "C:\\Music\\Playlists",
+        "phone": "/storage/emulated/0/Music/Playlists",
+    }
+    config = DirectoryPairsConfig.model_validate(data)
+    devices = domain_devices(full_config(), config)
+
+    windows, android = devices
+    assert [sorted(role.value for role in root.roles) for root in windows.roots] == [
+        ["tracks"],
+        ["playlists"],
+    ]
+    assert windows.playlist_target_root is not None
+    assert windows.playlist_target_root.raw == "C:\\Music\\Playlists"
+    assert android.target_root is not None and android.target_root.raw == "/storage/emulated/0/Music"
+
+
 def test_domain_devices_skip_disabled_devices() -> None:
     data = config_data()
     add_device(

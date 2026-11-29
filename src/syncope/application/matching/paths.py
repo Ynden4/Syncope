@@ -21,18 +21,33 @@ def scope_contains(
     raw_location: str,
     roots: Sequence[str],
     excluded: Sequence[str],
+    denied: Sequence[str] = (),
 ) -> bool:
-    """Whether a physical location is strictly below a root and outside exclusions."""
+    """Whether a physical location is strictly below an allowed root.
+
+    A nested denial without the tracks role excludes its subtree unless an
+    allowed root deeper than that denial re-includes the path. Exclusions apply
+    to the whole expression.
+    """
     if not roots:
-        return True
+        return False
     location = device_path(kind, raw_location)
     root_paths = [device_path(kind, root) for root in roots]
+    matching_roots = [root for root in root_paths if location != root and location.is_relative_to(root)]
+    if not matching_roots:
+        return False
     excluded_paths = [device_path(kind, item) for item in excluded]
-    for root in root_paths:
-        if location == root or not location.is_relative_to(root):
+    if any(location == item or location.is_relative_to(item) for item in excluded_paths):
+        return False
+    denied_paths = [device_path(kind, item) for item in denied]
+    for denied_path in denied_paths:
+        if location != denied_path and not location.is_relative_to(denied_path):
             continue
-        return not any(location == item or location.is_relative_to(item) for item in excluded_paths)
-    return False
+        if not any(
+            len(root.parts) > len(denied_path.parts) and location.is_relative_to(root) for root in matching_roots
+        ):
+            return False
+    return True
 
 
 __all__ = ["scope_contains", "scope_path_key"]

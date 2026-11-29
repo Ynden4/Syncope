@@ -16,6 +16,7 @@ from syncope.application.dto.tasks import (
 )
 from syncope.application.errors import InvalidRequestError
 from syncope.application.playlists.sync.models import (
+    CreatedPairLink,
     PlaylistSyncPlanNotFoundError,
 )
 from syncope.application.playlists.sync.ports import (
@@ -58,6 +59,7 @@ async def _playlists_discover(args: argparse.Namespace) -> int:
             DeviceId(args.left_device),
             DeviceId(args.right_device),
             save=args.save,
+            accept_unverified=args.accept_unverified,
             on_progress=_playlist_sync_presenter(last_print),
         )
         outcome = await runtime.manager.await_result(record.task_id)
@@ -238,7 +240,7 @@ async def _playlists_sync_apply(args: argparse.Namespace) -> int:
         print(render.format_playlist_sync_apply(outcome.record, plan, steps, summary))
     if outcome.record.state is TaskState.FAILED:
         codes = {step.code for step in steps if step.code is not None}
-        if codes and codes <= {"replace_unavailable"}:
+        if codes and codes <= {"replace_unavailable", "create_unavailable"}:
             return render.EXIT_PARTIAL
         return render.EXIT_FAILURE
     if not summary.complete or summary.requires_new_plan or summary.failed or summary.uncertain:
@@ -252,8 +254,26 @@ async def _playlists_sync_inspect(args: argparse.Namespace) -> int:
     async with open_runtime(config_path=args.config, execute=True, with_playlist_sync=True) as runtime:
         if runtime.playlist_sync is None:
             raise InvalidRequestError("playlist sync inspect requires configured devices")
+        stored = await runtime.manager.get_playlist_plan(plan_id)
+        plan = None if stored is None else stored.plan
         outcome = await runtime.manager.inspect_playlist_sync(plan_id, backup_dir=backup_dir)
     report = outcome.report
+    writes = (
+        ()
+        if plan is None
+        else tuple(sorted(plan.writes, key=lambda write: (write.pair_id, write.target.location.device_id.value)))
+    )
+
+    def link_for(action_index: int) -> CreatedPairLink | None:
+        if action_index >= len(writes):
+            return None
+        return writes[action_index].link
+
+    def link_json(link: CreatedPairLink | None) -> dict[str, str] | None:
+        if link is None:
+            return None
+        return {device_id: escape_control(ref.path) for device_id, ref in sorted(link.desired.refs.items())}
+
     if args.json:
         print(
             render.dump_json(
@@ -264,6 +284,8 @@ async def _playlists_sync_inspect(args: argparse.Namespace) -> int:
                             "action_index": item.action_index,
                             "observation": item.observation.value,
                             "backup_available": item.backup_available,
+                            "link_state": item.link_state,
+                            "link": link_json(link_for(item.action_index)),
                         }
                         for item in report.observations
                     ],
@@ -274,10 +296,17 @@ async def _playlists_sync_inspect(args: argparse.Namespace) -> int:
     else:
         for item in report.observations:
             backup = " backup=available" if item.backup_available else ""
-            print(f"step {item.action_index}: observation={item.observation.value}{backup}")
+            link_text = "" if item.link_state is None else f" link={item.link_state}"
+            print(f"step {item.action_index}: observation={item.observation.value}{backup}{link_text}")
+            created_link = link_for(item.action_index)
+            if item.link_state == "missing" and created_link is not None:
+                for device_id, ref in sorted(created_link.desired.refs.items()):
+                    print(f"  link device={device_id} path={escape_control(ref.path)}")
         for path in report.exported:
             print(f"backup: {escape_control(path)}")
     if any(item.observation.value in ("divergent", "absent", "unknown") for item in report.observations):
+        return render.EXIT_PARTIAL
+    if any(item.link_state == "missing" for item in report.observations):
         return render.EXIT_PARTIAL
     return render.EXIT_OK
 

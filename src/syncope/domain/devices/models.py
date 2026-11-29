@@ -1,5 +1,8 @@
 """Domain models for storage nodes (ADR-0008)."""
 
+from __future__ import annotations
+
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import PurePath, PurePosixPath, PureWindowsPath
@@ -16,6 +19,22 @@ class DeviceKind(StrEnum):
 
     WINDOWS = "windows"
     ANDROID = "android"
+
+
+class RootRole(StrEnum):
+    """Allowed content kind of one configured root."""
+
+    TRACKS = "tracks"
+    PLAYLISTS = "playlists"
+
+
+_ANDROID_EMULATED = re.compile(r"^/storage/emulated/\d+(?=/|$)")
+_ANDROID_STORAGE_ALIASES = (
+    "/sdcard",
+    "/storage/self/primary",
+    "/mnt/sdcard",
+    "/storage/emulated/legacy",
+)
 
 
 def device_path(kind: DeviceKind, raw: str) -> PurePath:
@@ -68,12 +87,93 @@ class DeviceRoot:
 
     raw: str
     slot: str
+    roles: frozenset[RootRole] = frozenset(RootRole)
 
     def __post_init__(self) -> None:
         if not self.raw.strip():
             raise EmptyDeviceRootError("device root must not be empty")
         if not self.slot.strip():
             raise EmptyDeviceRootError("device root slot must not be empty")
+        roles = frozenset(self.roles)
+        if not roles:
+            raise InvalidDeviceRootsError("device root must have at least one role")
+        if any(not isinstance(role, RootRole) for role in roles):
+            raise InvalidDeviceRootsError("device root roles must be RootRole values")
+        object.__setattr__(self, "roles", roles)
+
+
+def android_storage_prefix(device: Device) -> str | None:
+    """Pick the storage form used by configured roots (emulated user or alias)."""
+    for root in device.roots:
+        match = _ANDROID_EMULATED.match(root.raw)
+        if match is not None:
+            return match.group(0)
+    for root in device.roots:
+        for alias in _ANDROID_STORAGE_ALIASES:
+            if root.raw == alias or root.raw.startswith(alias + "/"):
+                return alias
+    return None
+
+
+def normalize_android_storage(device: Device, raw: str) -> str:
+    """Rewrite standard Android storage aliases to the configured root spelling.
+
+    `/sdcard`, `/storage/self/primary`, `/mnt/sdcard` and the legacy path all
+    name the same primary storage as `/storage/emulated/<user>`. An explicit
+    path for another emulated user is never remapped.
+    """
+    canonical = android_storage_prefix(device)
+    if canonical is None:
+        return raw
+    for alias in _ANDROID_STORAGE_ALIASES:
+        if raw == alias or raw.startswith(alias + "/"):
+            return canonical + raw[len(alias) :]
+    match = _ANDROID_EMULATED.match(raw)
+    if match is not None:
+        if _ANDROID_EMULATED.match(canonical):
+            return raw
+        if match.group(0) != "/storage/emulated/0":
+            return raw
+        return canonical + raw[len(match.group(0)) :]
+    return raw
+
+
+def normalized_device_path(device: Device, raw: str) -> PurePath:
+    """Normalize one raw path to the platform spelling used by configured roots."""
+    if device.kind is DeviceKind.ANDROID:
+        raw = normalize_android_storage(device, raw)
+    return device_path(device.kind, raw)
+
+
+def owning_root(device: Device, raw: str) -> DeviceRoot | None:
+    """Return the deepest configured root containing one physical path."""
+    path = normalized_device_path(device, raw)
+    best: DeviceRoot | None = None
+    best_parts = -1
+    for root in device.roots:
+        root_path = device_path(device.kind, root.raw)
+        if not path.is_relative_to(root_path):
+            continue
+        if len(root_path.parts) > best_parts:
+            best = root
+            best_parts = len(root_path.parts)
+    return best
+
+
+def roles_for_path(device: Device, raw: str) -> frozenset[RootRole]:
+    """Roles of the deepest configured root; a root path itself owns no files."""
+    root = owning_root(device, raw)
+    if root is None:
+        return frozenset()
+    if normalized_device_path(device, raw) == device_path(device.kind, root.raw):
+        return frozenset()
+    return root.roles
+
+
+def is_excluded_path(device: Device, raw: str) -> bool:
+    """Whether a physical path is covered by an explicit device exclusion."""
+    path = normalized_device_path(device, raw)
+    return any(path.is_relative_to(device_path(device.kind, root.raw)) for root in device.excluded)
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,8 +188,9 @@ class Device:
     device_id: DeviceId
     kind: DeviceKind
     roots: tuple[DeviceRoot, ...]
-    target_root: DeviceRoot
+    target_root: DeviceRoot | None = None
     excluded: tuple[DeviceRoot, ...] = ()
+    playlist_target_root: DeviceRoot | None = None
     name: str | None = None
 
     def __post_init__(self) -> None:
@@ -97,12 +198,43 @@ class Device:
         object.__setattr__(self, "excluded", tuple(self.excluded))
         if not self.roots:
             raise InvalidDeviceRootsError("device must have at least one root folder")
-        if self.target_root not in self.roots:
-            raise InvalidDeviceRootsError("target root must be one of the root folders")
+        track_roots = tuple(root for root in self.roots if RootRole.TRACKS in root.roles)
+        if track_roots and self.target_root is None:
+            raise InvalidDeviceRootsError("a device with track roots requires a target root")
+        if self.target_root is not None:
+            if self.target_root not in self.roots:
+                raise InvalidDeviceRootsError("target root must be one of the root folders")
+            if RootRole.TRACKS not in self.target_root.roles:
+                raise InvalidDeviceRootsError("target root must have the tracks role")
+        if self.playlist_target_root is not None:
+            if self.playlist_target_root not in self.roots:
+                raise InvalidDeviceRootsError("playlist target root must be one of the root folders")
+            if RootRole.PLAYLISTS not in self.playlist_target_root.roles:
+                raise InvalidDeviceRootsError("playlist target root must have the playlists role")
         paths = [device_path(self.kind, root.raw) for root in self.roots]
         if len(set(paths)) != len(paths):
             raise InvalidDeviceRootsError("equivalent roots must not be repeated, including across slots")
-        target = device_path(self.kind, self.target_root.raw)
+        targets = tuple(
+            device_path(self.kind, root.raw)
+            for root in (self.target_root, self.playlist_target_root)
+            if root is not None
+        )
         for excluded in self.excluded:
-            if target.is_relative_to(device_path(self.kind, excluded.raw)):
+            excluded_path = device_path(self.kind, excluded.raw)
+            if any(target.is_relative_to(excluded_path) for target in targets):
                 raise InvalidDeviceRootsError("target root must not be covered by an excluded folder")
+
+
+def track_roots(device: Device) -> tuple[DeviceRoot, ...]:
+    """Configured roots whose files are tracks."""
+    return tuple(root for root in device.roots if RootRole.TRACKS in root.roles)
+
+
+def playlist_roots(device: Device) -> tuple[DeviceRoot, ...]:
+    """Configured roots whose files are playlists."""
+    return tuple(root for root in device.roots if RootRole.PLAYLISTS in root.roles)
+
+
+def non_track_roots(device: Device) -> tuple[DeviceRoot, ...]:
+    """Configured roots in which files are never tracks."""
+    return tuple(root for root in device.roots if RootRole.TRACKS not in root.roles)

@@ -69,7 +69,7 @@ from syncope.domain.playlists.models import (
     PlaylistFormat,
     PlaylistId,
 )
-from syncope.domain.playlists.paths import resolve_playlist_entry
+from syncope.domain.playlists.paths import resolve_playlist_entry, validate_playlist_location
 from syncope.domain.snapshots.models import TrackSnapshot
 from syncope.domain.tracks.models import Track, TrackList
 from syncope.exceptions import DomainError
@@ -235,12 +235,21 @@ class PlaylistService:
                     diagnostics.dropped += 1
             groups = self._group(descriptor.kind, snapshot_result.snapshot.entries)
             counters.scanned = len(groups)
-            candidates = [
-                (key, group)
-                for key, group in sorted(groups.items())
-                if (representative := self._representative(group)) is not None
-                and representative.extension in self._policy.extensions
-            ]
+            candidates: list[tuple[tuple[str, str], list[_Observation]]] = []
+            for key, group in sorted(groups.items()):
+                representative = self._representative(group)
+                if representative is None or representative.extension not in self._policy.extensions:
+                    continue
+                try:
+                    validate_playlist_location(descriptor, representative.location)
+                except DomainError as exc:
+                    diagnostics.add(
+                        PlaylistDiagnosticKind.INVALID_PATH,
+                        representative.location.raw_path,
+                        f"playlist path is not in a playlists-role root: {exc}",
+                    )
+                    continue
+                candidates.append((key, group))
             counters.candidates = len(candidates)
             for _, group in candidates:
                 if is_stopping():

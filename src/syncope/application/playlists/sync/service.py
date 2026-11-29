@@ -44,11 +44,17 @@ class PlaylistSyncService:
         right: DeviceEntry,
         *,
         save: bool,
+        accept_unverified: bool = False,
         on_progress: PlaylistSyncProgressCallback | None = None,
         is_stopping: StopCheck = lambda: False,
     ) -> PlaylistDiscoveryOutcome:
         del is_stopping
-        report = await self._discovery.discover(left.device_id, right.device_id, save=save)
+        report = await self._discovery.discover(
+            left.device_id,
+            right.device_id,
+            save=save,
+            accept_unverified=accept_unverified,
+        )
         if on_progress is not None:
             eligible = sum(1 for proposal in report.proposals if proposal.status == "eligible")
             ambiguous = sum(1 for proposal in report.proposals if proposal.status == "ambiguous")

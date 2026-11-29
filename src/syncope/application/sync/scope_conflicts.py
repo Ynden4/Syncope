@@ -1,6 +1,5 @@
 """Conflict filtering and physical target collision detection."""
 
-
 from __future__ import annotations
 
 from pathlib import PurePosixPath
@@ -41,7 +40,6 @@ def _raw_related(device: Device, left: str, right: str) -> bool:
         or left_text.startswith(right_text + separator)
         or right_text.startswith(left_text + separator)
     )
-
 
 
 def _filter_actions(

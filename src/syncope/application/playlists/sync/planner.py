@@ -20,8 +20,12 @@ from uuid import uuid4
 from syncope.application.devices.ports import DeviceRegistryProtocol, DeviceTransportProviderProtocol
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.errors import DeviceDisabledError, InvalidRequestError
+from syncope.application.matching.ports import MatchingSideScope, MatchSide
 from syncope.application.matching.service import MatchingService
-from syncope.application.playlists.sync.discovery import DiscoveryLimitError
+from syncope.application.playlists.sync.discovery import (
+    DiscoveryLimitError,
+    score_playlist_pairs,
+)
 from syncope.application.playlists.sync.merge import (
     DedupeCandidate,
     DedupeResult,
@@ -31,15 +35,23 @@ from syncope.application.playlists.sync.merge import (
 )
 from syncope.application.playlists.sync.models import (
     AudioGuard,
+    CreatedPairLink,
     DuplicateMode,
     DuplicateOccurrence,
     FrozenPairPlan,
     FrozenPlaylistPlan,
     Issue,
+    MissingPlaylistTarget,
     PairMode,
     PlaylistPlanLimitError,
     PlaylistWrite,
+    PlaylistWriteKind,
     TrackOccurrence,
+)
+from syncope.application.playlists.sync.pairing import (
+    PlaylistPairDiscovery,
+    PlaylistPairStoreProtocol,
+    reserved_sides,
 )
 from syncope.application.playlists.sync.reads import (
     PlaylistCopy,
@@ -48,23 +60,28 @@ from syncope.application.playlists.sync.reads import (
     PlaylistReadBudget,
     PlaylistSyncReadError,
     PlaylistSyncReads,
+    PlaylistTargetState,
     PlaylistTranslationError,
     TranslationContext,
+    identity_scope,
 )
 from syncope.application.sync.evidence import HashingBudget, full_sha256
 from syncope.config.defaults import MASTER_BIDIRECTIONAL
 from syncope.config.models import AppConfig
 from syncope.config.pairs import (
+    DirectoryPairsConfig,
+    PlaylistMatchKind,
     PlaylistPairConfig,
     PlaylistPairsConfig,
+    PlaylistPairSource,
     PlaylistRefConfig,
     infer_device_kind,
 )
-from syncope.domain.devices.models import Device, DeviceId
+from syncope.domain.devices.models import Device, DeviceId, RootRole, device_path, owning_root
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.paths.models import DeviceLocation, location_keys
 from syncope.domain.playlists.models import PlaylistFormat, PlaylistId
-from syncope.domain.playlists.paths import resolve_playlist_entry, validate_playlist_location
+from syncope.domain.playlists.paths import normalize_playlist_location, validate_playlist_location
 from syncope.domain.playlists.render import (
     PlaylistRenderLimitError,
     UnsupportedPlaylistMetadataError,
@@ -73,7 +90,7 @@ from syncope.domain.playlists.render import (
 from syncope.domain.sync.models import FileEvidence
 from syncope.exceptions import DomainError
 
-PLANNING_ALGORITHM_VERSION = 1
+PLANNING_ALGORITHM_VERSION = 2
 MAX_PLANNED_READ_BYTES = 64 * 1024 * 1024
 MAX_DEDUPE_FILE_BYTES = 512 * 1024 * 1024
 
@@ -85,11 +102,12 @@ class FrozenPlaylistPair:
     pair_id: str
     mode: PairMode
     leader_device_id: DeviceId | None
-    left_ref: PlaylistRefConfig
-    right_ref: PlaylistRefConfig
+    left_ref: PlaylistRefConfig | None
+    right_ref: PlaylistRefConfig | None
     left_duplicates: DuplicateMode
     right_duplicates: DuplicateMode
     issues: tuple[Issue, ...] = ()
+    source_config: PlaylistPairConfig | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.pair_id, str) or not self.pair_id.strip():
@@ -133,6 +151,8 @@ class PlaylistSyncPlanner:
         config: AppConfig,
         pairs: PlaylistPairsConfig,
         *,
+        directory_pairs: DirectoryPairsConfig | None = None,
+        pairs_store: PlaylistPairStoreProtocol | None = None,
         matching: MatchingService | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         plan_id_factory: Callable[[], str] = lambda: uuid4().hex,
@@ -142,9 +162,18 @@ class PlaylistSyncPlanner:
         self._provider = provider
         self._config = config
         self._pairs = pairs
+        self._directory_pairs = directory_pairs
+        self._pairs_store = pairs_store
         self._matching = matching
         self._clock = clock
         self._plan_id_factory = plan_id_factory
+        self._reserved_created: frozenset[tuple[str, str]] = frozenset()
+
+    async def _pairs_snapshot(self) -> PlaylistPairsConfig:
+        """Read the pair store at preparation/preflight time."""
+        if self._pairs_store is not None:
+            return await self._pairs_store.load_or_empty()
+        return self._pairs
 
     # ----------------------------------------------------------------- prepare
 
@@ -174,21 +203,44 @@ class PlaylistSyncPlanner:
         if PlaylistFormat.M3U8 not in self._config.library.playlist_extensions:
             raise InvalidRequestError("playlist sync requires m3u8 to be enabled")
 
+        current_pairs = await self._pairs_snapshot()
+        create_missing = self._config.playlists.create_missing
         selected: list[FrozenPlaylistPair] = []
+        reserved_created = reserved_sides(current_pairs, self._registry)
         if pair_id is not None:
-            pair = next((item for item in self._pairs.pairs if item.id == pair_id), None)
+            pair = next((item for item in current_pairs.pairs if item.id == pair_id), None)
             if pair is None:
                 raise InvalidRequestError(f"unknown playlist pair id: {pair_id!r}")
             if not pair.enabled:
                 raise InvalidRequestError(f"playlist pair {pair_id!r} is disabled")
-            if set(pair.refs) != {left.value, right.value}:
+            if not set(pair.refs).issubset({left.value, right.value}):
                 raise InvalidRequestError(f"playlist pair {pair_id!r} does not match the selected devices")
+            if set(pair.refs) != {left.value, right.value} and not create_missing:
+                raise InvalidRequestError(f"playlist pair {pair_id!r} is incomplete and create_missing is disabled")
             selected.append(await self._freeze_pair(pair, left_entry, right_entry, strict=True))
         else:
-            for pair in sorted(self._pairs.pairs, key=lambda item: item.id):
-                if not pair.enabled or set(pair.refs) != {left.value, right.value}:
+            for pair in sorted(current_pairs.pairs, key=lambda item: item.id):
+                if not pair.enabled or not set(pair.refs).issubset({left.value, right.value}):
                     continue
+                if len(pair.refs) != 2 and not create_missing:
+                    continue
+                if create_missing and len(pair.refs) != 2:
+                    # An incomplete enabled pair is an explicit create intent; never
+                    # turn its missing side into a second synthetic direction.
+                    for device_id, ref in pair.refs.items():
+                        try:
+                            entry = left_entry if device_id == left.value else right_entry
+                            if entry.device is None:
+                                continue
+                            resolved = normalize_playlist_location(
+                                entry.device,
+                                DeviceLocation(device_id=entry.device_id, raw_path=ref.path),
+                            )
+                        except DomainError:
+                            continue
+                        reserved_created.add((resolved.device_id.value, location_keys(resolved).path_key))
                 selected.append(await self._freeze_pair(pair, left_entry, right_entry, strict=False))
+        self._reserved_created = frozenset(reserved_created)
 
         selected = self._freeze_collisions(selected, left_entry, right_entry)
         fingerprint = self._fingerprint(left_entry, right_entry, tuple(selected), pair_id)
@@ -209,10 +261,12 @@ class PlaylistSyncPlanner:
         strict: bool,
     ) -> FrozenPlaylistPair:
         issues: list[Issue] = []
-        left_ref = pair.refs[left_entry.device_id.value]
-        right_ref = pair.refs[right_entry.device_id.value]
+        left_ref = pair.refs.get(left_entry.device_id.value)
+        right_ref = pair.refs.get(right_entry.device_id.value)
         unsupported = False
         for ref, entry in ((left_ref, left_entry), (right_ref, right_entry)):
+            if ref is None:
+                continue
             if infer_device_kind(ref.path) is not entry.kind or not ref.path.lower().endswith(".m3u8"):
                 issues.append(_issue("playlist_ref_mismatch", entry.device_id, None))
                 unsupported = True
@@ -220,8 +274,10 @@ class PlaylistSyncPlanner:
             raise InvalidRequestError(f"playlist pair {pair.id!r} has unsupported references")
 
         leader: DeviceId | None = None
-        if pair.master is not None:
-            candidate: str | None = pair.master
+        if pair.master == MASTER_BIDIRECTIONAL:
+            candidate: str | None = None
+        elif pair.master is not None:
+            candidate = pair.master
         elif self._config.devices.master == MASTER_BIDIRECTIONAL:
             candidate = None
         else:
@@ -235,6 +291,8 @@ class PlaylistSyncPlanner:
         mode: PairMode = "bidirectional" if leader is None else "master"
 
         for ref, entry in ((left_ref, left_entry), (right_ref, right_entry)):
+            if ref is None:
+                continue
             if entry.device is None:
                 issues.append(_issue("playlist_ref_mismatch", entry.device_id, None))
                 unsupported = True
@@ -242,7 +300,7 @@ class PlaylistSyncPlanner:
             try:
                 location = DeviceLocation(device_id=entry.device_id, raw_path=ref.path)
                 validate_playlist_location(entry.device, location)
-                resolved = resolve_playlist_entry(ref.path, device=entry.device, playlist_location=location)
+                resolved = normalize_playlist_location(entry.device, location)
             except DomainError:
                 issues.append(_issue("playlist_ref_mismatch", entry.device_id, None))
                 unsupported = True
@@ -263,11 +321,9 @@ class PlaylistSyncPlanner:
                     issues.append(_issue("playlist_ref_mismatch", entry.device_id, None))
                 else:
                     try:
-                        header_resolved = resolve_playlist_entry(
-                            header.raw_path,
-                            device=entry.device,
-                            playlist_location=location,
-                        )
+                        header_location = DeviceLocation(device_id=entry.device_id, raw_path=header.raw_path)
+                        validate_playlist_location(entry.device, header_location)
+                        header_resolved = normalize_playlist_location(entry.device, header_location)
                     except DomainError:
                         issues.append(_issue("playlist_ref_mismatch", entry.device_id, None))
                     else:
@@ -279,15 +335,102 @@ class PlaylistSyncPlanner:
         if unsupported and strict:
             raise InvalidRequestError(f"playlist pair {pair.id!r} has unsupported references")
 
+        if left_ref is None or right_ref is None:
+            source_ref = right_ref if left_ref is None else left_ref
+            source_entry = right_entry if left_ref is None else left_entry
+            destination_entry = left_entry if left_ref is None else right_entry
+            if source_ref is None:
+                issues.append(_issue("playlist_create_no_target", destination_entry.device_id, None))
+                unsupported = True
+            elif not self._config.playlists.create_missing:
+                issues.append(_issue("playlist_missing", destination_entry.device_id, None))
+                unsupported = True
+            else:
+                mapped = self._mapped_ref(source_entry, destination_entry, source_ref)
+                if mapped is None:
+                    issues.append(_issue("playlist_create_no_target", destination_entry.device_id, None))
+                    return FrozenPlaylistPair(
+                        pair_id=pair.id,
+                        mode=mode,
+                        leader_device_id=leader,
+                        left_ref=left_ref,
+                        right_ref=right_ref,
+                        left_duplicates=(left_ref.duplicates if left_ref is not None else None)
+                        or self._config.playlists.duplicates,
+                        right_duplicates=(right_ref.duplicates if right_ref is not None else None)
+                        or self._config.playlists.duplicates,
+                        issues=tuple(sorted(issues, key=_issue_sort_key)),
+                        source_config=pair,
+                    )
+                if left_ref is None:
+                    left_ref = mapped
+                else:
+                    right_ref = mapped
+
         return FrozenPlaylistPair(
             pair_id=pair.id,
             mode=mode,
             leader_device_id=leader,
             left_ref=left_ref,
             right_ref=right_ref,
-            left_duplicates=left_ref.duplicates or self._config.playlists.duplicates,
-            right_duplicates=right_ref.duplicates or self._config.playlists.duplicates,
+            left_duplicates=(left_ref.duplicates if left_ref is not None else None)
+            or self._config.playlists.duplicates,
+            right_duplicates=(right_ref.duplicates if right_ref is not None else None)
+            or self._config.playlists.duplicates,
             issues=tuple(sorted(issues, key=_issue_sort_key)),
+            source_config=pair,
+        )
+
+    def _mapped_ref(
+        self,
+        source_entry: DeviceEntry,
+        destination_entry: DeviceEntry,
+        source_ref: PlaylistRefConfig,
+    ) -> PlaylistRefConfig | None:
+        """Build a missing destination ref from the source playlist root and directory mapping."""
+        source_device = source_entry.device
+        destination_device = destination_entry.device
+        if source_device is None or destination_device is None or self._directory_pairs is None:
+            return None
+        source_root = owning_root(source_device, source_ref.path)
+        if source_root is None or RootRole.PLAYLISTS not in source_root.roles:
+            return None
+        source_path = device_path(source_device.kind, source_ref.path)
+        root_path = device_path(source_device.kind, source_root.raw)
+        try:
+            relative = source_path.relative_to(root_path)
+        except ValueError:
+            return None
+        destination_root: str | None = None
+        for directory_pair in self._directory_pairs.pairs:
+            raw = directory_pair.paths.get(source_device.device_id.value)
+            if raw is None:
+                continue
+            if device_path(source_device.kind, raw) != root_path:
+                continue
+            candidate = directory_pair.paths.get(destination_device.device_id.value)
+            if candidate is not None and RootRole.PLAYLISTS in directory_pair.roles_for(
+                destination_device.device_id.value
+            ):
+                destination_root = candidate
+            break
+        if destination_root is None:
+            destination_root = self._directory_pairs.playlist_targets.root.get(destination_device.device_id.value)
+        if destination_root is None:
+            return None
+        target = str(device_path(destination_device.kind, destination_root) / relative)
+        try:
+            validate_playlist_location(
+                destination_device,
+                DeviceLocation(device_id=destination_device.device_id, raw_path=target),
+            )
+        except DomainError:
+            return None
+        return PlaylistRefConfig(
+            playlist_id=None,
+            path=target,
+            name=source_ref.name,
+            duplicates=source_ref.duplicates,
         )
 
     @staticmethod
@@ -300,11 +443,12 @@ class PlaylistSyncPlanner:
         seen: dict[tuple[str, str], int] = {}
         for index, pair in enumerate(pairs):
             for ref, entry in ((pair.left_ref, left_entry), (pair.right_ref, right_entry)):
-                if entry.device is None:
+                if ref is None or entry.device is None:
                     continue
                 try:
                     location = DeviceLocation(device_id=entry.device_id, raw_path=ref.path)
-                    resolved = resolve_playlist_entry(ref.path, device=entry.device, playlist_location=location)
+                    validate_playlist_location(entry.device, location)
+                    resolved = normalize_playlist_location(entry.device, location)
                 except DomainError:
                     continue
                 key = (resolved.device_id.value, location_keys(resolved).path_key)
@@ -342,6 +486,7 @@ class PlaylistSyncPlanner:
             "global": {
                 "master": self._config.devices.master,
                 "duplicates": self._config.playlists.duplicates,
+                "create_missing": self._config.playlists.create_missing,
                 "playlist_extensions": sorted(
                     extension.value for extension in self._config.library.playlist_extensions
                 ),
@@ -401,7 +546,10 @@ class PlaylistSyncPlanner:
         pairs: list[FrozenPairPlan] = []
         writes: list[PlaylistWrite] = []
         try:
-            for frozen in preparation.pairs:
+            dynamic = await self._synthetic_pairs(preparation, left_lease.device, right_lease.device, budget)
+            frozen_pairs = (*preparation.pairs, *dynamic)
+            frozen_pairs = tuple(self._freeze_collisions(frozen_pairs, preparation.left_entry, preparation.right_entry))
+            for frozen in frozen_pairs:
                 pair_plan, pair_writes = await self._plan_pair(
                     frozen,
                     preparation,
@@ -432,6 +580,142 @@ class PlaylistSyncPlanner:
             writes=tuple(writes),
         )
 
+    async def _synthetic_pairs(
+        self,
+        preparation: PlaylistSyncPreparation,
+        left_transport: BaseDevice,
+        right_transport: BaseDevice,
+        budget: PlaylistReadBudget,
+    ) -> tuple[FrozenPlaylistPair, ...]:
+        """Read-only unpaired discovery; nothing is synthesized from incomplete proof."""
+        if not self._config.playlists.create_missing:
+            return ()
+        left_entry = preparation.left_entry
+        right_entry = preparation.right_entry
+        if left_entry.device is None or right_entry.device is None:
+            return ()
+        current = await self._pairs_snapshot()
+        reserved = set(reserved_sides(current, self._registry)) | set(self._reserved_created)
+        for pair in preparation.pairs:
+            for ref, entry in ((pair.left_ref, left_entry), (pair.right_ref, right_entry)):
+                if ref is None:
+                    continue
+                if entry.device is None:
+                    continue
+                try:
+                    resolved = normalize_playlist_location(
+                        entry.device,
+                        DeviceLocation(device_id=entry.device_id, raw_path=ref.path),
+                    )
+                except DomainError:
+                    continue
+                reserved.add((resolved.device_id.value, location_keys(resolved).path_key))
+        discovery = PlaylistPairDiscovery(
+            self._reads,
+            self._registry,
+            self._provider,
+            self._pairs_store if self._pairs_store is not None else _StaticPairStore(current),
+        )
+        try:
+            left_headers = await self._reads.list_headers(left_entry.device)
+            right_headers = await self._reads.list_headers(right_entry.device)
+            left_live = await self._reads.live_playlist_keys(left_entry, left_transport)
+            right_live = await self._reads.live_playlist_keys(right_entry, right_transport)
+            if left_live is None or right_live is None:
+                return ()
+            if left_live != _header_keys(left_entry, left_headers) or right_live != _header_keys(
+                right_entry, right_headers
+            ):
+                return ()
+            scopes = (
+                identity_scope(left_entry.device, MatchSide.LOCAL),
+                identity_scope(right_entry.device, MatchSide.REMOTE),
+            )
+            left_candidates, left_complete = await discovery.candidates(
+                left_entry,
+                left_transport,
+                left_headers,
+                reserved,
+                budget,
+                scopes,
+            )
+            right_candidates, right_complete = await discovery.candidates(
+                right_entry,
+                right_transport,
+                right_headers,
+                reserved,
+                budget,
+                scopes,
+            )
+        except DiscoveryLimitError:
+            raise
+        if not left_complete or not right_complete:
+            return ()
+        if score_playlist_pairs(left_candidates, right_candidates):
+            return ()
+
+        leader = self._default_leader(left_entry, right_entry)
+        mode: PairMode = "bidirectional" if leader is None else "master"
+        result: list[FrozenPlaylistPair] = []
+        for candidate, source_entry, destination_entry in (
+            *((candidate, left_entry, right_entry) for candidate in left_candidates),
+            *((candidate, right_entry, left_entry) for candidate in right_candidates),
+        ):
+            assert source_entry.device is not None and destination_entry.device is not None
+            try:
+                resolved = normalize_playlist_location(
+                    source_entry.device,
+                    DeviceLocation(device_id=candidate.device_id, raw_path=candidate.location.raw_path),
+                )
+            except DomainError:
+                continue
+            source_ref = PlaylistRefConfig(
+                playlist_id=None if candidate.playlist_id is None else candidate.playlist_id.value,
+                path=resolved.raw_path,
+                name=candidate.name,
+                duplicates=None,
+            )
+            mapped = self._mapped_ref(source_entry, destination_entry, source_ref)
+            issues: list[Issue] = []
+            if mapped is None:
+                issues.append(_issue("playlist_create_no_target", destination_entry.device_id, None))
+            if leader is not None and leader != source_entry.device_id:
+                issues.append(_issue("playlist_create_wrong_direction", destination_entry.device_id, None))
+            left_ref = source_ref if source_entry is left_entry else mapped
+            right_ref = mapped if source_entry is left_entry else source_ref
+            result.append(
+                FrozenPlaylistPair(
+                    pair_id=_created_pair_id(
+                        left_entry,
+                        left_ref.path if left_ref is not None else "",
+                        right_entry,
+                        right_ref.path if right_ref is not None else None,
+                    ),
+                    mode=mode,
+                    leader_device_id=leader,
+                    left_ref=left_ref,
+                    right_ref=right_ref,
+                    left_duplicates=left_ref.duplicates or self._config.playlists.duplicates
+                    if left_ref is not None
+                    else self._config.playlists.duplicates,
+                    right_duplicates=right_ref.duplicates or self._config.playlists.duplicates
+                    if right_ref is not None
+                    else self._config.playlists.duplicates,
+                    issues=tuple(issues),
+                    source_config=None,
+                )
+            )
+        return tuple(result)
+
+    def _default_leader(self, left_entry: DeviceEntry, right_entry: DeviceEntry) -> DeviceId | None:
+        if self._config.devices.master == MASTER_BIDIRECTIONAL:
+            return None
+        if self._config.devices.master == left_entry.device_id.value:
+            return left_entry.device_id
+        if self._config.devices.master == right_entry.device_id.value:
+            return right_entry.device_id
+        return None
+
     async def _plan_pair(
         self,
         frozen: FrozenPlaylistPair,
@@ -446,11 +730,44 @@ class PlaylistSyncPlanner:
         right_entry = preparation.right_entry
         assert left_entry.device is not None and right_entry.device is not None
         issues = list(frozen.issues)
+        if frozen.left_ref is None and frozen.right_ref is None:
+            return (
+                FrozenPairPlan(
+                    pair_id=frozen.pair_id,
+                    mode=frozen.mode,
+                    leader_device_id=frozen.leader_device_id,
+                    left=None,
+                    right=None,
+                    left_duplicates=frozen.left_duplicates,
+                    right_duplicates=frozen.right_duplicates,
+                    issues=tuple(sorted(issues, key=_issue_sort_key)),
+                ),
+                (),
+            )
+        if frozen.left_ref is None or frozen.right_ref is None:
+            return (
+                FrozenPairPlan(
+                    pair_id=frozen.pair_id,
+                    mode=frozen.mode,
+                    leader_device_id=frozen.leader_device_id,
+                    left=None,
+                    right=None,
+                    left_duplicates=frozen.left_duplicates,
+                    right_duplicates=frozen.right_duplicates,
+                    issues=tuple(sorted(issues, key=_issue_sort_key)),
+                ),
+                (),
+            )
+        assert frozen.left_ref is not None and frozen.right_ref is not None
         left_location = DeviceLocation(device_id=left_entry.device_id, raw_path=frozen.left_ref.path)
         right_location = DeviceLocation(device_id=right_entry.device_id, raw_path=frozen.right_ref.path)
-        left_copy = await self._read_side(left_entry, left_transport, left_location, budget, issues)
-        right_copy = await self._read_side(right_entry, right_transport, right_location, budget, issues)
-        if left_copy is None or right_copy is None:
+        scopes = (
+            identity_scope(left_entry.device, MatchSide.LOCAL),
+            identity_scope(right_entry.device, MatchSide.REMOTE),
+        )
+        left_copy = await self._read_side(left_entry, left_transport, left_location, budget, issues, scopes)
+        right_copy = await self._read_side(right_entry, right_transport, right_location, budget, issues, scopes)
+        if left_copy is None and right_copy is None:
             return (
                 FrozenPairPlan(
                     pair_id=frozen.pair_id,
@@ -458,6 +775,48 @@ class PlaylistSyncPlanner:
                     leader_device_id=frozen.leader_device_id,
                     left=None if left_copy is None else left_copy.evidence,
                     right=None if right_copy is None else right_copy.evidence,
+                    left_duplicates=frozen.left_duplicates,
+                    right_duplicates=frozen.right_duplicates,
+                    issues=tuple(sorted(issues, key=_issue_sort_key)),
+                ),
+                (),
+            )
+        if left_copy is None or right_copy is None:
+            if not self._config.playlists.create_missing:
+                return (
+                    FrozenPairPlan(
+                        pair_id=frozen.pair_id,
+                        mode=frozen.mode,
+                        leader_device_id=frozen.leader_device_id,
+                        left=None if left_copy is None else left_copy.evidence,
+                        right=None if right_copy is None else right_copy.evidence,
+                        left_duplicates=frozen.left_duplicates,
+                        right_duplicates=frozen.right_duplicates,
+                        issues=tuple(sorted(issues, key=_issue_sort_key)),
+                    ),
+                    (),
+                )
+            return await self._create_plan(
+                frozen,
+                left_entry,
+                right_entry,
+                left_transport,
+                right_transport,
+                left_copy,
+                right_copy,
+                contexts,
+                issues,
+                hashing,
+            )
+        if frozen.source_config is not None and len(frozen.source_config.refs) < 2:
+            issues.append(_issue("target_collision", right_entry.device_id, None))
+            return (
+                FrozenPairPlan(
+                    pair_id=frozen.pair_id,
+                    mode=frozen.mode,
+                    leader_device_id=frozen.leader_device_id,
+                    left=left_copy.evidence,
+                    right=right_copy.evidence,
                     left_duplicates=frozen.left_duplicates,
                     right_duplicates=frozen.right_duplicates,
                     issues=tuple(sorted(issues, key=_issue_sort_key)),
@@ -643,9 +1002,16 @@ class PlaylistSyncPlanner:
         location: DeviceLocation,
         budget: PlaylistReadBudget,
         issues: list[Issue],
+        identity_scopes: Sequence[MatchingSideScope],
     ) -> PlaylistCopy | None:
         try:
-            return await self._reads.read_copy(entry, transport, location, budget=budget)
+            return await self._reads.read_copy(
+                entry,
+                transport,
+                location,
+                budget=budget,
+                identity_scopes=identity_scopes,
+            )
         except PlaylistCopyMissingError:
             issues.append(_issue("playlist_missing", entry.device_id, None))
         except PlaylistCopyUnresolvedError as exc:
@@ -655,6 +1021,197 @@ class PlaylistSyncPlanner:
         except DomainError:
             issues.append(_issue("playlist_invalid", entry.device_id, None))
         return None
+
+    async def _create_plan(
+        self,
+        frozen: FrozenPlaylistPair,
+        left_entry: DeviceEntry,
+        right_entry: DeviceEntry,
+        left_transport: BaseDevice,
+        right_transport: BaseDevice,
+        left_copy: PlaylistCopy | None,
+        right_copy: PlaylistCopy | None,
+        contexts: Mapping[tuple[str, str], TranslationContext],
+        issues: list[Issue],
+        hashing: HashingBudget,
+    ) -> tuple[FrozenPairPlan, tuple[PlaylistWrite, ...]]:
+        """Build a create action from the sole valid copy and a confirmed absent target."""
+        if left_copy is not None:
+            source_entry, destination_entry = left_entry, right_entry
+            source_copy = left_copy
+            destination_ref = frozen.right_ref
+            destination_duplicates = frozen.right_duplicates
+            source_is_left = True
+        else:
+            assert right_copy is not None
+            source_entry, destination_entry = right_entry, left_entry
+            source_copy = right_copy
+            destination_ref = frozen.left_ref
+            destination_duplicates = frozen.left_duplicates
+            source_is_left = False
+        assert destination_ref is not None
+        assert source_copy.evidence is not None
+        source_device = source_entry.device
+        destination_device = destination_entry.device
+        assert source_device is not None and destination_device is not None
+        source_ref = frozen.left_ref if source_is_left else frozen.right_ref
+        assert source_ref is not None
+
+        if not any(
+            issue.code == "playlist_missing" and issue.device_id == destination_entry.device_id for issue in issues
+        ):
+            return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+        issues[:] = [
+            issue
+            for issue in issues
+            if not (issue.code == "playlist_missing" and issue.device_id == destination_entry.device_id)
+        ]
+        if any(issue.blocking for issue in issues):
+            return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+
+        if frozen.mode == "master" and frozen.leader_device_id != source_entry.device_id:
+            issues.append(_issue("playlist_create_wrong_direction", destination_entry.device_id, None))
+            return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+
+        destination_location = DeviceLocation(
+            device_id=destination_entry.device_id,
+            raw_path=destination_ref.path,
+        )
+        destination_root = owning_root(destination_device, destination_location.raw_path)
+        if destination_root is None or RootRole.PLAYLISTS not in destination_root.roles:
+            issues.append(_issue("playlist_create_no_target", destination_entry.device_id, None))
+            return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+
+        probe = await self._reads.probe_playlist_target(
+            destination_entry,
+            right_transport if source_is_left else left_transport,
+            destination_location,
+        )
+        if probe.state is PlaylistTargetState.UNKNOWN:
+            issues.append(_issue("playlist_create_incomplete", destination_entry.device_id, None))
+            return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+        if probe.state is PlaylistTargetState.OCCUPIED:
+            issues.append(_issue("target_collision", destination_entry.device_id, None))
+            return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+
+        context = contexts[(source_entry.device_id.value, destination_entry.device_id.value)]
+        translated: list[TrackOccurrence] = []
+        try:
+            for index, occurrence in enumerate(source_copy.occurrences):
+                translated.append(
+                    await self._reads.translate_occurrence(
+                        occurrence,
+                        context,
+                        source_digest=source_copy.catalog_digests[index],
+                    )
+                )
+        except PlaylistTranslationError as exc:
+            issues.append(_issue(getattr(exc, "code", "track_ambiguous"), None, None))
+            return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+
+        all_locations: dict[tuple[str, str], DeviceLocation] = {}
+        for occurrence in translated:
+            all_locations[(occurrence.location.device_id.value, location_keys(occurrence.location).path_key)] = (
+                occurrence.location
+            )
+        wanted = tuple(all_locations.values())
+        observed = await self._reads.observe_audio(
+            destination_device, right_transport if source_is_left else left_transport, wanted
+        )
+        facts_by_key: dict[tuple[str, str], FileEvidence] = {}
+        for location, fact in zip(wanted, observed, strict=True):
+            if fact is None:
+                issues.append(_issue("track_missing", destination_device.device_id, None))
+                return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+            facts_by_key[(destination_device.device_id.value, location_keys(location).path_key)] = fact
+
+        result, blocked = await self._dedupe_side(
+            tuple(translated),
+            destination_duplicates,
+            destination_device,
+            right_transport if source_is_left else left_transport,
+            facts_by_key,
+            hashing,
+            issues,
+        )
+        if blocked:
+            return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+
+        try:
+            output = render_m3u8(destination_device, destination_location, result.occurrences)
+        except PlaylistRenderLimitError:
+            issues.append(_issue("output_limit", destination_device.device_id, None))
+            return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+        except UnsupportedPlaylistMetadataError:
+            issues.append(_issue("unsupported_metadata", destination_device.device_id, None))
+            return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+        except (DomainError, ValueError):
+            issues.append(_issue("playlist_invalid", destination_device.device_id, None))
+            return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
+
+        destination_ref_snapshot = PlaylistRefConfig(
+            playlist_id=None,
+            path=destination_location.raw_path,
+            name=source_ref.name,
+            duplicates=source_ref.duplicates,
+        )
+        expected = frozen.source_config
+        if expected is not None and set(expected.refs) == {left_entry.device_id.value, right_entry.device_id.value}:
+            link = None
+        elif expected is None:
+            link = CreatedPairLink(
+                expected=None,
+                desired=PlaylistPairConfig(
+                    id=frozen.pair_id,
+                    name=source_ref.name,
+                    source=PlaylistPairSource.AUTO,
+                    confidence=None,
+                    matched_by=PlaylistMatchKind.CREATED,
+                    master=None,
+                    enabled=True,
+                    refs={
+                        source_entry.device_id.value: source_ref,
+                        destination_entry.device_id.value: destination_ref_snapshot,
+                    },
+                ),
+            )
+        else:
+            link = CreatedPairLink(
+                expected=expected,
+                desired=expected.model_copy(
+                    deep=True,
+                    update={
+                        "refs": {
+                            **expected.refs,
+                            destination_entry.device_id.value: destination_ref_snapshot,
+                        }
+                    },
+                ),
+            )
+
+        write = PlaylistWrite(
+            pair_id=frozen.pair_id,
+            target=MissingPlaylistTarget(location=destination_location, root=destination_root),
+            output_utf8=output.decode("utf-8"),
+            output_sha256=hashlib.sha256(output).hexdigest(),
+            entries_before=0,
+            entries_after=len(result.occurrences),
+            merge_removed=0,
+            duplicates_removed=sum(1 for duplicate in result.duplicates if duplicate.removed),
+            kind=PlaylistWriteKind.CREATE,
+            link=link,
+        )
+        pair_plan = _created_pair_plan(
+            frozen,
+            source_copy,
+            source_is_left,
+            issues,
+            duplicates=tuple(
+                replace(duplicate, device_id=destination_device.device_id) for duplicate in result.duplicates
+            ),
+            audio_guards=tuple(self._audio_guards(result.occurrences, facts_by_key)),
+        )
+        return pair_plan, (write,)
 
     async def _master_sequences(
         self,
@@ -832,13 +1389,18 @@ def _device_payload(entry: DeviceEntry) -> dict[str, object]:
         "id": entry.device_id.value,
         "kind": entry.kind.value,
         "fingerprint": entry.fingerprint,
-        "roots": [(root.slot, root.raw) for root in entry.roots],
+        "roots": [(root.slot, root.raw, sorted(role.value for role in root.roles)) for root in entry.roots],
         "excluded": [(root.slot, root.raw) for root in entry.excluded],
         "target_root": None if entry.target_root is None else [entry.target_root.slot, entry.target_root.raw],
+        "playlist_target_root": None
+        if entry.playlist_target_root is None
+        else [entry.playlist_target_root.slot, entry.playlist_target_root.raw],
     }
 
 
-def _ref_payload(ref: PlaylistRefConfig) -> dict[str, object]:
+def _ref_payload(ref: PlaylistRefConfig | None) -> dict[str, object] | None:
+    if ref is None:
+        return None
     return {"playlist_id": ref.playlist_id, "path": ref.path, "name": ref.name, "duplicates": ref.duplicates}
 
 
@@ -856,6 +1418,94 @@ def _merge_removed(original: Sequence[TrackOccurrence], proposed: Sequence[Track
     original_counts = Counter(location_keys(item.location).path_key for item in original)
     proposed_counts = Counter(location_keys(item.location).path_key for item in proposed)
     return sum(max(0, count - proposed_counts.get(key, 0)) for key, count in original_counts.items())
+
+
+def _created_pair_plan(
+    frozen: FrozenPlaylistPair,
+    source_copy: PlaylistCopy,
+    source_is_left: bool,
+    issues: Sequence[Issue],
+    *,
+    duplicates: tuple[DuplicateOccurrence, ...] = (),
+    audio_guards: tuple[AudioGuard, ...] = (),
+) -> FrozenPairPlan:
+    evidence = source_copy.evidence
+    return FrozenPairPlan(
+        pair_id=frozen.pair_id,
+        mode=frozen.mode,
+        leader_device_id=frozen.leader_device_id,
+        left=evidence if source_is_left else None,
+        right=None if source_is_left else evidence,
+        left_duplicates=frozen.left_duplicates,
+        right_duplicates=frozen.right_duplicates,
+        audio_guards=audio_guards,
+        issues=tuple(sorted(issues, key=_issue_sort_key)),
+        duplicates=duplicates,
+    )
+
+
+def _header_keys(entry: DeviceEntry, headers: Sequence[object]) -> frozenset[tuple[str, str]]:
+    keys: set[tuple[str, str]] = set()
+    if entry.device is None:
+        return frozenset()
+    for header in headers:
+        raw = getattr(header, "raw_path", None)
+        if not isinstance(raw, str):
+            continue
+        try:
+            resolved = normalize_playlist_location(
+                entry.device,
+                DeviceLocation(device_id=entry.device_id, raw_path=raw),
+            )
+        except DomainError:
+            continue
+        keys.add((resolved.device_id.value, location_keys(resolved).path_key))
+    return frozenset(keys)
+
+
+def _created_pair_id(
+    left_entry: DeviceEntry,
+    left_path: str,
+    right_entry: DeviceEntry,
+    right_path: str | None,
+) -> str:
+    left_key = (
+        ""
+        if not left_path
+        else location_keys(DeviceLocation(device_id=left_entry.device_id, raw_path=left_path)).path_key
+    )
+    right_key = (
+        ""
+        if not right_path
+        else location_keys(DeviceLocation(device_id=right_entry.device_id, raw_path=right_path)).path_key
+    )
+    payload = sorted(
+        [
+            [left_entry.device_id.value, left_key],
+            [right_entry.device_id.value, right_key],
+        ]
+    )
+    encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    return "created-" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+class _StaticPairStore:
+    """Minimal store view for a caller that supplied a frozen pair snapshot."""
+
+    def __init__(self, snapshot: PlaylistPairsConfig) -> None:
+        self._snapshot = snapshot
+
+    async def load_or_empty(self) -> PlaylistPairsConfig:
+        return self._snapshot
+
+    async def merge_auto(
+        self,
+        detected: Sequence[PlaylistPairConfig],
+        *,
+        complete: bool = True,
+    ) -> PlaylistPairsConfig:
+        del detected, complete
+        raise InvalidRequestError("a static pair snapshot cannot be saved")
 
 
 __all__ = [

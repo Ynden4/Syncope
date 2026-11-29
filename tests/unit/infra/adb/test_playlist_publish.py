@@ -81,6 +81,62 @@ def test_guarded_replace_probes_and_uses_only_no_copy_mv() -> None:
     assert not any(".syncope-playlist-probe-" in path for path in gateway.nodes)
 
 
+def test_create_publishes_missing_playlist_without_copy_or_replacement() -> None:
+    gateway = make_gateway()
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
+    publisher = adapter.playlist_publisher()
+    target = make_location(f"{CONFIGURED}/New/Mix.m3u8")
+    content = b"#EXTM3U\nnew\n"
+
+    assert asyncio.run(publisher.supports_create(target))
+    asyncio.run(publisher.create(target, content))
+
+    created = gateway.node(f"{PHYSICAL}/New/Mix.m3u8")
+    assert created is not None and created.data == content
+    assert any(command.startswith("ln -T ") for command in gateway.shell_calls)
+    assert not any(".syncope-playlist-stage-" in path for path in gateway.nodes)
+    assert not any(".syncope-playlist-probe-create-" in path for path in gateway.nodes)
+
+
+def test_create_never_replaces_an_occupied_target() -> None:
+    gateway = make_gateway()
+    gateway.put_file(PHYSICAL + "/Playlists/Mix.m3u8", b"foreign", mtime=1_700_000_000)
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
+    publisher = adapter.playlist_publisher()
+
+    with pytest.raises(PlaylistPublishRejected):
+        asyncio.run(publisher.create(make_location(), b"#EXTM3U\n"))
+    assert gateway.node(PHYSICAL + "/Playlists/Mix.m3u8").data == b"foreign"
+
+
+def test_create_is_unavailable_when_hardlink_probe_fails() -> None:
+    gateway = make_gateway()
+    gateway.hardlink_supported = False
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
+    publisher = adapter.playlist_publisher()
+    target = make_location(f"{CONFIGURED}/New/Mix.m3u8")
+
+    assert asyncio.run(publisher.supports_create(target)) is False
+    with pytest.raises(PlaylistPublishRejected):
+        asyncio.run(publisher.create(target, b"#EXTM3U\n"))
+
+
+def test_toybox_rename_fallback_preserves_inode_and_replaces_target() -> None:
+    gateway = make_gateway()
+    gateway.gnu_rename_supported = False
+    original = b"#EXTM3U\nold\n"
+    node = gateway.put_file(PHYSICAL + "/Playlists/Mix.m3u8", original, mtime=1_700_000_000)
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
+    publisher = adapter.playlist_publisher()
+    output = b"#EXTM3U\nnew\n"
+
+    assert asyncio.run(publisher.supports(make_location()))
+    asyncio.run(publisher.replace(request(original, output, modified_at=datetime.fromtimestamp(node.mtime, UTC))))
+
+    assert gateway.node(PHYSICAL + "/Playlists/Mix.m3u8").data == output
+    assert any(command.startswith("mv -fT -- ") for command in gateway.shell_calls)
+
+
 def test_unsupported_probe_keeps_the_original_and_reports_no_support() -> None:
     gateway = make_gateway()
     gateway.rename_supported = False

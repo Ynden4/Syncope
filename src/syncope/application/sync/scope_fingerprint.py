@@ -1,6 +1,5 @@
 """Stable fingerprints for sync scope configuration and sealed plans."""
 
-
 from __future__ import annotations
 
 import hashlib
@@ -67,14 +66,14 @@ def _config_fingerprint(
             "kind": left.kind.value,
             "roots": sorted((root.slot, path_key(left.kind, root.raw)) for root in left.roots),
             "excluded": sorted((root.slot, path_key(left.kind, root.raw)) for root in left.excluded),
-            "target": path_key(left.kind, left.target_root.raw),
+            "target": None if left.target_root is None else path_key(left.kind, left.target_root.raw),
         },
         "right": {
             "id": right.device_id.value,
             "kind": right.kind.value,
             "roots": sorted((root.slot, path_key(right.kind, root.raw)) for root in right.roots),
             "excluded": sorted((root.slot, path_key(right.kind, root.raw)) for root in right.excluded),
-            "target": path_key(right.kind, right.target_root.raw),
+            "target": None if right.target_root is None else path_key(right.kind, right.target_root.raw),
         },
     }
     return _digest(payload)

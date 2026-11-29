@@ -32,12 +32,14 @@ def scope_fingerprint(scope: MatchingScope) -> str:
     return _digest(
         {
             "local_device": scope.local_device_id.value,
+            "local_denied": sorted(scope_path_key(scope.local_kind, item) for item in scope.local_denied),
             "local_excluded": sorted(scope_path_key(scope.local_kind, item) for item in scope.local_excluded),
             "local_kind": scope.local_kind.value,
             "local_roots": sorted(scope_path_key(scope.local_kind, item) for item in scope.local_roots),
             "pair_id": scope.pair_id,
             "pair_slot": scope.pair_slot,
             "remote_device": scope.remote_device_id.value,
+            "remote_denied": sorted(scope_path_key(scope.remote_kind, item) for item in scope.remote_denied),
             "remote_excluded": sorted(scope_path_key(scope.remote_kind, item) for item in scope.remote_excluded),
             "remote_kind": scope.remote_kind.value,
             "remote_roots": sorted(scope_path_key(scope.remote_kind, item) for item in scope.remote_roots),

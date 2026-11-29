@@ -16,6 +16,7 @@ from typing import Annotated, Self
 
 from pydantic import ConfigDict, Field, RootModel, field_validator, model_validator
 
+from syncope.config.defaults import MASTER_BIDIRECTIONAL
 from syncope.config.models import (
     ConfigModel,
     NonEmptyStr,
@@ -24,7 +25,7 @@ from syncope.config.models import (
     StrictBool,
     StrictFloat,
 )
-from syncope.domain.devices.models import DeviceKind, device_path, path_key
+from syncope.domain.devices.models import DeviceKind, RootRole, device_path, path_key
 from syncope.exceptions import DomainError
 
 
@@ -83,6 +84,7 @@ class DirectoryPairConfig(ConfigModel):
     slot: NonEmptyStr
     paths: dict[NonEmptyStr, NonEmptyStr] = Field(min_length=1)
     excluded: DirectoryPairExcludedConfig = Field(default_factory=lambda: DirectoryPairExcludedConfig({}))
+    roles: dict[NonEmptyStr, tuple[RootRole, ...]] = Field(default_factory=dict)
 
     @field_validator("paths")
     @classmethod
@@ -95,7 +97,18 @@ class DirectoryPairConfig(ConfigModel):
     def _at_least_one_side(self) -> Self:
         if not self.paths:
             raise ValueError("a directory pair must have at least one device path")
+        for device_id, roles in self.roles.items():
+            if device_id not in self.paths:
+                raise ValueError(f"roles for device {device_id!r} require a path in the same pair")
+            if not roles:
+                raise ValueError(f"roles for device {device_id!r} must not be empty")
+            if len(roles) != len(set(roles)):
+                raise ValueError(f"roles for device {device_id!r} must be unique")
         return self
+
+    def roles_for(self, device_id: str) -> tuple[RootRole, ...]:
+        """Effective roles of this pair's root on one device."""
+        return self.roles.get(device_id, (RootRole.TRACKS, RootRole.PLAYLISTS))
 
 
 class DirectoryPairsConfig(ConfigModel):
@@ -103,6 +116,7 @@ class DirectoryPairsConfig(ConfigModel):
 
     schema_version: SchemaVersion
     targets: DirectoryTargetsConfig = Field(default_factory=lambda: DirectoryTargetsConfig({}))
+    playlist_targets: DirectoryTargetsConfig = Field(default_factory=lambda: DirectoryTargetsConfig({}))
     pairs: tuple[DirectoryPairConfig, ...] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -111,7 +125,7 @@ class DirectoryPairsConfig(ConfigModel):
         if len(ids) != len(set(ids)):
             raise ValueError("directory pair ids must be unique")
 
-        roots: dict[str, list[tuple[str, str]]] = {}
+        roots: dict[str, list[tuple[str, str, tuple[RootRole, ...]]]] = {}
         seen: dict[str, set[str]] = {}
         for pair in self.pairs:
             for device_id, raw in pair.paths.items():
@@ -121,28 +135,43 @@ class DirectoryPairsConfig(ConfigModel):
                 if key in device_seen:
                     raise ValueError(f"equivalent paths for device {device_id!r} must not be repeated")
                 device_seen.add(key)
-                roots.setdefault(device_id, []).append((pair.slot, raw))
+                roots.setdefault(device_id, []).append((pair.slot, raw, pair.roles_for(device_id)))
 
         for pair in self.pairs:
             for device_id, paths in pair.excluded.root.items():
                 device_roots = roots.get(device_id, [])
                 for raw in paths:
                     kind = infer_device_kind(raw)
-                    if not any(_is_within(kind, raw, root) for _, root in device_roots):
+                    if not any(_is_within(kind, raw, root) for _, root, _roles in device_roots):
                         raise ValueError(f"excluded path {raw!r} is not inside any root of device {device_id!r}")
 
         for device_id, target in self.targets.root.items():
-            device_roots = roots.get(device_id, [])
-            kind = infer_device_kind(target)
-            root_keys = {path_key(kind, raw) for _, raw in device_roots}
-            if path_key(kind, target) not in root_keys:
-                raise ValueError(f"target {target!r} of device {device_id!r} must be one of its configured roots")
-            target_path = device_path(kind, target)
-            for pair in self.pairs:
-                for raw in pair.excluded.root.get(device_id, ()):
-                    if target_path.is_relative_to(device_path(kind, raw)):
-                        raise ValueError(f"target of device {device_id!r} must not be covered by an excluded folder")
+            self._check_target(device_id, target, roots, RootRole.TRACKS, "target")
+        for device_id, target in self.playlist_targets.root.items():
+            self._check_target(device_id, target, roots, RootRole.PLAYLISTS, "playlist target")
         return self
+
+    def _check_target(
+        self,
+        device_id: str,
+        target: str,
+        roots: dict[str, list[tuple[str, str, tuple[RootRole, ...]]]],
+        role: RootRole,
+        label: str,
+    ) -> None:
+        device_roots = roots.get(device_id, [])
+        kind = infer_device_kind(target)
+        key = path_key(kind, target)
+        matching = next(((slot, raw, roles) for slot, raw, roles in device_roots if path_key(kind, raw) == key), None)
+        if matching is None:
+            raise ValueError(f"{label} {target!r} of device {device_id!r} must be one of its configured roots")
+        if role not in matching[2]:
+            raise ValueError(f"{label} {target!r} of device {device_id!r} must have the {role.value} role")
+        target_path = device_path(kind, target)
+        for pair in self.pairs:
+            for raw in pair.excluded.root.get(device_id, ()):
+                if target_path.is_relative_to(device_path(kind, raw)):
+                    raise ValueError(f"{label} of device {device_id!r} must not be covered by an excluded folder")
 
 
 class PlaylistPairSource(StrEnum):
@@ -158,6 +187,7 @@ class PlaylistMatchKind(StrEnum):
     NAME = "name"
     CONTENT = "content"
     MANUAL = "manual"
+    CREATED = "created"
 
 
 class PlaylistRefConfig(ConfigModel):
@@ -199,11 +229,14 @@ class PlaylistPairConfig(ConfigModel):
                 raise ValueError("manual playlist pairs must have confidence=null")
         else:
             if self.matched_by is PlaylistMatchKind.MANUAL:
-                raise ValueError("auto playlist pairs must use matched_by=name or matched_by=content")
-            if self.confidence is None:
+                raise ValueError("auto playlist pairs must use matched_by=name, content or created")
+            if self.matched_by is PlaylistMatchKind.CREATED:
+                if self.confidence is not None:
+                    raise ValueError("created playlist pairs must have confidence=null")
+            elif self.confidence is None:
                 raise ValueError("auto playlist pairs require confidence")
 
-        if self.master is not None and self.master not in self.refs:
+        if self.master is not None and self.master != MASTER_BIDIRECTIONAL and self.master not in self.refs:
             raise ValueError(f"master {self.master!r} must be one of the pair's device references")
         return self
 

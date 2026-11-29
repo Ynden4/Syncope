@@ -241,6 +241,7 @@ async def open_runtime(
                 pair_store=pair_store,
                 config=runtime_config,
                 matching=matching,
+                directory_pairs=pairs,
                 playlist_publisher_factory=playlist_publisher_factory,
             )
         manager = TaskManager(

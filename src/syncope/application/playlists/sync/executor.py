@@ -17,18 +17,22 @@ from typing import Protocol, Self
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.tasks import TaskId
 from syncope.application.playlists.sync.models import (
+    MissingPlaylistTarget,
     PlaylistPlanInvalidError,
     PlaylistPlanLimitError,
+    PlaylistPlanStaleError,
     PlaylistSyncObservation,
     PlaylistSyncRepositoryProtocol,
     PlaylistSyncStepState,
     PlaylistWrite,
+    PlaylistWriteKind,
 )
 from syncope.application.playlists.sync.reads import PlaylistSyncReads
 from syncope.application.playlists.sync.writer import ApplyStepOutcome, PlaylistSyncWriter
 from syncope.application.sync.evidence import HashingBudget, full_sha256
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind
 from syncope.domain.devices.ports import BaseDevice
+from syncope.domain.sync.models import FileEvidence
 
 MAX_BACKUP_BYTES = 4 * 1024 * 1024
 MAX_PLAN_BACKUP_BYTES = 64 * 1024 * 1024
@@ -57,6 +61,11 @@ class InspectObservation:
     action_index: int
     observation: PlaylistSyncObservation
     backup_available: bool
+    link_state: str | None = None
+
+
+class PlaylistPairReaderProtocol(Protocol):
+    async def load_or_empty(self) -> object: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,10 +94,13 @@ class PlaylistSyncExecutor:
         uow_factory: Callable[[], _PlaylistSyncUoWProtocol],
         reads: PlaylistSyncReads,
         writer: PlaylistSyncWriter,
+        *,
+        pairs_store: PlaylistPairReaderProtocol | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._reads = reads
         self._writer = writer
+        self._pairs_store = pairs_store
 
     async def apply(
         self,
@@ -105,9 +117,16 @@ class PlaylistSyncExecutor:
             if stored is None:
                 raise PlaylistPlanInvalidError(f"playlist sync plan is missing or unusable: {plan_id!r}")
             plan = stored.plan
-            if len(plan.writes) > 0:
-                total = sum(write.target.size for write in plan.writes)
-                if any(write.target.size > MAX_BACKUP_BYTES for write in plan.writes):
+            if plan.schema_version == 1:
+                raise PlaylistPlanStaleError("schema v1 plans are inspect-only; create a new plan")
+            replacement_targets = tuple(
+                write.target
+                for write in plan.writes
+                if write.kind is PlaylistWriteKind.REPLACE and isinstance(write.target, FileEvidence)
+            )
+            if replacement_targets:
+                total = sum(target.size for target in replacement_targets)
+                if any(target.size > MAX_BACKUP_BYTES for target in replacement_targets):
                     raise PlaylistPlanLimitError("a playlist backup exceeds the per-action limit")
                 if total > MAX_PLAN_BACKUP_BYTES:
                     raise PlaylistPlanLimitError("playlist backups exceed the per-plan limit")
@@ -118,8 +137,8 @@ class PlaylistSyncExecutor:
                 raise PlaylistPlanInvalidError(f"playlist sync plan is already claimed: {plan_id!r}")
             await uow.commit()
 
-        async def on_start(index: int, write: PlaylistWrite, original: bytes) -> None:
-            digest = hashlib.sha256(original).hexdigest()
+        async def on_start(index: int, write: PlaylistWrite, original: bytes | None) -> None:
+            digest = None if original is None else hashlib.sha256(original).hexdigest()
             async with self._uow_factory() as uow:
                 repository = uow.playlist_sync
                 await repository.start(plan_id, index, original, digest)
@@ -179,6 +198,7 @@ class PlaylistSyncExecutor:
             )
             observations: list[InspectObservation] = []
             exported: list[str] = []
+            pair_snapshot = None if self._pairs_store is None else await self._pairs_store.load_or_empty()
             for index, write in enumerate(writes):
                 found = devices.get(write.target.location.device_id)
                 if found is None or found[0].device is None:
@@ -189,11 +209,22 @@ class PlaylistSyncExecutor:
                 backup = await repository.get_backup(plan_id, index)
                 if backup_dir is not None and backup is not None:
                     exported.append(self._export_backup(backup_dir, plan_id, index, backup))
+                link_state: str | None = None
+                if write.kind is PlaylistWriteKind.CREATE:
+                    if write.link is None:
+                        link_state = "not_required"
+                    elif pair_snapshot is None:
+                        link_state = "unknown"
+                    else:
+                        refs = getattr(pair_snapshot, "pairs", ())
+                        found = next((pair for pair in refs if pair.id == write.link.desired.id), None)
+                        link_state = "saved" if found == write.link.desired else "missing"
                 observations.append(
                     InspectObservation(
                         action_index=index,
                         observation=observation,
                         backup_available=backup is not None,
+                        link_state=link_state,
                     )
                 )
             await uow.commit()
@@ -222,6 +253,8 @@ class PlaylistSyncExecutor:
             return PlaylistSyncObservation.UNKNOWN
         if digest == write.output_sha256:
             return PlaylistSyncObservation.PUBLISHED
+        if isinstance(write.target, MissingPlaylistTarget):
+            return PlaylistSyncObservation.DIVERGENT
         if digest == write.target.sha256:
             return PlaylistSyncObservation.ORIGINAL
         return PlaylistSyncObservation.DIVERGENT

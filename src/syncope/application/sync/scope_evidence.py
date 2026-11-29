@@ -1,6 +1,5 @@
 """Snapshot fact extraction, mirror reconciliation and targeted absence probes."""
 
-
 from __future__ import annotations
 
 from collections import defaultdict
@@ -10,7 +9,15 @@ from datetime import UTC, datetime
 from syncope.application.sync.evidence import HashingBudget, SyncHashError, TransportEvidenceReader, full_sha256
 from syncope.application.sync.planner import _InvalidCoverageError
 from syncope.application.sync.ports import SyncEvidenceError
-from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, path_key
+from syncope.domain.devices.models import (
+    Device,
+    DeviceId,
+    DeviceKind,
+    DeviceRoot,
+    RootRole,
+    device_path,
+    path_key,
+)
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation
 from syncope.domain.paths.normalize import location_in_root, to_canonical
@@ -50,6 +57,8 @@ def _metadata_equal(left: FileEvidence, right: FileEvidence) -> bool:
 
 
 def _owner_root(device: Device, canonical: CanonicalPath) -> DeviceRoot | None:
+    best: DeviceRoot | None = None
+    best_parts = -1
     for root in device.roots:
         if root.slot != canonical.slot:
             continue
@@ -58,8 +67,11 @@ def _owner_root(device: Device, canonical: CanonicalPath) -> DeviceRoot | None:
         except Exception:
             continue
         if to_canonical(location, device) == canonical:
-            return root
-    return None
+            root_parts = len(device_path(device.kind, root.raw).parts)
+            if root_parts > best_parts:
+                best = root
+                best_parts = root_parts
+    return best
 
 
 def _scope_slot_roots(slot_scope: SyncSlotScope, left: bool) -> tuple[DeviceRoot, ...]:
@@ -225,6 +237,9 @@ async def _prepare_side(
         if canonical is None:
             raise _InvalidCoverageError(device.device_id)
         if canonical.slot != slot_scope.slot:
+            continue
+        owner = _owner_root(device, canonical)
+        if owner is None or RootRole.TRACKS not in owner.roles:
             continue
         if pair_mode and not _in_selected_roots(device, canonical, roots):
             continue
@@ -480,10 +495,8 @@ async def _exact_target_absent(
     return False, "target_collision"
 
 
-
 def _target_root_for(slot_scope: SyncSlotScope, side: _SideFacts, left_id: DeviceId) -> DeviceRoot | None:
     return slot_scope.left_target if side.device.device_id == left_id else slot_scope.right_target
-
 
 
 def _casefold_key(canonical: CanonicalPath) -> tuple[str, tuple[str, ...]]:

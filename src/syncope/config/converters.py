@@ -14,8 +14,8 @@ from syncope.config import defaults
 from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import validate_model
 from syncope.config.models import AppConfig, ConflictPolicy, DeviceConfig, MatchingConfig, MatchRuleConfig
-from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig
-from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, device_path, path_key
+from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig, infer_device_kind
+from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, RootRole, device_path, path_key
 from syncope.domain.sync.models import SyncTopology
 from syncope.domain.tracks.models import TrackFormat
 from syncope.exceptions import DomainError
@@ -255,6 +255,38 @@ def _containing_root(
     return max(matches, key=lambda item: len(device_path(kind, item[1]).parts))
 
 
+def _configured_roots(
+    descriptor: DeviceConfig,
+    directory_pairs: DirectoryPairsConfig,
+) -> list[tuple[str, str, tuple[RootRole, ...]]]:
+    roots: list[tuple[str, str, tuple[RootRole, ...]]] = []
+    for pair in directory_pairs.pairs:
+        if descriptor.id in pair.paths:
+            roots.append((pair.slot, pair.paths[descriptor.id], pair.roles_for(descriptor.id)))
+    return roots
+
+
+def _target_root(
+    kind: DeviceKind,
+    descriptor_id: str,
+    raw: str | None,
+    roots: list[tuple[str, str, tuple[RootRole, ...]]],
+    role: RootRole,
+    label: str,
+) -> DeviceRoot | None:
+    if raw is None:
+        return None
+    if infer_device_kind(raw) is not kind:
+        raise ConfigValidationError(f"{label} {raw!r} of device {descriptor_id!r} is not a {kind.value} path")
+    key = path_key(kind, raw)
+    selected = next(((slot, value, roles) for slot, value, roles in roots if path_key(kind, value) == key), None)
+    if selected is None:
+        raise ConfigValidationError(f"{label} {raw!r} must be one of the configured roots of {descriptor_id!r}")
+    if role not in selected[2]:
+        raise ConfigValidationError(f"{label} {raw!r} must have the {role.value} role")
+    return DeviceRoot(raw=selected[1], slot=selected[0], roles=frozenset(selected[2]))
+
+
 def build_domain_device(descriptor: DeviceConfig, directory_pairs: DirectoryPairsConfig) -> Device:
     """Build one enabled domain device from its descriptor and the pair file.
 
@@ -262,24 +294,27 @@ def build_domain_device(descriptor: DeviceConfig, directory_pairs: DirectoryPair
     a per-device configuration error instead of hiding every other device.
     """
     kind = DeviceKind(descriptor.kind)
-    roots = [(pair.slot, pair.paths[descriptor.id]) for pair in directory_pairs.pairs if descriptor.id in pair.paths]
+    roots = _configured_roots(descriptor, directory_pairs)
     if not roots:
         raise ConfigValidationError(f"enabled {kind.value} device {descriptor.id!r} has no roots in directory_pairs")
+    track_roots = [item for item in roots if RootRole.TRACKS in item[2]]
     target = directory_pairs.targets.root.get(descriptor.id)
-    if target is None:
+    if target is None and track_roots:
         raise ConfigValidationError(f"enabled {kind.value} device {descriptor.id!r} requires a directory target")
-    target_key = path_key(kind, target)
-    target_root = next(
-        ((slot, raw) for slot, raw in roots if path_key(kind, raw) == target_key),
-        None,
+    target_root = _target_root(kind, descriptor.id, target, roots, RootRole.TRACKS, "directory target")
+    playlist_target_root = _target_root(
+        kind,
+        descriptor.id,
+        directory_pairs.playlist_targets.root.get(descriptor.id),
+        roots,
+        RootRole.PLAYLISTS,
+        "playlist target",
     )
-    if target_root is None:
-        raise ConfigValidationError(f"{kind.value} directory target {target!r} must be one of the configured roots")
 
     excluded: list[DeviceRoot] = []
     for pair in directory_pairs.pairs:
         for raw in pair.excluded.root.get(descriptor.id, ()):
-            containing = _containing_root(kind, raw, roots)
+            containing = _containing_root(kind, raw, [(slot, value) for slot, value, _roles in roots])
             if containing is None:
                 raise ConfigValidationError(f"excluded {kind.value} path {raw!r} is not inside any configured root")
             excluded.append(DeviceRoot(raw=raw, slot=containing[0]))
@@ -288,9 +323,10 @@ def build_domain_device(descriptor: DeviceConfig, directory_pairs: DirectoryPair
         return Device(
             device_id=DeviceId(descriptor.id),
             kind=kind,
-            roots=tuple(DeviceRoot(raw=raw, slot=slot) for slot, raw in roots),
-            target_root=DeviceRoot(raw=target_root[1], slot=target_root[0]),
+            roots=tuple(DeviceRoot(raw=raw, slot=slot, roles=frozenset(roles)) for slot, raw, roles in roots),
+            target_root=target_root,
             excluded=tuple(excluded),
+            playlist_target_root=playlist_target_root,
             name=descriptor.name,
         )
     except DomainError as exc:
@@ -307,12 +343,20 @@ def domain_devices(config: AppConfig, directory_pairs: DirectoryPairsConfig) -> 
     """
     by_id = {device.id: device for device in config.devices.items}
     referenced: set[str] = set(directory_pairs.targets.root)
+    referenced.update(directory_pairs.playlist_targets.root)
     for pair in directory_pairs.pairs:
         referenced.update(pair.paths)
         referenced.update(pair.excluded.root)
     unknown = referenced - by_id.keys()
     if unknown:
         raise ConfigValidationError(f"directory_pairs references unknown device ids: {', '.join(sorted(unknown))}")
+    for targets in (directory_pairs.targets.root, directory_pairs.playlist_targets.root):
+        for device_id, raw in targets.items():
+            descriptor = by_id[device_id]
+            try:
+                device_path(DeviceKind(descriptor.kind), raw)
+            except DomainError as exc:
+                raise ConfigValidationError(f"directory target {raw!r} is not valid for device {device_id!r}") from exc
 
     return tuple(
         build_domain_device(descriptor, directory_pairs) for descriptor in config.devices.items if descriptor.enabled

@@ -46,7 +46,9 @@ class FakePlaylistSyncService:
         self.plan_calls = 0
         self.apply_calls = 0
 
-    async def discover(self, left, right, *, save: bool, on_progress=None, is_stopping=lambda: False):
+    async def discover(
+        self, left, right, *, save: bool, accept_unverified: bool = False, on_progress=None, is_stopping=lambda: False
+    ):
         self.discover_calls += 1
         if on_progress is not None:
             from syncope.application.dto.tasks import PlaylistSyncTaskProgress
@@ -262,7 +264,16 @@ async def test_cancellation_releases_queued_playlist_reservations(database: Data
             super().__init__(plan)
             self.started = asyncio.Event()
 
-        async def discover(self, left, right, *, save: bool, on_progress=None, is_stopping=lambda: False):
+        async def discover(
+            self,
+            left,
+            right,
+            *,
+            save: bool,
+            accept_unverified: bool = False,
+            on_progress=None,
+            is_stopping=lambda: False,
+        ):
             self.started.set()
             await asyncio.Event().wait()
 

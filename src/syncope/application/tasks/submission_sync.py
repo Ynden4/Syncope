@@ -262,6 +262,7 @@ class SyncTaskSubmissions:
         right: DeviceId,
         *,
         save: bool,
+        accept_unverified: bool = False,
         on_progress: PlaylistSyncPresenter | None = None,
     ) -> TaskRecord:
         """Submit one durable automatic playlist discovery run."""
@@ -313,6 +314,7 @@ class SyncTaskSubmissions:
                 presenter=on_progress,
                 playlist_sync_entries=(left_entry, right_entry),
                 playlist_save=save,
+                playlist_accept_unverified=accept_unverified,
             )
             self._start(task_id, execution, "syncope-playlist-discover")
             return record
@@ -479,6 +481,7 @@ class SyncTaskSubmissions:
                 )
             finally:
                 self.release(reservation_id)
+
 
 def context_with_plan_id(context: SyncTaskContext, plan_id: str) -> SyncTaskContext:
     return replace(context, plan_id=plan_id)

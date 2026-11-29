@@ -48,15 +48,19 @@ def side(
     device_id: str = "pc",
     kind: DeviceKind = DeviceKind.WINDOWS,
     roots: tuple[str, ...] = (),
+    denied: tuple[str, ...] = (),
     excluded: tuple[str, ...] = (),
     match_side: MatchSide = MatchSide.LOCAL,
+    limit: int = 100_000,
 ) -> MatchingSideScope:
     return MatchingSideScope(
         device_id=DeviceId(device_id),
         kind=kind,
         side=match_side,
         roots=roots,
+        denied=denied,
         excluded=excluded,
+        limit=limit,
     )
 
 
@@ -89,7 +93,7 @@ async def test_pair_scope_uses_roots_exclusions_and_windows_case_folding(databas
     assert [track.track_id.value for track in tracks] == ["case", "inside"]
 
 
-async def test_no_pair_scope_returns_every_location_of_the_device(database: Database) -> None:
+async def test_explicitly_empty_scope_returns_no_locations(database: Database) -> None:
     local = observed_track("local", (make_observation(raw_path=r"D:\Other\b.mp3"),))
     other_device = observed_track(
         "other",
@@ -99,7 +103,38 @@ async def test_no_pair_scope_returns_every_location_of_the_device(database: Data
 
     tracks = await load(database, side())
 
-    assert [track.track_id.value for track in tracks] == ["local"]
+    assert tracks == ()
+
+
+async def test_nested_playlist_only_root_is_denied_and_deeper_track_root_reallowed(database: Database) -> None:
+    allowed = observed_track("allowed", (make_observation(raw_path=r"C:\Music\A.mp3"),))
+    denied = observed_track("denied", (make_observation(raw_path=r"C:\Music\Playlists\B.mp3"),))
+    deeper = observed_track("deeper", (make_observation(raw_path=r"C:\Music\Playlists\More\C.mp3"),))
+    sibling = observed_track("sibling", (make_observation(raw_path=r"C:\Music2\D.mp3"),))
+    await add(database, allowed, denied, deeper, sibling)
+
+    tracks = await load(
+        database,
+        side(
+            roots=(r"C:\Music", r"C:\Music\Playlists\More"),
+            denied=(r"C:\Music\Playlists",),
+        ),
+    )
+
+    assert [track.track_id.value for track in tracks] == ["allowed", "deeper"]
+
+
+async def test_limit_is_not_consumed_by_outside_locations(database: Database) -> None:
+    await add(
+        database,
+        observed_track("outside-a", (make_observation(raw_path=r"D:\Other\a.mp3"),)),
+        observed_track("outside-b", (make_observation(raw_path=r"D:\Other\b.mp3"),)),
+        observed_track("inside", (make_observation(raw_path=r"C:\Music\c.mp3"),)),
+    )
+
+    tracks = await load(database, side(roots=(r"C:\Music",), limit=1))
+
+    assert [track.track_id.value for track in tracks] == ["inside"]
 
 
 async def test_android_scope_is_case_sensitive(database: Database) -> None:
@@ -148,7 +183,7 @@ async def test_soft_deleted_tracks_are_excluded(database: Database) -> None:
         observed_track("deleted", (make_observation(raw_path=r"C:\Music\deleted.mp3"),), is_deleted=True),
     )
 
-    tracks = await load(database, side())
+    tracks = await load(database, side(roots=(r"C:\Music",)))
 
     assert [track.track_id.value for track in tracks] == ["live"]
 

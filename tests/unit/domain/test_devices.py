@@ -10,7 +10,7 @@ from factories.devices import ANDROID_ROOT, WINDOWS_ROOT, make_android_device, m
 from factories.paths import make_canonical, make_location
 from factories.snapshots import make_snapshot
 from syncope.domain.devices.errors import EmptyDeviceIdError, EmptyDeviceRootError, InvalidDeviceRootsError
-from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot
+from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, RootRole, roles_for_path
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition, ScanProgressCallback, ScanResult
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation
@@ -119,6 +119,32 @@ class TestDevice:
         assert device.kind is DeviceKind.ANDROID
         assert device.roots[0].raw == ANDROID_ROOT
         assert device.name == "Pixel"
+
+    def test_playlist_only_device_does_not_require_a_track_target(self) -> None:
+        root = DeviceRoot(raw=r"C:\Music\Playlists", slot="playlists", roles=frozenset({RootRole.PLAYLISTS}))
+        device = Device(device_id=DeviceId("pc"), kind=DeviceKind.WINDOWS, roots=(root,))
+
+        assert device.target_root is None
+        assert device.playlist_target_root is None
+
+    def test_track_device_requires_a_track_target(self) -> None:
+        root = DeviceRoot(raw=r"C:\Music", slot="music", roles=frozenset({RootRole.TRACKS}))
+        with pytest.raises(InvalidDeviceRootsError):
+            Device(device_id=DeviceId("pc"), kind=DeviceKind.WINDOWS, roots=(root,))
+
+    def test_deepest_root_owns_roles(self) -> None:
+        parent = DeviceRoot(raw=r"C:\Music", slot="music", roles=frozenset({RootRole.TRACKS}))
+        child = DeviceRoot(raw=r"C:\Music\Playlists", slot="playlists", roles=frozenset({RootRole.PLAYLISTS}))
+        device = Device(
+            device_id=DeviceId("pc"),
+            kind=DeviceKind.WINDOWS,
+            roots=(parent, child),
+            target_root=parent,
+        )
+
+        assert roles_for_path(device, r"C:\Music\A.flac") == frozenset({RootRole.TRACKS})
+        assert roles_for_path(device, r"C:\Music\Playlists\Mix.m3u8") == frozenset({RootRole.PLAYLISTS})
+        assert roles_for_path(device, r"C:\Music\Playlists") == frozenset()
 
     def test_device_is_frozen(self) -> None:
         device = make_windows_device()

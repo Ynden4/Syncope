@@ -113,6 +113,7 @@ class FakeTransport:
         self.files = files
         self.observed: list[tuple[str, ...]] = []
         self.read_slices: list[tuple[str, int, int]] = []
+        self.snapshot_complete = True
 
     @property
     def device_id(self) -> DeviceId:
@@ -144,6 +145,27 @@ class FakeTransport:
     async def read_slice(self, location: DeviceLocation, offset: int, size: int) -> bytes:
         self.read_slices.append((location.raw_path, offset, size))
         return self.files[location.raw_path][0][offset : offset + size]
+
+    async def take_snapshot(self, scope) -> SnapshotResult:
+        del scope
+        entries = tuple(
+            TrackSnapshot(
+                location=make_location(self._device.device_id.value, raw_path),
+                size=len(data),
+                modified_at=mtime,
+            )
+            for raw_path, (data, mtime) in self.files.items()
+        )
+        snapshot = DeviceSnapshot(
+            device_id=self._device.device_id,
+            taken_at=NOW,
+            entries=entries,
+            kind=self._device.kind,
+            scope=tuple(root.raw for root in self._device.roots),
+            scope_kind=SnapshotScopeKind.LIBRARY,
+            complete=self.snapshot_complete,
+        )
+        return SnapshotResult(snapshot=snapshot)
 
 
 class FakeReader:
@@ -185,7 +207,7 @@ class FakeCatalog:
         self.calls.append(requested)
         return {key: self.owners[key] for key in requested if key in self.owners}
 
-    async def lookup_unique_full_digests(self, digests: Sequence[str]):
+    async def lookup_unique_full_digests(self, digests: Sequence[str], *, scopes=()):
         if self.unique_digests is not None:
             return frozenset(set(digests) & self.unique_digests)
         return frozenset(set(digests) & _observed_digests(self.owners.values()))
@@ -390,6 +412,38 @@ def test_discovery_dry_run_writes_nothing_and_reports_eligible() -> None:
     assert [proposal.status for proposal in report.proposals] == ["eligible"]
     assert report.saved_count == 0
     assert store.merges == 0
+
+
+def test_discovery_ignores_headers_outside_current_roots() -> None:
+    discovery, _provider, _pc, _phone, store, uow = setup_discovery()
+    uow.playlist_reads.headers = (
+        header("pc", r"C:\Users\Lenovo\Music\Playlists\sayooshi.m3u8", "sayooshi"),
+        header("phone", "/storage/emulated/0/Music/Playlists/sayooshi.m3u8", "sayooshi"),
+    )
+    report = asyncio.run(discovery.discover(DeviceId("pc"), DeviceId("phone"), save=True))
+    assert report.proposals == ()
+    assert report.saved_count == 0
+    assert store.merges == 0
+
+
+def test_discovery_save_accepts_unverified_only_when_explicitly_confirmed() -> None:
+    discovery, _provider, pc_transport, _phone, store, _uow = setup_discovery()
+    del pc_transport.files[PC_PLAYLIST]
+    refused = asyncio.run(discovery.discover(DeviceId("pc"), DeviceId("phone"), save=True))
+    assert refused.saved_count == 0
+    assert store.merges == 0
+    report = asyncio.run(
+        discovery.discover(
+            DeviceId("pc"),
+            DeviceId("phone"),
+            save=True,
+            accept_unverified=True,
+        )
+    )
+    assert [proposal.status for proposal in report.proposals] == ["unverified"]
+    assert report.saved_count == 1
+    assert store.merges == 1
+    assert len(store.rows) == 1
 
 
 def test_discovery_save_appends_one_eligible_auto_row() -> None:
@@ -609,3 +663,24 @@ def test_translation_blocks_multiple_destinations_without_verified_content() -> 
     with pytest.raises(PlaylistTranslationError) as caught:
         asyncio.run(reads.translate_occurrence(occurrence, context, source_digest=None))
     assert caught.value.code == "track_ambiguous"
+
+
+def test_discover_readonly_requires_live_catalog_parity() -> None:
+    discovery, _provider, pc_transport, phone_transport, store, _uow = setup_discovery()
+    complete = asyncio.run(discovery.discover_readonly(DeviceId("pc"), DeviceId("phone")))
+    assert complete.complete is True
+    assert store.merges == 0
+
+    phone_transport.files.pop(PHONE_PLAYLIST)
+    stale = asyncio.run(discovery.discover_readonly(DeviceId("pc"), DeviceId("phone")))
+    assert stale.complete is False
+
+    phone_transport.files[PHONE_PLAYLIST] = (b"#EXTM3U\n", NOW)
+    phone_transport.files["/storage/emulated/0/Music/Playlists/Unindexed.m3u8"] = (b"#EXTM3U\n", NOW)
+    unindexed = asyncio.run(discovery.discover_readonly(DeviceId("pc"), DeviceId("phone")))
+    assert unindexed.complete is False
+
+    pc_transport.snapshot_complete = False
+    incomplete = asyncio.run(discovery.discover_readonly(DeviceId("pc"), DeviceId("phone")))
+    assert incomplete.complete is False
+    assert store.merges == 0

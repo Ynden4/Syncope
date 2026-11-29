@@ -8,8 +8,8 @@ pairs:
     name: Road Trip
     source: auto              # auto | manual
     confidence: 0.97          # required for auto, null for manual
-    matched_by: name          # name | content | manual
-    master: null              # device id | null (null = not chosen yet)
+    matched_by: name          # name | content | manual | created (created => confidence: null)
+    master: null              # device id | bidirectional | null (null = not chosen yet)
     enabled: true
     refs:
       pc:

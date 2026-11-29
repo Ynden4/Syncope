@@ -57,6 +57,8 @@ class FakeGateway:
         self.stat_hook: Callable[[str], None] | None = None
         self.hardlink_supported = True
         self.rename_supported = True
+        self.gnu_rename_supported = True
+        self.toybox_rename_supported = True
         self.rename_uncertain = False
         self.rename_cancelled = False
         self.stage_rename_uncertain = False
@@ -262,11 +264,18 @@ class FakeGateway:
             return self._dd(command)
         if command.startswith("mv "):
             parsed = shlex.split(command)
-            if parsed[:4] != ["mv", "--no-copy", "-fT", "--"] or len(parsed) != 6:
+            no_copy = parsed[:4] == ["mv", "--no-copy", "-fT", "--"] and len(parsed) == 6
+            toybox = parsed[:3] == ["mv", "-fT", "--"] and len(parsed) == 5
+            if no_copy:
+                if not self.rename_supported or not self.gnu_rename_supported:
+                    return ShellResult(b"mv: unrecognized option --no-copy", 1)
+                source, target = parsed[4], parsed[5]
+            elif toybox:
+                if not self.rename_supported or not self.toybox_rename_supported:
+                    return ShellResult(b"mv: move refused", 1)
+                source, target = parsed[3], parsed[4]
+            else:
                 return ShellResult(b"unsupported mv syntax", 1)
-            if not self.rename_supported:
-                return ShellResult(b"mv: unrecognized option --no-copy", 1)
-            source, target = parsed[4], parsed[5]
             node = self.node(source)
             if node is None or not stat.S_ISREG(node.mode):
                 return ShellResult(b"No such file", 1)
@@ -282,7 +291,7 @@ class FakeGateway:
                 stat.S_IFREG | stat.S_IMODE(node.mode),
                 data=node.data,
                 mtime=node.mtime,
-                ino=self._ino(),
+                ino=node.ino,
             )
             self.nodes[str(pure)] = replaced
             parent.children[pure.name] = replaced
@@ -330,7 +339,11 @@ class FakeGateway:
         if command.startswith("ln "):
             if not self.hardlink_supported:
                 return ShellResult(b"Operation not supported", 1)
-            source, target = shlex.split(command)[1:3]
+            parts = shlex.split(command)
+            if len(parts) > 3 and parts[1] == "-T":
+                source, target = parts[2], parts[3]
+            else:
+                source, target = parts[1], parts[2]
             if self.node(target) is not None:
                 return ShellResult(b"File exists", 1)
             node = self.node(source)

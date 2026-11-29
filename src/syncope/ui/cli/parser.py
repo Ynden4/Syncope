@@ -73,6 +73,11 @@ def build_parser() -> argparse.ArgumentParser:
     playlists_discover.add_argument("--left-device", required=True, help="first device id")
     playlists_discover.add_argument("--right-device", required=True, help="second device id")
     playlists_discover.add_argument("--save", action="store_true", help="append eligible auto pairs to YAML")
+    playlists_discover.add_argument(
+        "--accept-unverified",
+        action="store_true",
+        help="with --save, explicitly accept unverified name matches",
+    )
     playlists_discover.add_argument("--json", action="store_true", help="write one JSON document to stdout")
     playlists_sync = playlist_commands.add_parser("sync", help="plan, apply and inspect playlist sync")
     playlist_sync_commands = playlists_sync.add_subparsers(dest="action", required=True)

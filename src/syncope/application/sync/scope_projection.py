@@ -1,6 +1,5 @@
 """Stable JSON projection of a dry sync plan."""
 
-
 from __future__ import annotations
 
 from datetime import UTC

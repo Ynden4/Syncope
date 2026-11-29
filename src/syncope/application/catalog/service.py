@@ -55,7 +55,7 @@ from syncope.domain.catalog.models import (
     HashOutcome,
     MetadataResult,
 )
-from syncope.domain.devices.models import DeviceId, DeviceKind
+from syncope.domain.devices.models import DeviceId, DeviceKind, RootRole, roles_for_path
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import ScanIssue
 from syncope.domain.paths.models import location_keys
@@ -203,10 +203,13 @@ class CatalogService(CatalogExecutorProtocol):
             for issue in snapshot_result.issues:
                 diagnostics.add(_scan_issue_diagnostic(issue))
             counters.scanned = len(snapshot_result.snapshot.entries)
+            descriptor = entry.device
             eligible = [
                 item
                 for item in snapshot_result.snapshot.entries
                 if _extension(entry.kind, item.location.raw_path) in self._policy.audio_extensions
+                and descriptor is not None
+                and RootRole.TRACKS in roles_for_path(descriptor, item.location.raw_path)
             ]
             counters.eligible = len(eligible)
             semaphore = asyncio.Semaphore(self._policy.hashing.concurrent_workers)

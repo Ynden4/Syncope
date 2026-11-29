@@ -38,6 +38,7 @@ def app_config(
     master: str = "bidirectional",
     duplicates: str = "off",
     playlist_extensions: tuple[str, ...] = ("m3u8",),
+    create_missing: bool = False,
 ) -> AppConfig:
     data: dict[str, Any] = {
         "schema_version": 1,
@@ -49,7 +50,7 @@ def app_config(
                 {"id": "abc", "kind": "android", "name": "Other", "serial": "abc"},
             ],
         },
-        "playlists": {"duplicates": duplicates},
+        "playlists": {"duplicates": duplicates, "create_missing": create_missing},
         "library": {"playlist_extensions": list(playlist_extensions)},
     }
     return AppConfig.model_validate(data)
@@ -131,6 +132,7 @@ def build(
     duplicates: str = "off",
     rows: tuple[dict[str, Any], ...] = (),
     playlist_extensions: tuple[str, ...] = ("m3u8",),
+    create_missing: bool = False,
 ) -> tuple[PlaylistSyncPlanner, Any, PlaylistPairsConfig]:
     sides = harness.build_sides(
         pc_playlist=pc,
@@ -140,7 +142,12 @@ def build(
         pc_tracks=pc_tracks,
         phone_tracks=phone_tracks,
     )
-    config = app_config(master=master, duplicates=duplicates, playlist_extensions=playlist_extensions)
+    config = app_config(
+        master=master,
+        duplicates=duplicates,
+        playlist_extensions=playlist_extensions,
+        create_missing=create_missing,
+    )
     pairs = pairs_config(*rows)
     planner = PlaylistSyncPlanner(
         sides.reads,
@@ -240,6 +247,26 @@ def test_all_mode_blocks_pair_when_inherited_master_is_out_of_scope() -> None:
     plan = run_plan(planner, None)
     assert plan.writes == ()
     assert "leader_out_of_scope" in {issue.code for issue in plan.pairs[0].issues}
+
+
+def test_pair_bidirectional_overrides_global_master() -> None:
+    pc = b"#EXTM3U\nC:\\Music\\A.flac\nC:\\Music\\B.flac\n"
+    phone = b"#EXTM3U\n/storage/emulated/0/Music/A.flac\n/storage/emulated/0/Music/B.flac\n"
+    planner, _sides, _pairs = build(
+        pc=pc,
+        phone=phone,
+        pc_audio={PC_A: b"a", PC_B: b"b"},
+        phone_audio={PH_A: b"a", PH_B: b"b"},
+        pc_tracks=PC_TRACKS[:2],
+        phone_tracks=PC_TRACKS[2:],
+        master="pc",
+        rows=(pair_row(master="bidirectional"),),
+    )
+    plan = run_plan(planner, "pair-1")
+    assert plan.pairs[0].mode == "bidirectional"
+    assert plan.pairs[0].leader_device_id is None
+    assert plan.pairs[0].blocking is False
+    assert plan.writes == ()
 
 
 def test_peer_mode_keeps_order_and_adds_only_extra_entries() -> None:
@@ -374,6 +401,68 @@ def test_missing_playlist_blocks_the_pair_without_writes() -> None:
     assert plan.writes == ()
     assert plan.pairs[0].right is None
     assert "playlist_missing" in {issue.code for issue in plan.pairs[0].issues}
+
+
+def test_create_missing_restores_absent_follower_from_master() -> None:
+    pc = b"#EXTM3U\n#EXTINF:1,One\nC:\\Music\\A.flac\n"
+    planner, sides, _pairs = build(
+        pc=pc,
+        phone=b"",
+        pc_audio={PC_A: b"a"},
+        phone_audio={PH_A: b"a"},
+        pc_tracks=PC_TRACKS[:1],
+        phone_tracks=PC_TRACKS[2:3],
+        rows=(pair_row(master="pc"),),
+        create_missing=True,
+    )
+    sides.phone_transport.files.pop(PH_PL)
+    plan = run_plan(planner, "pair-1")
+    assert plan.pairs[0].blocking is False
+    assert len(plan.writes) == 1
+    write = plan.writes[0]
+    assert write.kind.value == "create"
+    assert write.target.location.raw_path == PH_PL
+    assert write.target.root.raw == "/storage/emulated/0/Music"
+    assert write.entries_before == 0
+    assert write.merge_removed == 0
+    assert write.output_utf8 == "#EXTM3U\n#EXTINF:1,One\n/storage/emulated/0/Music/A.flac\n"
+    assert write.link is None
+    assert plan.pairs[0].left is not None
+    assert plan.pairs[0].right is None
+
+
+def test_create_missing_publishes_a_valid_empty_header() -> None:
+    planner, sides, _pairs = build(
+        pc=b"#EXTM3U\n",
+        phone=b"",
+        pc_tracks=(),
+        phone_tracks=(),
+        rows=(pair_row(master="pc"),),
+        create_missing=True,
+    )
+    sides.phone_transport.files.pop(PH_PL)
+    plan = run_plan(planner, "pair-1")
+    assert len(plan.writes) == 1
+    write = plan.writes[0]
+    assert write.output_utf8 == "#EXTM3U\n"
+    assert write.entries_after == 0
+    assert write.entries_before == 0
+
+
+def test_create_missing_skips_when_only_the_follower_copy_exists() -> None:
+    planner, sides, _pairs = build(
+        pc=b"",
+        phone=b"#EXTM3U\n/storage/emulated/0/Music/A.flac\n",
+        phone_audio={PH_A: b"a"},
+        pc_tracks=(harness.make_track("pc", PC_A, b"a", track_id="pc-a"),),
+        phone_tracks=PC_TRACKS[2:3],
+        rows=(pair_row(master="pc"),),
+        create_missing=True,
+    )
+    sides.pc_transport.files.pop(PC_PL)
+    plan = run_plan(planner, "pair-1")
+    assert plan.writes == ()
+    assert "playlist_create_wrong_direction" in {issue.code for issue in plan.pairs[0].issues}
 
 
 def test_unresolved_reference_blocks_the_pair_with_the_line() -> None:

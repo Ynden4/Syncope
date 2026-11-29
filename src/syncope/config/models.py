@@ -397,6 +397,7 @@ class PlaylistsConfig(ConfigModel):
     encoding: Literal["utf-8"] = "utf-8"
     auto_purge_on_delete: StrictBool = True
     duplicates: PlaylistDuplicateMode = "off"
+    create_missing: StrictBool = False
 
 
 class AppConfig(ConfigModel):

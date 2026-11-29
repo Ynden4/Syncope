@@ -258,6 +258,19 @@ class StatePublisher:
             item.mtime + 1,
         )
 
+    async def supports_create(self, location: DeviceLocation) -> bool:
+        device = self._state.devices[self._device_id]
+        return (
+            device.kind in (DeviceKind.WINDOWS, DeviceKind.ANDROID)
+            and device.supported
+            and location.raw_path.lower().endswith(".m3u8")
+        )
+
+    async def create(self, target: DeviceLocation, content: bytes) -> None:
+        if self._state.file(self._device_id, target.raw_path) is not None:
+            raise PlaylistPublishRejected("playlist target already exists")
+        self._state.write(self._device_id, target.raw_path, content, 1_700_000_000)
+
 
 def make_payload(state: PlaylistState) -> dict[str, Any]:
     """Small diagnostic payload used by tests that inspect the fake world."""

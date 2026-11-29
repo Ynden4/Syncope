@@ -18,6 +18,7 @@ def test_playlists_discover_arguments() -> None:
             "--right-device",
             "phone",
             "--save",
+            "--accept-unverified",
             "--json",
         ]
     )
@@ -25,6 +26,7 @@ def test_playlists_discover_arguments() -> None:
     assert args.subcommand == "discover"
     assert args.left_device == "pc" and args.right_device == "phone"
     assert args.save is True and args.json is True
+    assert args.accept_unverified is True
 
 
 def test_playlists_sync_nested_arguments() -> None:

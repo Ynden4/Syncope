@@ -40,7 +40,13 @@ from syncope.config.models import (
     TagsRuleConfig,
 )
 from syncope.config.pairs import DirectoryPairConfig, DirectoryPairsConfig
-from syncope.domain.devices.models import DeviceKind
+from syncope.domain.devices.models import (
+    DeviceKind,
+    RootRole,
+    device_path,
+    non_track_roots,
+    track_roots,
+)
 from syncope.domain.matching.models import MatchEvidence, MatchReport, TrackMatch
 from syncope.domain.tracks.models import Track, TrackDuration, TrackId, TrackTags
 from syncope.exceptions import DomainError
@@ -110,11 +116,19 @@ class MatchingService:
 
     def _resolve_scope(self, local: DeviceEntry, remote: DeviceEntry, pair_id: str | None) -> MatchingScope:
         if pair_id is None:
+            local_roots, local_denied, local_excluded = self._device_parts(local)
+            remote_roots, remote_denied, remote_excluded = self._device_parts(remote)
             scope = MatchingScope(
                 local_device_id=local.device_id,
                 remote_device_id=remote.device_id,
                 local_kind=local.kind,
                 remote_kind=remote.kind,
+                local_roots=local_roots,
+                local_denied=local_denied,
+                local_excluded=local_excluded,
+                remote_roots=remote_roots,
+                remote_denied=remote_denied,
+                remote_excluded=remote_excluded,
                 scope="device",
             )
             return replace(scope, fingerprint=scope_fingerprint(scope))
@@ -125,10 +139,18 @@ class MatchingService:
             raise InvalidRequestError(f"directory pair {pair_id!r} has no path for device {local.device_id.value!r}")
         if remote_root is None:
             raise InvalidRequestError(f"directory pair {pair_id!r} has no path for device {remote.device_id.value!r}")
-        local_excluded = tuple(pair.excluded.root.get(local.device_id.value, ()))
-        remote_excluded = tuple(pair.excluded.root.get(remote.device_id.value, ()))
-        self._validate_paths(local.kind, (local_root,), local_excluded)
-        self._validate_paths(remote.kind, (remote_root,), remote_excluded)
+        if RootRole.TRACKS not in pair.roles_for(local.device_id.value):
+            raise InvalidRequestError(
+                f"directory pair {pair_id!r} has no tracks role for device {local.device_id.value!r}"
+            )
+        if RootRole.TRACKS not in pair.roles_for(remote.device_id.value):
+            raise InvalidRequestError(
+                f"directory pair {pair_id!r} has no tracks role for device {remote.device_id.value!r}"
+            )
+        local_roots, local_denied, local_excluded = self._pair_parts(local, local_root)
+        remote_roots, remote_denied, remote_excluded = self._pair_parts(remote, remote_root)
+        self._validate_paths(local.kind, (*local_roots, *local_denied), local_excluded)
+        self._validate_paths(remote.kind, (*remote_roots, *remote_denied), remote_excluded)
         scope = MatchingScope(
             local_device_id=local.device_id,
             remote_device_id=remote.device_id,
@@ -136,13 +158,58 @@ class MatchingService:
             remote_kind=remote.kind,
             pair_id=pair.id,
             pair_slot=pair.slot,
-            local_roots=(local_root,),
+            local_roots=local_roots,
+            local_denied=local_denied,
             local_excluded=local_excluded,
-            remote_roots=(remote_root,),
+            remote_roots=remote_roots,
+            remote_denied=remote_denied,
             remote_excluded=remote_excluded,
             scope="pair",
         )
         return replace(scope, fingerprint=scope_fingerprint(scope))
+
+    @staticmethod
+    def _device_parts(entry: DeviceEntry) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+        """Allowed track roots, nested non-track roots and exclusions of one device."""
+        if entry.device is not None:
+            return (
+                tuple(root.raw for root in track_roots(entry.device)),
+                tuple(root.raw for root in non_track_roots(entry.device)),
+                tuple(root.raw for root in entry.device.excluded),
+            )
+        return (
+            tuple(root.raw for root in entry.roots if RootRole.TRACKS in root.roles),
+            tuple(root.raw for root in entry.roots if RootRole.TRACKS not in root.roles),
+            tuple(root.raw for root in entry.excluded),
+        )
+
+    def _pair_parts(
+        self,
+        entry: DeviceEntry,
+        outer_root: str,
+    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+        """Nested allow/deny roots inside one explicit pair boundary."""
+        if self._pairs is None:
+            raise InvalidRequestError("directory pairs are unavailable in this runtime")
+        boundary = device_path(entry.kind, outer_root)
+        allowed: list[str] = []
+        denied: list[str] = []
+        for pair in self._pairs.pairs:
+            raw = pair.paths.get(entry.device_id.value)
+            if raw is None:
+                continue
+            path = device_path(entry.kind, raw)
+            if path != boundary and not path.is_relative_to(boundary):
+                continue
+            roles = pair.roles_for(entry.device_id.value)
+            if RootRole.TRACKS in roles:
+                allowed.append(raw)
+            else:
+                denied.append(raw)
+        excluded: list[str] = []
+        for pair in self._pairs.pairs:
+            excluded.extend(pair.excluded.root.get(entry.device_id.value, ()))
+        return tuple(allowed), tuple(denied), tuple(excluded)
 
     def _find_pair(self, pair_id: str) -> DirectoryPairConfig:
         if self._pairs is None:
@@ -215,6 +282,7 @@ class MatchingService:
             kind=scope.local_kind,
             side=MatchSide.LOCAL,
             roots=scope.local_roots,
+            denied=scope.local_denied,
             excluded=scope.local_excluded,
             limit=policy.limits.max_tracks_per_side,
         )
@@ -223,6 +291,7 @@ class MatchingService:
             kind=scope.remote_kind,
             side=MatchSide.REMOTE,
             roots=scope.remote_roots,
+            denied=scope.remote_denied,
             excluded=scope.remote_excluded,
             limit=policy.limits.max_tracks_per_side,
         )

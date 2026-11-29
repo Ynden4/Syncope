@@ -58,9 +58,9 @@ DEFAULT_MATCHING_LIMITS = MatchingLimits()
 class MatchingScope:
     """Resolved physical scope of one matching run.
 
-    Without a pair both root tuples are empty: every location of the device is
-    in scope. With a pair only locations strictly below a root and outside the
-    explicit exclusions are in scope.
+    `local_roots`/`remote_roots` are the only allowed track areas; an explicitly
+    empty set matches nothing. `local_denied`/`remote_denied` are nested roots
+    without the tracks role. A deeper allowed root re-allows its subtree.
     """
 
     local_device_id: DeviceId
@@ -70,16 +70,20 @@ class MatchingScope:
     pair_id: str | None = None
     pair_slot: str | None = None
     local_roots: tuple[str, ...] = ()
+    local_denied: tuple[str, ...] = ()
     local_excluded: tuple[str, ...] = ()
     remote_roots: tuple[str, ...] = ()
+    remote_denied: tuple[str, ...] = ()
     remote_excluded: tuple[str, ...] = ()
     scope: str = "device"
     fingerprint: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "local_roots", tuple(self.local_roots))
+        object.__setattr__(self, "local_denied", tuple(self.local_denied))
         object.__setattr__(self, "local_excluded", tuple(self.local_excluded))
         object.__setattr__(self, "remote_roots", tuple(self.remote_roots))
+        object.__setattr__(self, "remote_denied", tuple(self.remote_denied))
         object.__setattr__(self, "remote_excluded", tuple(self.remote_excluded))
         if self.local_device_id == self.remote_device_id:
             raise ValueError("matching requires two different devices")
@@ -87,6 +91,26 @@ class MatchingScope:
             raise ValueError("matching device kinds must be DeviceKind values")
         if self.scope not in ("device", "pair"):
             raise ValueError("matching scope must be 'device' or 'pair'")
+
+    @property
+    def local_allow(self) -> tuple[str, ...]:
+        """Alias for the explicitly allowed local roots."""
+        return self.local_roots
+
+    @property
+    def local_deny(self) -> tuple[str, ...]:
+        """Alias for the role-denied local roots."""
+        return self.local_denied
+
+    @property
+    def remote_allow(self) -> tuple[str, ...]:
+        """Alias for the explicitly allowed remote roots."""
+        return self.remote_roots
+
+    @property
+    def remote_deny(self) -> tuple[str, ...]:
+        """Alias for the role-denied remote roots."""
+        return self.remote_denied
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,11 +121,13 @@ class MatchingSideScope:
     kind: DeviceKind
     side: MatchSide
     roots: tuple[str, ...] = ()
+    denied: tuple[str, ...] = ()
     excluded: tuple[str, ...] = ()
     limit: int = MAX_MATCHING_TRACKS_PER_SIDE
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "roots", tuple(self.roots))
+        object.__setattr__(self, "denied", tuple(self.denied))
         object.__setattr__(self, "excluded", tuple(self.excluded))
         if not isinstance(self.side, MatchSide):
             raise ValueError("matching side must be a MatchSide")

@@ -10,15 +10,17 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import cast
 
-from sqlalchemy import Table, select, update
+from sqlalchemy import Table, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from syncope.application.matching.ports import MatchingSideScope
 from syncope.db._paths import location_keys
 from syncope.db.mappers.tracks import observation_values, track_scalar_values, track_to_domain, track_to_row
 from syncope.db.models.tracks import TrackLocationRow, TrackRow
 from syncope.db.repositories._integrity import raise_mapped
+from syncope.db.repositories._matching_scope import matching_location_predicate
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.tracks.models import HASH_ALGORITHM_VERSION, Track
 
@@ -76,29 +78,38 @@ class SqlCatalogRepository:
         tracks = {row.track_id: track_to_domain(row) for row in track_rows}
         return {pair: tracks[track_id] for pair, track_id in owners.items() if track_id in tracks}
 
-    async def lookup_unique_full_digests(self, digests: Sequence[str]) -> frozenset[str]:
+    async def lookup_unique_full_digests(
+        self,
+        digests: Sequence[str],
+        *,
+        scopes: Sequence[MatchingSideScope] = (),
+    ) -> frozenset[str]:
         """Return digests owned by exactly one nondeleted catalog track.
 
         Percent-prefix hashes and other algorithm versions are not exact full
         identities and are never returned. A digest shared by two tracks is
         ambiguous and is excluded instead of being used as a content hint.
+        When scopes are given, only locations inside those track areas count.
         """
         candidates = {digest for digest in digests if isinstance(digest, str) and digest}
         unique: set[str] = set()
         try:
             for start in range(0, len(candidates), _DIGEST_CHUNK):
                 chunk = tuple(sorted(candidates)[start : start + _DIGEST_CHUNK])
+                conditions = [
+                    TrackLocationRow.full_hash_digest.in_(chunk),
+                    TrackLocationRow.full_hash_algorithm == "sha256",
+                    TrackLocationRow.full_hash_version == HASH_ALGORITHM_VERSION,
+                    TrackLocationRow.full_hash_prefix_bytes.is_(None),
+                    TrackRow.is_deleted.is_(False),
+                ]
+                if scopes:
+                    conditions.append(or_(*[matching_location_predicate(scope) for scope in scopes]))
                 rows = (
                     await self._session.execute(
                         select(TrackLocationRow.full_hash_digest, TrackLocationRow.track_id)
                         .join(TrackRow, TrackRow.track_id == TrackLocationRow.track_id)
-                        .where(
-                            TrackLocationRow.full_hash_digest.in_(chunk),
-                            TrackLocationRow.full_hash_algorithm == "sha256",
-                            TrackLocationRow.full_hash_version == HASH_ALGORITHM_VERSION,
-                            TrackLocationRow.full_hash_prefix_bytes.is_(None),
-                            TrackRow.is_deleted.is_(False),
-                        )
+                        .where(*conditions)
                     )
                 ).all()
         except SQLAlchemyError as exc:

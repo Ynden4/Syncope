@@ -13,12 +13,13 @@ import hashlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import StrEnum
 from typing import Protocol, Self
 
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.playlists import PlaylistCursor, PlaylistDetails, PlaylistHeader, PlaylistPage
 from syncope.application.dto.tasks import TaskId
-from syncope.application.matching.ports import MatchingOutcome
+from syncope.application.matching.ports import MatchingOutcome, MatchingSideScope, MatchSide
 from syncope.application.matching.service import MatchingService
 from syncope.application.playlists.ports import PlaylistReaderFactory
 from syncope.application.playlists.sync.discovery import (
@@ -28,13 +29,13 @@ from syncope.application.playlists.sync.discovery import (
 )
 from syncope.application.playlists.sync.models import AudioGuard, PlaylistSyncError, TrackOccurrence
 from syncope.application.sync.evidence import HashingBudget, TransportEvidenceReader, full_sha256
-from syncope.domain.devices.models import Device, DeviceId
+from syncope.domain.devices.models import Device, DeviceId, RootRole, non_track_roots, roles_for_path, track_roots
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation, location_keys
 from syncope.domain.paths.normalize import location_in_root, to_canonical
 from syncope.domain.playlists.models import PlaylistFormat, PlaylistId
-from syncope.domain.playlists.paths import resolve_playlist_entry
+from syncope.domain.playlists.paths import resolve_playlist_entry, validate_playlist_location
 from syncope.domain.playlists.render import parse_renderable_m3u8
 from syncope.domain.sync.models import FileEvidence
 from syncope.domain.tracks.filters import TrackIdFilter, TrackQuery
@@ -111,7 +112,24 @@ class PlaylistReadRepository(Protocol):
 class CatalogOwnerLookup(Protocol):
     async def lookup_locations(self, keys: Sequence[tuple[DeviceId, str]]) -> Mapping[tuple[str, str], Track]: ...
 
-    async def lookup_unique_full_digests(self, digests: Sequence[str]) -> frozenset[str]: ...
+    async def lookup_unique_full_digests(
+        self,
+        digests: Sequence[str],
+        *,
+        scopes: Sequence[MatchingSideScope] = (),
+    ) -> frozenset[str]: ...
+
+
+def identity_scope(device: Device, side: MatchSide) -> MatchingSideScope:
+    """Track-area identity scope used by discovery and translation."""
+    return MatchingSideScope(
+        device_id=device.device_id,
+        kind=device.kind,
+        side=side,
+        roots=tuple(root.raw for root in track_roots(device)),
+        denied=tuple(root.raw for root in non_track_roots(device)),
+        excluded=tuple(root.raw for root in device.excluded),
+    )
 
 
 type PlaylistSyncUnitOfWorkFactory = Callable[[], PlaylistSyncReadUnitOfWorkProtocol]
@@ -200,6 +218,22 @@ class PlaylistReadBudget:
         self.spent += size
 
 
+class PlaylistTargetState(StrEnum):
+    """Read-only observation of one planned playlist destination."""
+
+    MISSING = "missing"
+    OCCUPIED = "occupied"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class PlaylistTargetProbe:
+    """A confirmed absence is distinct from an occupied or unknown path."""
+
+    state: PlaylistTargetState
+    fact: FileEvidence | None = None
+
+
 @dataclass(slots=True)
 class TranslationContext:
     """Per-run state shared by all cross-device translations."""
@@ -239,11 +273,11 @@ class PlaylistSyncReads:
 
     async def list_headers(
         self,
-        device_id: DeviceId,
+        device: Device,
         *,
         limit: int = MAX_HEADERS_PER_SIDE,
     ) -> tuple[PlaylistHeader, ...]:
-        """Read paginated M3U8 headers in PlaylistId order, capped per side."""
+        """Read paginated M3U8 headers inside the current managed roots."""
         if type(limit) is not int or limit <= 0:
             raise ValueError("header limit must be a positive integer")
         headers: list[PlaylistHeader] = []
@@ -252,19 +286,26 @@ class PlaylistSyncReads:
             await uow.begin_read()
             while True:
                 page = await uow.playlist_reads.list_page(
-                    device_id=device_id,
+                    device_id=device.device_id,
                     limit=min(500, limit),
                     cursor=cursor,
                 )
                 for header in page.items:
-                    if header.device_id != device_id:
+                    if header.device_id != device.device_id:
                         raise PlaylistSyncReadError("playlist header belongs to another device")
                     if header.format is not PlaylistFormat.M3U8:
                         continue
+                    try:
+                        validate_playlist_location(
+                            device,
+                            DeviceLocation(device_id=device.device_id, raw_path=header.raw_path),
+                        )
+                    except DomainError:
+                        # Catalog rows can outlive a changed directory_pairs
+                        # configuration; they are not discovery candidates.
+                        continue
                     headers.append(header)
                     if len(headers) > limit:
-                        from syncope.application.playlists.sync.discovery import DiscoveryLimitError
-
                         raise DiscoveryLimitError(f"playlist discovery accepts at most {limit} headers per side")
                 if page.next_cursor is None:
                     break
@@ -279,6 +320,66 @@ class PlaylistSyncReads:
             await uow.begin_read()
             details = await uow.playlist_reads.get_details(playlist_id)
         return None if details is None else details.header
+
+    async def probe_playlist_target(
+        self,
+        entry: DeviceEntry,
+        transport: BaseDevice,
+        location: DeviceLocation,
+    ) -> PlaylistTargetProbe:
+        """Distinguish confirmed absence from an occupied or unknown path."""
+        device = entry.device
+        if device is None:
+            return PlaylistTargetProbe(state=PlaylistTargetState.UNKNOWN)
+        exists = getattr(transport, "exists", None)
+        if callable(exists):
+            try:
+                found = await exists(location)
+            except Exception as exc:
+                if "NotAFile" in type(exc).__name__ or "UnsafePath" in type(exc).__name__:
+                    return PlaylistTargetProbe(state=PlaylistTargetState.OCCUPIED)
+                return PlaylistTargetProbe(state=PlaylistTargetState.UNKNOWN)
+            return PlaylistTargetProbe(state=PlaylistTargetState.OCCUPIED if found else PlaylistTargetState.MISSING)
+        try:
+            evidence = await self._evidence.observe(transport, device, (location,))
+        except Exception:
+            return PlaylistTargetProbe(state=PlaylistTargetState.UNKNOWN)
+        fact = evidence[0]
+        if fact is None:
+            return PlaylistTargetProbe(state=PlaylistTargetState.MISSING)
+        return PlaylistTargetProbe(state=PlaylistTargetState.OCCUPIED, fact=fact)
+
+    async def live_playlist_keys(
+        self,
+        entry: DeviceEntry,
+        transport: BaseDevice,
+    ) -> frozenset[tuple[str, str]] | None:
+        """Return live playlist-role paths or `None` when listing coverage is incomplete."""
+        device = entry.device
+        if device is None:
+            return None
+        try:
+            result = await transport.take_snapshot(None)
+        except Exception:
+            return None
+        snapshot = result.snapshot
+        if (
+            not snapshot.complete
+            or result.issues
+            or snapshot.device_id != device.device_id
+            or snapshot.kind is not device.kind
+        ):
+            return None
+        keys: set[tuple[str, str]] = set()
+        for item in snapshot.entries:
+            if not item.location.raw_path.lower().endswith(".m3u8"):
+                continue
+            try:
+                validate_playlist_location(device, item.location)
+            except DomainError:
+                continue
+            keys.add((item.location.device_id.value, location_keys(item.location).path_key))
+        return frozenset(keys)
 
     async def observe_audio(
         self,
@@ -388,6 +489,7 @@ class PlaylistSyncReads:
         location: DeviceLocation,
         *,
         budget: PlaylistReadBudget | None = None,
+        identity_scopes: Sequence[MatchingSideScope] | None = None,
     ) -> PlaylistCopy:
         """Read one current playlist copy from its bytes and seal every fact."""
         device = entry.device
@@ -478,7 +580,10 @@ class PlaylistSyncReads:
             )
             digests.append(_verified_catalog_digest(track, audio_location, audio_fact))
             facts.append(audio_fact)
-        unique_digests = await self._unique_catalog_digests(tuple(digest for digest in digests if digest is not None))
+        unique_digests = await self._unique_catalog_digests(
+            tuple(digest for digest in digests if digest is not None),
+            identity_scopes if identity_scopes is not None else (identity_scope(device, MatchSide.LOCAL),),
+        )
         resolved_digests = tuple(
             digest if digest is not None and digest in unique_digests else None for digest in digests
         )
@@ -491,13 +596,20 @@ class PlaylistSyncReads:
             audio_facts=tuple(facts),
         )
 
-    async def _unique_catalog_digests(self, digests: Sequence[str]) -> frozenset[str]:
-        """Require a shared full digest to identify exactly one catalog track."""
+    async def _unique_catalog_digests(
+        self,
+        digests: Sequence[str],
+        scopes: Sequence[MatchingSideScope],
+    ) -> frozenset[str]:
+        """Require a shared full digest to identify exactly one catalog track in scope."""
         if not digests:
             return frozenset()
         async with self._uow_factory() as uow:
             await uow.begin_read()
-            return await uow.catalog.lookup_unique_full_digests(tuple(sorted(set(digests))))
+            return await uow.catalog.lookup_unique_full_digests(
+                tuple(sorted(set(digests))),
+                scopes=tuple(scopes),
+            )
 
     @staticmethod
     async def _lookup_owners(
@@ -538,7 +650,7 @@ class PlaylistSyncReads:
     ) -> TrackOccurrence | None:
         candidates: list[DeviceLocation] = []
         for root in context.destination_device.roots:
-            if root.slot != canonical.slot:
+            if root.slot != canonical.slot or RootRole.TRACKS not in root.roles:
                 continue
             try:
                 candidates.append(location_in_root(canonical, context.destination_device, root))
@@ -577,14 +689,16 @@ class PlaylistSyncReads:
                     code="track_ambiguous",
                 )
             target_location: DeviceLocation | None = None
-            try:
-                target_location = location_in_root(
-                    canonical,
-                    context.destination_device,
-                    context.destination_device.target_root,
-                )
-            except DomainError:
-                target_location = None
+            target_root = context.destination_device.target_root
+            if target_root is not None and RootRole.TRACKS in target_root.roles:
+                try:
+                    target_location = location_in_root(
+                        canonical,
+                        context.destination_device,
+                        target_root,
+                    )
+                except DomainError:
+                    target_location = None
             target = next(
                 (item for item in viable if target_location is not None and item[0] == target_location),
                 viable[0],
@@ -650,6 +764,7 @@ class PlaylistSyncReads:
             location
             for location in destination_track.locations
             if location.device_id == context.destination_device.device_id
+            and RootRole.TRACKS in roles_for_path(context.destination_device, location.raw_path)
         )
         if not destinations:
             raise PlaylistTranslationError(
@@ -727,6 +842,8 @@ __all__ = [
     "PlaylistSyncReadError",
     "PlaylistSyncReadUnitOfWorkProtocol",
     "PlaylistSyncReads",
+    "PlaylistTargetProbe",
+    "PlaylistTargetState",
     "PlaylistTranslationError",
     "TranslationContext",
 ]

@@ -280,9 +280,7 @@ class ResultHandlers:
             elif isinstance(result, PlaylistScanOutcome):
                 playlist_scan_summary = build_playlist_summary(result, duration)
                 playlist_scan_latest = (
-                    execution.latest
-                    if isinstance(execution.latest, PlaylistTaskProgress)
-                    else PlaylistTaskProgress()
+                    execution.latest if isinstance(execution.latest, PlaylistTaskProgress) else PlaylistTaskProgress()
                 )
                 updated = replace(current.succeed(now, playlist_scan_summary), progress=playlist_scan_latest)
                 event_type = TaskEventType.SUCCEEDED

@@ -13,6 +13,7 @@ from syncope.application.errors import DeviceNotRunnableError
 from syncope.application.matching.service import MatchingService
 from syncope.application.playlists.ports import PlaylistReaderFactory
 from syncope.application.playlists.sync.executor import PlaylistSyncExecutor
+from syncope.application.playlists.sync.models import CreatedPairLink
 from syncope.application.playlists.sync.pairing import PlaylistPairDiscovery
 from syncope.application.playlists.sync.planner import PlaylistSyncPlanner
 from syncope.application.playlists.sync.reads import PlaylistSyncReads, PlaylistSyncUnitOfWorkFactory
@@ -23,6 +24,7 @@ from syncope.application.playlists.sync.writer import (
     PublisherFactory,
 )
 from syncope.config.models import AppConfig
+from syncope.config.pairs import DirectoryPairsConfig
 from syncope.config.pairs_store import PlaylistPairStore
 from syncope.domain.devices.models import Device, DeviceKind
 from syncope.domain.devices.ports import BaseDevice
@@ -51,6 +53,7 @@ async def build_playlist_sync_service(
     pair_store: PlaylistPairStore,
     config: AppConfig,
     matching: MatchingService,
+    directory_pairs: DirectoryPairsConfig,
     playlist_publisher_factory: PublisherFactory | None = None,
 ) -> PlaylistSyncService:
     """Assemble reads, discovery, planning, execution and the application facade."""
@@ -68,15 +71,24 @@ async def build_playlist_sync_service(
         provider,
         config,
         pair_config,
+        directory_pairs=directory_pairs,
+        pairs_store=pair_store,
         matching=matching,
+    )
+
+    async def persist_link(link: CreatedPairLink) -> None:
+        await pair_store.persist_created_ref(link.expected, link.desired)
+
+    writer = PlaylistSyncWriter(
+        sync_reads,
+        playlist_publisher_factory if playlist_publisher_factory is not None else publisher_factory,
+        link_persister=persist_link,
     )
     executor = PlaylistSyncExecutor(
         cast(Any, uow_factory),
         sync_reads,
-        PlaylistSyncWriter(
-            sync_reads,
-            playlist_publisher_factory if playlist_publisher_factory is not None else publisher_factory,
-        ),
+        writer,
+        pairs_store=pair_store,
     )
     return PlaylistSyncService(discovery, planner, executor, provider)
 

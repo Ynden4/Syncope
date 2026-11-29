@@ -67,6 +67,7 @@ class PlaylistSyncTaskExecutorProtocol(Protocol):
         right: DeviceEntry,
         *,
         save: bool,
+        accept_unverified: bool = False,
         on_progress: PlaylistSyncProgressCallback | None = None,
         is_stopping: StopCheck = lambda: False,
     ) -> PlaylistDiscoveryOutcome: ...

@@ -11,19 +11,20 @@ from __future__ import annotations
 
 from syncope.application.errors import InvalidRequestError
 from syncope.config.pairs import DirectoryPairsConfig
-from syncope.domain.devices.models import Device, DeviceRoot, path_key
+from syncope.domain.devices.models import Device, DeviceRoot, RootRole, path_key, track_roots
 from syncope.domain.sync.models import ResolvedSyncScope, SyncSlotScope
 
 
 def _roots_for(device: Device, slot: str) -> tuple[DeviceRoot, ...]:
-    return tuple(root for root in device.roots if root.slot == slot)
+    return tuple(root for root in track_roots(device) if root.slot == slot)
 
 
 def _target_for(device: Device, roots: tuple[DeviceRoot, ...], slot: str) -> DeviceRoot | None:
     if not roots:
         return None
-    if device.target_root.slot == slot and device.target_root in roots:
-        return device.target_root
+    target = device.target_root
+    if target is not None and target.slot == slot and target in roots and RootRole.TRACKS in target.roles:
+        return target
     if len(roots) == 1:
         return roots[0]
     return None
@@ -43,11 +44,11 @@ def _slot_scope(left: Device, right: Device, slot: str) -> SyncSlotScope:
 
 def _configured_root(device: Device, slot: str, raw: str) -> DeviceRoot:
     key = path_key(device.kind, raw)
-    for root in device.roots:
+    for root in track_roots(device):
         if root.slot == slot and path_key(device.kind, root.raw) == key:
             return root
     raise InvalidRequestError(
-        f"directory pair root {raw!r} is not a configured {slot!r} root of device {device.device_id.value!r}"
+        f"directory pair root {raw!r} is not a configured tracks-role {slot!r} root of device {device.device_id.value!r}"
     )
 
 
@@ -95,9 +96,9 @@ def resolve_sync_scope(
             ),
         )
 
-    configured_slots = sorted({root.slot for root in left.roots} | {root.slot for root in right.roots})
+    configured_slots = sorted({root.slot for root in track_roots(left)} | {root.slot for root in track_roots(right)})
     if not configured_slots:
-        raise InvalidRequestError("the selected devices have no configured roots")
+        raise InvalidRequestError("the selected devices have no configured track roots")
     if slot is not None:
         if slot not in configured_slots:
             raise InvalidRequestError(f"slot {slot!r} is not configured on either selected device")
