@@ -33,18 +33,12 @@ from syncope.application.playlists.ports import (
     PlaylistUnitOfWorkFactory,
 )
 from syncope.application.playlists.service import PlaylistService
-from syncope.application.playlists.sync.executor import PlaylistSyncExecutor
-from syncope.application.playlists.sync.pairing import PlaylistPairDiscovery
-from syncope.application.playlists.sync.planner import PlaylistSyncPlanner
-from syncope.application.playlists.sync.reads import PlaylistSyncReads, PlaylistSyncUnitOfWorkFactory
+from syncope.application.playlists.sync.reads import PlaylistSyncUnitOfWorkFactory
 from syncope.application.playlists.sync.service import PlaylistSyncService
-from syncope.application.playlists.sync.writer import (
-    PlaylistReplacePublisherProtocol,
-    PlaylistSyncWriter,
-    PublisherFactory,
-)
-from syncope.application.sync.service import SyncTaskExecutor
+from syncope.application.playlists.sync.writer import PublisherFactory
+from syncope.application.sync.task_executor import SyncTaskExecutor
 from syncope.application.tasks.manager import TaskManager
+from syncope.bootstrap.playlist_sync import build_playlist_sync_service
 from syncope.bootstrap.registry import YamlDeviceRegistry
 from syncope.bootstrap.transports import ConfigTransportProvider
 from syncope.config import (
@@ -65,7 +59,7 @@ from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import infer_base_dir
 from syncope.db import Database, verify_schema
 from syncope.domain.catalog.models import AndroidMetadataMode
-from syncope.domain.devices.models import Device, DeviceId, DeviceKind
+from syncope.domain.devices.models import DeviceId, DeviceKind
 from syncope.domain.devices.ports import BaseDevice
 from syncope.infra.cache.workspace import PLAYLIST_RUN_PREFIX, cleanup_orphan_runs, ensure_outside_roots
 from syncope.infra.proc.ownership import FileExecutorOwnership, InProcessExecutorOwnership, lock_path_for_url
@@ -238,44 +232,17 @@ async def open_runtime(
         playlist_sync: PlaylistSyncService | None = None
         if pairs is not None and with_playlist_sync:
             pair_store = PlaylistPairStore(store.config_files().playlist_pairs, base_dir=base_dir)
-            pair_config = await pair_store.load_or_empty()
-            sync_reads = PlaylistSyncReads(
-                cast(PlaylistSyncUnitOfWorkFactory, database.unit_of_work),
-                selected_playlist_reader_factory,
-                max_file_bytes=playlist_options.max_file_bytes,
-                max_entries=playlist_options.max_entries,
-            )
-
-            def publisher_factory(device: Device, transport: BaseDevice) -> PlaylistReplacePublisherProtocol:
-                if device.kind is DeviceKind.WINDOWS:
-                    from syncope.infra.fs.windows.playlist_publish import WindowsPlaylistPublisher
-
-                    return WindowsPlaylistPublisher(device)
-                from syncope.infra.adb.android_device import AndroidDevice
-                from syncope.infra.adb.playlist_publish import AdbPlaylistPublisher
-
-                if not isinstance(transport, AndroidDevice):
-                    raise DeviceNotRunnableError(f"device {device.device_id.value!r} has no Android playlist transport")
-                return AdbPlaylistPublisher(transport)
-
-            discovery = PlaylistPairDiscovery(sync_reads, registry, provider, pair_store)
-            planner = PlaylistSyncPlanner(
-                sync_reads,
-                registry,
-                provider,
-                runtime_config,
-                pair_config,
+            playlist_sync = await build_playlist_sync_service(
+                uow_factory=cast(PlaylistSyncUnitOfWorkFactory, database.unit_of_work),
+                registry=registry,
+                provider=provider,
+                playlist_reader_factory=selected_playlist_reader_factory,
+                playlist_policy=playlist_options,
+                pair_store=pair_store,
+                config=runtime_config,
                 matching=matching,
+                playlist_publisher_factory=playlist_publisher_factory,
             )
-            executor = PlaylistSyncExecutor(
-                database.unit_of_work,
-                sync_reads,
-                PlaylistSyncWriter(
-                    sync_reads,
-                    playlist_publisher_factory if playlist_publisher_factory is not None else publisher_factory,
-                ),
-            )
-            playlist_sync = PlaylistSyncService(discovery, planner, executor, provider)
         manager = TaskManager(
             database.unit_of_work,
             registry,

@@ -21,9 +21,6 @@ from syncope.application.playlists.sync.models import (
     FrozenPlaylistPlan,
     PlaylistPlanInvalidError,
     PlaylistPlanStaleError,
-    PlaylistPublishRejected,
-    PlaylistPublishUncertain,
-    PlaylistReplaceRequest,
     PlaylistSyncObservation,
     PlaylistSyncStepState,
     PlaylistWrite,
@@ -34,6 +31,11 @@ from syncope.domain.devices.models import Device, DeviceId
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.playlists.publish import (
+    PlaylistPublishRejected,
+    PlaylistPublishUncertain,
+    PlaylistReplaceRequest,
+)
 
 
 @dataclass(frozen=True, slots=True)

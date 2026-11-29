@@ -13,20 +13,23 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import Literal, Protocol
 from uuid import UUID
 
 from syncope.application.dto.tasks import TaskId
 from syncope.application.errors import ApplicationError
 from syncope.domain.devices.models import DeviceId
-from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation, location_keys
-from syncope.domain.playlists.render import MAX_RENDER_BYTES
+from syncope.domain.playlists.publish import (
+    InvalidPlaylistPublishRequestError,
+    PlaylistPublishRejected,
+    PlaylistPublishUncertain,
+)
+from syncope.domain.playlists.publish import (
+    PlaylistReplaceRequest as DomainPlaylistReplaceRequest,
+)
 from syncope.domain.sync.models import FileEvidence
 from syncope.domain.tracks.models import TrackId
-
-if TYPE_CHECKING:
-    from syncope.application.playlists.sync.discovery import DiscoveryReport
 
 type DuplicateMode = Literal["off", "report", "remove"]
 type PairMode = Literal["master", "bidirectional"]
@@ -87,14 +90,6 @@ class PlaylistPlanStaleError(PlaylistSyncError):
 
 class PlaylistPlanInvalidError(PlaylistSyncError):
     """A stored plan artifact is corrupt, tampered or unusable."""
-
-
-class PlaylistPublishRejected(PlaylistSyncError):  # noqa: N818 - contract name
-    """Publication is proven not to have been dispatched or to have replaced nothing."""
-
-
-class PlaylistPublishUncertain(PlaylistSyncError):  # noqa: N818 - contract name
-    """Publication may have happened; the outcome cannot be proven."""
 
 
 def _require_digest(value: object, name: str, *, allow_none: bool = False) -> str | None:
@@ -374,28 +369,14 @@ class FrozenPlaylistPlan:
 
 
 @dataclass(frozen=True, slots=True)
-class PlaylistReplaceRequest:
-    """One guarded replacement request passed to a transport publisher."""
-
-    location: DeviceLocation
-    expected: FilePrecondition
-    original_sha256: str
-    output: bytes
-    output_sha256: str
+class PlaylistReplaceRequest(DomainPlaylistReplaceRequest):
+    """Application-facing alias that preserves the historical validation error type."""
 
     def __post_init__(self) -> None:
-        if type(self.location) is not DeviceLocation:
-            raise InvalidPlaylistSyncPlanError("a replacement requires a device location")
-        if type(self.expected) is not FilePrecondition:
-            raise InvalidPlaylistSyncPlanError("a replacement requires a file precondition")
-        _require_digest(self.original_sha256, "original digest")
-        if not isinstance(self.output, bytes) or not self.output:
-            raise InvalidPlaylistSyncPlanError("replacement output must be non-empty bytes")
-        if len(self.output) > MAX_RENDER_BYTES:
-            raise InvalidPlaylistSyncPlanError("replacement output exceeds the playlist byte limit")
-        _require_digest(self.output_sha256, "output digest")
-        if hashlib.sha256(self.output).hexdigest() != self.output_sha256:
-            raise InvalidPlaylistSyncPlanError("replacement output digest does not match the bytes")
+        try:
+            DomainPlaylistReplaceRequest.__post_init__(self)
+        except InvalidPlaylistPublishRequestError as exc:
+            raise InvalidPlaylistSyncPlanError(str(exc)) from exc
 
 
 class PlaylistPublisherProtocol(Protocol):
@@ -512,10 +493,6 @@ class PlaylistSyncRepositoryProtocol(Protocol):
     """Durable plan ledger used by planning, apply and recovery."""
 
     async def save(self, plan_task_id: TaskId, plan: FrozenPlaylistPlan) -> None: ...
-
-    async def save_discovery_report(self, task_id: TaskId, report: DiscoveryReport) -> None: ...
-
-    async def get_discovery_report(self, task_id: TaskId) -> DiscoveryReport | None: ...
 
     async def get(self, plan_id: str) -> StoredPlaylistSyncPlan | None: ...
 

@@ -19,7 +19,6 @@ from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRo
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
 from syncope.infra.adb.android_device import AndroidDevice
-from syncope.infra.adb.playlist_publish import AdbPlaylistPublisher
 
 CONFIGURED = "/sdcard/Music"
 PHYSICAL = "/storage/emulated/0/Music"
@@ -69,7 +68,7 @@ def test_guarded_replace_probes_and_uses_only_no_copy_mv() -> None:
     original = b"#EXTM3U\nold\n"
     node = gateway.put_file(PHYSICAL + "/Playlists/Mix.m3u8", original, mtime=1_700_000_000)
     adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
-    publisher = AdbPlaylistPublisher(adapter)
+    publisher = adapter.playlist_publisher()
     output = b"#EXTM3U\nnew\n"
     location = make_location()
 
@@ -88,7 +87,7 @@ def test_unsupported_probe_keeps_the_original_and_reports_no_support() -> None:
     original = b"#EXTM3U\nold\n"
     node = gateway.put_file(PHYSICAL + "/Playlists/Mix.m3u8", original, mtime=1_700_000_000)
     adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
-    publisher = AdbPlaylistPublisher(adapter)
+    publisher = adapter.playlist_publisher()
 
     assert asyncio.run(publisher.supports(make_location())) is False
     with pytest.raises(PlaylistPublishRejected):
@@ -105,7 +104,7 @@ def test_stale_original_is_rejected_before_dispatch() -> None:
     original = b"#EXTM3U\nold\n"
     node = gateway.put_file(PHYSICAL + "/Playlists/Mix.m3u8", original, mtime=1_700_000_000)
     adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
-    publisher = AdbPlaylistPublisher(adapter)
+    publisher = adapter.playlist_publisher()
     stale = request(original, b"#EXTM3U\nnew\n", modified_at=datetime.fromtimestamp(node.mtime, UTC))
     node.data = b"#EXTM3U\nchanged\n"
 
@@ -119,7 +118,7 @@ def test_stage_rename_error_after_effect_is_uncertain() -> None:
     original = b"#EXTM3U\nold\n"
     node = gateway.put_file(PHYSICAL + "/Playlists/Mix.m3u8", original, mtime=1_700_000_000)
     adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
-    publisher = AdbPlaylistPublisher(adapter)
+    publisher = adapter.playlist_publisher()
     pending = request(original, b"#EXTM3U\nnew\n", modified_at=datetime.fromtimestamp(node.mtime, UTC))
     assert asyncio.run(publisher.supports(make_location()))
     gateway.stage_rename_uncertain = True
@@ -133,7 +132,7 @@ def test_stage_rename_cancellation_after_dispatch_is_uncertain() -> None:
     original = b"#EXTM3U\nold\n"
     node = gateway.put_file(PHYSICAL + "/Playlists/Mix.m3u8", original, mtime=1_700_000_000)
     adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
-    publisher = AdbPlaylistPublisher(adapter)
+    publisher = adapter.playlist_publisher()
     pending = request(original, b"#EXTM3U\nnew\n", modified_at=datetime.fromtimestamp(node.mtime, UTC))
     assert asyncio.run(publisher.supports(make_location()))
     gateway.stage_rename_cancelled = True
@@ -147,7 +146,7 @@ def test_directory_and_symlink_targets_are_not_supported() -> None:
     gateway.mkdir(PHYSICAL + "/Playlists/Folder.m3u8")
     gateway.put_symlink(PHYSICAL + "/Playlists/Link.m3u8")
     adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
-    publisher = AdbPlaylistPublisher(adapter)
+    publisher = adapter.playlist_publisher()
 
     assert asyncio.run(publisher.supports(make_location(f"{CONFIGURED}/Playlists/Folder.m3u8"))) is False
     assert asyncio.run(publisher.supports(make_location(f"{CONFIGURED}/Playlists/Link.m3u8"))) is False

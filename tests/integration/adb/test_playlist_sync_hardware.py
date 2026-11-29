@@ -19,7 +19,6 @@ from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRo
 from syncope.domain.paths.models import DeviceLocation
 from syncope.infra.adb._shell import quote
 from syncope.infra.adb.android_device import AndroidDevice
-from syncope.infra.adb.playlist_publish import AdbPlaylistPublisher
 
 pytestmark = [
     pytest.mark.hardware,
@@ -62,7 +61,7 @@ def test_guarded_replace_or_honest_refusal_preserves_playlist(tmp_path: Path) ->
     os.utime(audio, (stamp, stamp))
 
     async def scenario() -> None:
-        publisher = AdbPlaylistPublisher(adapter)
+        publisher = adapter.playlist_publisher()
         try:
             await adapter.push(source, location, expected=_precondition(source))
             await adapter.push(audio, audio_location, expected=_precondition(audio))

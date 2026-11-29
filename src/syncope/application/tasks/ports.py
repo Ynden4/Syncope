@@ -28,6 +28,7 @@ from syncope.application.dto.tasks import (
     TaskState,
 )
 from syncope.application.playlists.sync.models import PlaylistSyncRepositoryProtocol
+from syncope.application.playlists.sync.ports import PlaylistDiscoveryRepositoryProtocol
 from syncope.application.sync.ports import SyncPlanRepositoryProtocol
 from syncope.domain.devices.models import DeviceId
 
@@ -124,6 +125,7 @@ class TaskUnitOfWorkProtocol(Protocol):
     tasks: TaskJournalProtocol
     sync: SyncPlanRepositoryProtocol
     playlist_sync: PlaylistSyncRepositoryProtocol
+    playlist_discovery: PlaylistDiscoveryRepositoryProtocol
 
     async def __aenter__(self) -> Self: ...
 

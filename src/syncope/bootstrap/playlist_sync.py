@@ -1,0 +1,84 @@
+"""Composition of the playlist discovery and synchronization slice."""
+
+from __future__ import annotations
+
+from typing import Any, cast
+
+from syncope.application.devices.ports import (
+    DeviceRegistryProtocol,
+    DeviceTransportProviderProtocol,
+)
+from syncope.application.dto.playlists import PlaylistScanPolicy
+from syncope.application.errors import DeviceNotRunnableError
+from syncope.application.matching.service import MatchingService
+from syncope.application.playlists.ports import PlaylistReaderFactory
+from syncope.application.playlists.sync.executor import PlaylistSyncExecutor
+from syncope.application.playlists.sync.pairing import PlaylistPairDiscovery
+from syncope.application.playlists.sync.planner import PlaylistSyncPlanner
+from syncope.application.playlists.sync.reads import PlaylistSyncReads, PlaylistSyncUnitOfWorkFactory
+from syncope.application.playlists.sync.service import PlaylistSyncService
+from syncope.application.playlists.sync.writer import (
+    PlaylistReplacePublisherProtocol,
+    PlaylistSyncWriter,
+    PublisherFactory,
+)
+from syncope.config.models import AppConfig
+from syncope.config.pairs_store import PlaylistPairStore
+from syncope.domain.devices.models import Device, DeviceKind
+from syncope.domain.devices.ports import BaseDevice
+
+
+def publisher_factory(device: Device, transport: BaseDevice) -> PlaylistReplacePublisherProtocol:
+    """Build the narrow publisher for one configured device and its live transport."""
+    if device.kind is DeviceKind.WINDOWS:
+        from syncope.infra.fs.windows.playlist_publish import WindowsPlaylistPublisher
+
+        return WindowsPlaylistPublisher(device)
+    from syncope.infra.adb.android_device import AndroidDevice
+
+    if not isinstance(transport, AndroidDevice):
+        raise DeviceNotRunnableError(f"device {device.device_id.value!r} has no Android playlist transport")
+    return transport.playlist_publisher()
+
+
+async def build_playlist_sync_service(
+    *,
+    uow_factory: PlaylistSyncUnitOfWorkFactory,
+    registry: DeviceRegistryProtocol,
+    provider: DeviceTransportProviderProtocol,
+    playlist_reader_factory: PlaylistReaderFactory,
+    playlist_policy: PlaylistScanPolicy,
+    pair_store: PlaylistPairStore,
+    config: AppConfig,
+    matching: MatchingService,
+    playlist_publisher_factory: PublisherFactory | None = None,
+) -> PlaylistSyncService:
+    """Assemble reads, discovery, planning, execution and the application facade."""
+    pair_config = await pair_store.load_or_empty()
+    sync_reads = PlaylistSyncReads(
+        uow_factory,
+        playlist_reader_factory,
+        max_file_bytes=playlist_policy.max_file_bytes,
+        max_entries=playlist_policy.max_entries,
+    )
+    discovery = PlaylistPairDiscovery(sync_reads, registry, provider, pair_store)
+    planner = PlaylistSyncPlanner(
+        sync_reads,
+        registry,
+        provider,
+        config,
+        pair_config,
+        matching=matching,
+    )
+    executor = PlaylistSyncExecutor(
+        cast(Any, uow_factory),
+        sync_reads,
+        PlaylistSyncWriter(
+            sync_reads,
+            playlist_publisher_factory if playlist_publisher_factory is not None else publisher_factory,
+        ),
+    )
+    return PlaylistSyncService(discovery, planner, executor, provider)
+
+
+__all__ = ["build_playlist_sync_service", "publisher_factory"]

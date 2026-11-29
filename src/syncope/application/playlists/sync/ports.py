@@ -50,6 +50,14 @@ type PlaylistSyncProgressCallback = Callable[[PlaylistSyncTaskProgress], None]
 type StopCheck = Callable[[], bool]
 
 
+class PlaylistDiscoveryRepositoryProtocol(Protocol):
+    """Persistence of automatic discovery reports, separate from the plan ledger."""
+
+    async def save_discovery_report(self, task_id: TaskId, report: DiscoveryReport) -> None: ...
+
+    async def get_discovery_report(self, task_id: TaskId) -> DiscoveryReport | None: ...
+
+
 class PlaylistSyncTaskExecutorProtocol(Protocol):
     """Durable playlist discovery/plan/apply boundary used by TaskManager."""
 
@@ -103,6 +111,7 @@ class PlaylistSyncTaskExecutorProtocol(Protocol):
 
 __all__ = [
     "PlaylistDiscoveryOutcome",
+    "PlaylistDiscoveryRepositoryProtocol",
     "PlaylistSyncApplyOutcome",
     "PlaylistSyncInspectOutcome",
     "PlaylistSyncPlanOutcome",

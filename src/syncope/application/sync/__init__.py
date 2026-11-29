@@ -7,16 +7,10 @@ from syncope.application.sync.executor import (
     SyncStep,
     SyncStepState,
 )
-from syncope.application.sync.service import (
-    ScopeSnapshotProvider,
-    SyncPlanner,
-    SyncPlanningError,
-    SyncService,
-    TransportSnapshotProvider,
-    plan_scope,
-    plan_to_dict,
-    snapshot_fingerprint,
-)
+from syncope.application.sync.planner import SyncPlanner, SyncPlanningError, snapshot_fingerprint
+from syncope.application.sync.scope_planner import ScopeSnapshotProvider, plan_scope
+from syncope.application.sync.scope_projection import plan_to_dict
+from syncope.application.sync.service import SyncService, TransportSnapshotProvider
 
 __all__ = [
     "ScopeSnapshotProvider",

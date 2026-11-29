@@ -11,20 +11,21 @@ root identity, dispatches one quoted rename, and verifies the real target.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 from collections.abc import AsyncIterator
+from contextlib import AbstractAsyncContextManager
 from pathlib import PurePosixPath
-from typing import Protocol
 from uuid import uuid4
 
-from syncope.application.playlists.sync.models import (
+from syncope.domain.devices.models import Device
+from syncope.domain.devices.scan import FilePrecondition
+from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.playlists.publish import (
     PlaylistPublishRejected,
     PlaylistPublishUncertain,
     PlaylistReplaceRequest,
 )
-from syncope.domain.devices.models import Device
-from syncope.domain.devices.scan import FilePrecondition
-from syncope.domain.paths.models import DeviceLocation
 from syncope.infra.adb._capabilities import CapabilityProbe
 from syncope.infra.adb._client import AdbGateway, RemoteStat, ShellResult
 from syncope.infra.adb._paths import (
@@ -47,20 +48,6 @@ from syncope.infra.adb.errors import AdbDeviceError, AdbTransportError
 
 MAX_PLAYLIST_BYTES = 4 * 1024 * 1024
 _READ_CHUNK = 1024 * 1024
-
-
-class _PlaylistReplaceDevice(Protocol):
-    async def playlist_replace_supported(self, location: DeviceLocation) -> bool: ...
-
-    async def read_playlist(
-        self,
-        location: DeviceLocation,
-        expected: FilePrecondition,
-        *,
-        max_bytes: int,
-    ) -> bytes: ...
-
-    async def replace_playlist(self, request: PlaylistReplaceRequest) -> None: ...
 
 
 def _digest(data: bytes) -> str:
@@ -292,11 +279,32 @@ async def replace_playlist(
 class AdbPlaylistPublisher:
     """Publisher bound to one Android transport and its coordination lock."""
 
-    def __init__(self, device: _PlaylistReplaceDevice) -> None:
+    def __init__(
+        self,
+        gateway: AdbGateway,
+        device: Device,
+        path_map: AndroidPathMap,
+        probe: CapabilityProbe,
+        *,
+        coordination: AbstractAsyncContextManager[None] | None = None,
+    ) -> None:
+        self._gateway = gateway
         self._device = device
+        self._path_map = path_map
+        self._probe = probe
+        self._coordination = coordination
+
+    @contextlib.asynccontextmanager
+    async def _locked(self) -> AsyncIterator[None]:
+        if self._coordination is None:
+            yield
+            return
+        async with self._coordination:
+            yield
 
     async def supports(self, location: DeviceLocation) -> bool:
-        return await self._device.playlist_replace_supported(location)
+        async with self._locked():
+            return await replace_supported(self._gateway, self._device, self._path_map, self._probe, location)
 
     async def read(
         self,
@@ -305,10 +313,20 @@ class AdbPlaylistPublisher:
         *,
         max_bytes: int,
     ) -> bytes:
-        return await self._device.read_playlist(location, expected, max_bytes=max_bytes)
+        async with self._locked():
+            return await read_playlist(
+                self._gateway,
+                self._device,
+                self._path_map,
+                self._probe,
+                location,
+                expected,
+                max_bytes,
+            )
 
     async def replace(self, request: PlaylistReplaceRequest) -> None:
-        await self._device.replace_playlist(request)
+        async with self._locked():
+            await replace_playlist(self._gateway, self._device, self._path_map, self._probe, request)
 
 
 __all__ = [

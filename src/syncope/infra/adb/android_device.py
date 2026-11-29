@@ -8,7 +8,6 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
-from syncope.application.playlists.sync.models import PlaylistReplaceRequest
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, device_path
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition, ScanProgressCallback, ScanResult
@@ -40,6 +39,7 @@ from syncope.infra.adb.errors import (
     AdbConfigurationError,
     AdbUnsupportedDeviceKindError,
 )
+from syncope.infra.adb.playlist_publish import AdbPlaylistPublisher
 from syncope.infra.fs.windows.local import WindowsLocalBackend
 
 
@@ -382,49 +382,16 @@ class AndroidDevice(BaseDevice):
                 roots,
             )
 
-    async def playlist_replace_supported(self, location: DeviceLocation) -> bool:
-        """Probe guarded no-copy playlist replacement on the target root."""
+    def playlist_publisher(self) -> AdbPlaylistPublisher:
+        """Build a publisher that shares this adapter's coordination lock."""
         self._ensure_open()
-        async with self._coordination:
-            from syncope.infra.adb.playlist_publish import replace_supported
-
-            return await replace_supported(self._gateway, self.device, self._path_map, self._probe, location)
-
-    async def read_playlist(
-        self,
-        location: DeviceLocation,
-        expected: FilePrecondition,
-        *,
-        max_bytes: int,
-    ) -> bytes:
-        """Read one bounded playlist under the same coordination lock."""
-        self._ensure_open()
-        async with self._coordination:
-            from syncope.infra.adb.playlist_publish import read_playlist
-
-            return await read_playlist(
-                self._gateway,
-                self.device,
-                self._path_map,
-                self._probe,
-                location,
-                expected,
-                max_bytes,
-            )
-
-    async def replace_playlist(self, request: PlaylistReplaceRequest) -> None:
-        """Perform one guarded Android playlist replacement under the lock."""
-        self._ensure_open()
-        async with self._coordination:
-            from syncope.infra.adb.playlist_publish import replace_playlist
-
-            await replace_playlist(
-                self._gateway,
-                self.device,
-                self._path_map,
-                self._probe,
-                request,
-            )
+        return AdbPlaylistPublisher(
+            self._gateway,
+            self.device,
+            self._path_map,
+            self._probe,
+            coordination=self._coordination,
+        )
 
     def _snapshot_entry(self, fact: FileFact) -> TrackSnapshot:
         """Build one snapshot entry from an observed file fact."""
