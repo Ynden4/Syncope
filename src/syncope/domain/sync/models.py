@@ -310,6 +310,26 @@ class SyncDeletePreview:
 
 
 @dataclass(frozen=True, slots=True)
+class SyncFileDelete:
+    """One promoted DELETE action of a schema-v2 sync plan."""
+
+    path: CanonicalPath
+    target: FileEvidence
+    leader_device_id: DeviceId
+    proof: SyncDeleteProof
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, CanonicalPath) or not self.path.path.value.parts:
+            raise InvalidSyncActionError("sync delete requires a file path")
+        if not isinstance(self.target, FileEvidence):
+            raise InvalidSyncActionError("sync delete requires target evidence")
+        if not isinstance(self.leader_device_id, DeviceId):
+            raise InvalidSyncActionError("sync delete requires the leader device")
+        if self.proof not in ("exact_locations", "recursive_names"):
+            raise InvalidSyncActionError("invalid sync delete proof")
+
+
+@dataclass(frozen=True, slots=True)
 class SyncSideIssue:
     """One bounded observation problem of one side; no file bytes or secrets."""
 
@@ -408,6 +428,7 @@ class FrozenSyncPlan:
     blockers: tuple[SyncBlocker, ...] = ()
     counts: SyncCounts = field(default_factory=SyncCounts)
     delete_previews: tuple[SyncDeletePreview, ...] = ()
+    delete_actions: tuple[SyncFileDelete, ...] = ()
     algorithm_version: int = 2
 
     def __post_init__(self) -> None:
@@ -416,12 +437,15 @@ class FrozenSyncPlan:
         object.__setattr__(self, "issues", tuple(self.issues))
         object.__setattr__(self, "blockers", tuple(self.blockers))
         object.__setattr__(self, "delete_previews", tuple(self.delete_previews))
+        object.__setattr__(self, "delete_actions", tuple(self.delete_actions))
         if not isinstance(self.topology, SyncTopology):
             raise InvalidSyncActionError("invalid sync topology")
         if not isinstance(self.structure_mode, FileStructureMode):
             raise InvalidSyncActionError("invalid file structure mode")
-        if type(self.algorithm_version) is not int or self.algorithm_version != 2:
-            raise InvalidSyncActionError("sealed sync plans require algorithm version 2")
+        if type(self.algorithm_version) is not int or self.algorithm_version not in (2, 3):
+            raise InvalidSyncActionError("sealed sync plans require algorithm version 2 or 3")
+        if self.algorithm_version == 2 and self.delete_actions:
+            raise InvalidSyncActionError("algorithm version 2 plans cannot contain delete actions")
         if not isinstance(self.plan_id, str) or _HEX32.fullmatch(self.plan_id) is None:
             raise InvalidSyncActionError("sealed sync plan id must be 32 lowercase hex characters")
         if not isinstance(self.created_at, datetime) or self.created_at.utcoffset() is None:
@@ -477,6 +501,63 @@ class FrozenSyncPlan:
                 raise InvalidSyncActionError("sealed sync previews must be SyncDeletePreview values")
             if preview.target.location.device_id not in (self.left_device_id, self.right_device_id):
                 raise InvalidSyncActionError("delete preview target must belong to a plan device")
+        if self.topology is SyncTopology.BIDIRECTIONAL and self.delete_actions:
+            raise InvalidSyncActionError("bidirectional sync can never execute DELETE actions")
+        delete_physical: set[tuple[str, str]] = set()
+        delete_paths: set[tuple[str, str]] = set()
+        expected_proof = (
+            "exact_locations" if self.structure_mode is FileStructureMode.PRESERVE_TREE else "recursive_names"
+        )
+        for delete in self.delete_actions:
+            if not isinstance(delete, SyncFileDelete):
+                raise InvalidSyncActionError("sealed sync deletes must be SyncFileDelete values")
+            if delete.target.location.device_id not in (self.left_device_id, self.right_device_id):
+                raise InvalidSyncActionError("delete target must belong to a plan device")
+            if delete.leader_device_id not in (self.left_device_id, self.right_device_id):
+                raise InvalidSyncActionError("delete leader must belong to the plan devices")
+            if delete.path.slot not in {item.slot for item in self.scope.slots}:
+                raise InvalidSyncActionError("delete action lies outside the plan scope")
+            if (
+                self.topology is not SyncTopology.BIDIRECTIONAL
+                and delete.target.location.device_id == self.leader_device_id
+            ):
+                raise InvalidSyncActionError("the leader device cannot be a delete target")
+            if delete.proof != expected_proof:
+                raise InvalidSyncActionError("delete proof does not match the sealed layout")
+            physical = (
+                delete.target.location.device_id.value,
+                path_key(_kind_of(delete.target.location.raw_path), delete.target.location.raw_path),
+            )
+            for existing_device, existing_key in delete_physical:
+                if existing_device == physical[0] and _keys_related(existing_key, physical[1]):
+                    raise InvalidSyncActionError("delete targets must not intersect")
+            delete_physical.add(physical)
+            canonical = (delete.path.slot, str(delete.path.path.value).casefold())
+            if any(slot == canonical[0] and _path_related_text(path, canonical[1]) for slot, path in delete_paths):
+                raise InvalidSyncActionError("delete paths must not intersect")
+            delete_paths.add(canonical)
+            slot_scope = next((item for item in self.scope.slots if item.slot == delete.path.slot), None)
+            if slot_scope is None:
+                raise InvalidSyncActionError("delete path lies outside the sealed scope")
+            follower_roots = (
+                slot_scope.right_roots if delete.leader_device_id == self.left_device_id else slot_scope.left_roots
+            )
+            if not follower_roots or not any(_within(delete.target.location.raw_path, root) for root in follower_roots):
+                raise InvalidSyncActionError("delete target lies outside the follower roots")
+        for preview in self.delete_previews:
+            for delete in self.delete_actions:
+                if preview.path.slot == delete.path.slot and str(preview.path.path.value) == str(
+                    delete.path.path.value
+                ):
+                    continue
+                if _path_related(preview.path, delete.path):
+                    raise InvalidSyncActionError("delete intersects an unpromoted preview component")
+                preview_key = path_key(_kind_of(preview.target.location.raw_path), preview.target.location.raw_path)
+                delete_key = path_key(_kind_of(delete.target.location.raw_path), delete.target.location.raw_path)
+                if preview.target.location.device_id == delete.target.location.device_id and _keys_related(
+                    preview_key, delete_key
+                ):
+                    raise InvalidSyncActionError("delete intersects an unpromoted preview target")
         slot_roots = {item.slot: item for item in self.scope.slots}
         blocked_keys = {
             (conflict.path.slot, str(conflict.path.path.value).lower())
@@ -486,6 +567,7 @@ class FrozenSyncPlan:
         blocked_keys.update(
             (preview.path.slot, str(preview.path.path.value).lower()) for preview in self.delete_previews
         )
+        blocked_keys.update((delete.path.slot, str(delete.path.path.value).lower()) for delete in self.delete_actions)
         blocked_locations = {
             (
                 evidence.location.device_id.value,
@@ -500,6 +582,13 @@ class FrozenSyncPlan:
                 path_key(_kind_of(preview.target.location.raw_path), preview.target.location.raw_path),
             )
             for preview in self.delete_previews
+        )
+        blocked_locations.update(
+            (
+                delete.target.location.device_id.value,
+                path_key(_kind_of(delete.target.location.raw_path), delete.target.location.raw_path),
+            )
+            for delete in self.delete_actions
         )
         targets: list[tuple[str, str]] = []
         for action in self.actions:
@@ -563,6 +652,10 @@ class FrozenSyncPlan:
                 if _keys_related(key, other_key):
                     raise InvalidSyncActionError("sealed action targets collide by ancestor/descendant path")
 
+    @property
+    def ledger_action_count(self) -> int:
+        return len(self.actions) + len(self.delete_actions)
+
     def validate_for_execution(self, devices: Sequence[Device]) -> None:
         """Validate the sealed projection against the current device descriptors."""
         if self.blockers:
@@ -623,6 +716,10 @@ def _keys_related(left: str, right: str) -> bool:
         or left_normalized.startswith(right_normalized + separator)
         or right_normalized.startswith(left_normalized + separator)
     )
+
+
+def _path_related_text(left: str, right: str) -> bool:
+    return left == right or left.startswith(right.rstrip("/") + "/") or right.startswith(left.rstrip("/") + "/")
 
 
 def _path_related(left: CanonicalPath, right: CanonicalPath) -> bool:
@@ -816,6 +913,7 @@ __all__ = [
     "SyncCounts",
     "SyncDeletePreview",
     "SyncDeleteProof",
+    "SyncFileDelete",
     "SyncPlan",
     "SyncSideIssue",
     "SyncSlotScope",

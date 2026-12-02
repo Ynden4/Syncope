@@ -18,6 +18,8 @@ from typing import cast
 
 from syncope.application.catalog.ports import CatalogFileReaderProtocol, CatalogReaderFactory
 from syncope.application.catalog.service import CatalogService
+from syncope.application.deletion.planner import DeletionPlanner
+from syncope.application.deletion.service import DeletionService
 from syncope.application.devices.ports import (
     DeviceRegistryProtocol,
     DeviceTransportProviderProtocol,
@@ -39,6 +41,7 @@ from syncope.application.playlists.sync.writer import PublisherFactory
 from syncope.application.sync.task_executor import SyncTaskExecutor
 from syncope.application.tasks.manager import TaskManager
 from syncope.bootstrap.playlist_sync import build_playlist_sync_service
+from syncope.bootstrap.playlist_sync import publisher_factory as default_playlist_publisher_factory
 from syncope.bootstrap.registry import YamlDeviceRegistry
 from syncope.bootstrap.transports import ConfigTransportProvider
 from syncope.config import (
@@ -97,6 +100,7 @@ class CliRuntime:
     matching: MatchingService
     sync: SyncTaskExecutor | None
     playlist_sync: PlaylistSyncService | None
+    deletion: DeletionService | None
     database: Database
     base_dir: Path
     config_path: Path
@@ -108,6 +112,7 @@ async def open_runtime(
     execute: bool = False,
     with_devices: bool = True,
     with_playlist_sync: bool = False,
+    with_deletion: bool = False,
     config_path: str | None = None,
     env: Mapping[str, str] | None = None,
     transports: DeviceTransportProviderProtocol | None = None,
@@ -254,6 +259,32 @@ async def open_runtime(
             sync=sync,
             playlist_sync=playlist_sync,
         )
+        deletion_service: DeletionService | None = None
+        if with_deletion:
+            selected_publisher_factory = (
+                playlist_publisher_factory
+                if playlist_publisher_factory is not None
+                else default_playlist_publisher_factory
+            )
+            deletion_planner = DeletionPlanner(
+                registry,
+                provider,
+                database.unit_of_work,
+                matching,
+                runtime_config,
+                pairs,
+                selected_playlist_reader_factory,
+                selected_publisher_factory,
+                audio_extensions=frozenset(extension.value for extension in runtime_config.library.audio_extensions),
+            )
+            deletion_service = DeletionService(
+                database.unit_of_work,
+                deletion_planner,
+                registry,
+                provider,
+                selected_playlist_reader_factory,
+                selected_publisher_factory,
+            )
         if execute:
             lock_path = lock_path_for_url(db_options.url)
             if lock_path is None:
@@ -279,6 +310,7 @@ async def open_runtime(
             matching=matching,
             sync=sync,
             playlist_sync=playlist_sync,
+            deletion=deletion_service,
             database=database,
             base_dir=base_dir,
             config_path=store.path,

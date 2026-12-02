@@ -179,7 +179,7 @@ class ResultHandlers:
             progress = (
                 execution.latest
                 if isinstance(execution.latest, SyncTaskProgress)
-                else SyncTaskProgress(actions_total=len(result.plan.actions))
+                else SyncTaskProgress(actions_total=result.plan.ledger_action_count)
             )
             updated = replace(current.succeed(now, summary), progress=progress)
             await uow.sync.save(current.task_id, result.plan)
@@ -210,7 +210,7 @@ class ResultHandlers:
             sync_progress = (
                 execution.latest
                 if isinstance(execution.latest, SyncTaskProgress)
-                else SyncTaskProgress(actions_total=len(sync_plan.actions))
+                else SyncTaskProgress(actions_total=sync_plan.ledger_action_count)
             )
             if result.error is None:
                 updated = replace(current.succeed(now, sync_summary), progress=sync_progress)
@@ -222,6 +222,18 @@ class ResultHandlers:
                     "uncertain": sync_summary.uncertain,
                     "complete": sync_summary.complete,
                     "requires_new_plan": sync_summary.requires_new_plan,
+                    **(
+                        {
+                            "actions_total": sync_summary.actions_total,
+                            "copies_completed": sync_summary.copies_completed,
+                            "deletes_total": sync_summary.deletes_total,
+                            "deletes_completed": sync_summary.deletes_completed,
+                            "deletes_failed": sync_summary.deletes_failed,
+                            "deletes_uncertain": sync_summary.deletes_uncertain,
+                        }
+                        if sync_summary.deletes_total
+                        else {}
+                    ),
                 }
             else:
                 updated = replace(current.fail(now, result.error), progress=sync_progress, summary=sync_summary)
@@ -232,6 +244,18 @@ class ResultHandlers:
                     "plan_id": sync_plan.plan_id,
                     "uncertain": result.uncertain,
                     "requires_new_plan": result.requires_new_plan,
+                    **(
+                        {
+                            "actions_total": sync_summary.actions_total,
+                            "copies_completed": sync_summary.copies_completed,
+                            "deletes_total": sync_summary.deletes_total,
+                            "deletes_completed": sync_summary.deletes_completed,
+                            "deletes_failed": sync_summary.deletes_failed,
+                            "deletes_uncertain": sync_summary.deletes_uncertain,
+                        }
+                        if sync_summary.deletes_total
+                        else {}
+                    ),
                 }
             await journal.transition(
                 updated,

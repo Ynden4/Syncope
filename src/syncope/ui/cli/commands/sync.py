@@ -11,7 +11,8 @@ from collections.abc import Awaitable, Callable
 from syncope.application.dto.sync import SyncPlanOutcome
 from syncope.application.dto.tasks import SyncTaskProgress, SyncTaskSummary, TaskState, escape_control
 from syncope.application.errors import InvalidRequestError
-from syncope.application.sync.codec import encode_plan
+from syncope.application.sync.codec import encode_plan, unpromoted_delete_previews
+from syncope.application.sync.ports import StoredSyncPlan
 from syncope.domain.devices.models import DeviceId
 from syncope.ui.cli import render
 from syncope.ui.cli.commands.common import PRESENTER_INTERVAL, _plan_id_argument, open_runtime
@@ -40,6 +41,7 @@ async def _sync_plan(args: argparse.Namespace) -> int:
             DeviceId(args.right_device),
             slot=args.slot,
             pair_id=args.pair,
+            include_deletes=args.include_deletes,
             on_progress=_sync_presenter("", last_print),
         )
         outcome = await runtime.manager.await_result(record.task_id)
@@ -87,6 +89,7 @@ async def _sync_apply(args: argparse.Namespace) -> int:
             raise InvalidRequestError("sync apply requires configured devices")
         record = await runtime.manager.submit_sync_apply(
             plan_id,
+            confirm_deletes=args.confirm_deletes,
             on_progress=_sync_presenter("", last_print),
         )
         outcome = await runtime.manager.await_result(record.task_id)
@@ -127,21 +130,29 @@ async def _sync_apply(args: argparse.Namespace) -> int:
     pending = max(summary.actions_total - summary.completed - summary.failed - summary.uncertain, 0)
     if args.json:
         error = outcome.record.error
-        print(
-            render.dump_json(
+        payload = {
+            "task_id": outcome.record.task_id.value,
+            "plan_id": summary.plan_id or plan_id,
+            "state": outcome.record.state.value,
+            "completed": summary.completed,
+            "failed": summary.failed,
+            "uncertain": summary.uncertain,
+            "requires_new_plan": summary.requires_new_plan,
+            "delete_previews": list(summary.delete_previews),
+            "error": None if error is None else {"code": error.code, "message": escape_control(error.message)},
+        }
+        if summary.deletes_total:
+            payload.update(
                 {
-                    "task_id": outcome.record.task_id.value,
-                    "plan_id": summary.plan_id or plan_id,
-                    "state": outcome.record.state.value,
-                    "completed": summary.completed,
-                    "failed": summary.failed,
-                    "uncertain": summary.uncertain,
-                    "requires_new_plan": summary.requires_new_plan,
-                    "delete_previews": list(summary.delete_previews),
-                    "error": None if error is None else {"code": error.code, "message": escape_control(error.message)},
+                    "actions_total": summary.actions_total,
+                    "copies_completed": summary.copies_completed,
+                    "deletes_total": summary.deletes_total,
+                    "deletes_completed": summary.deletes_completed,
+                    "deletes_failed": summary.deletes_failed,
+                    "deletes_uncertain": summary.deletes_uncertain,
                 }
             )
-        )
+        print(render.dump_json(payload))
     else:
         print(render.format_sync_apply(outcome.record, summary))
     if outcome.record.state is TaskState.FAILED:
@@ -152,7 +163,7 @@ async def _sync_apply(args: argparse.Namespace) -> int:
         or pending
         or summary.requires_new_plan
         or summary.blocked
-        or summary.delete_previews
+        or (summary.delete_previews and summary.deletes_total == 0)
     ):
         return render.EXIT_PARTIAL
     return render.EXIT_OK
@@ -160,12 +171,19 @@ async def _sync_apply(args: argparse.Namespace) -> int:
 
 async def _sync_inspect(args: argparse.Namespace) -> int:
     plan_id = _plan_id_argument(args)
-    async with (
-        open_runtime(config_path=args.config, with_devices=False) as runtime,
-        runtime.database.unit_of_work() as uow,
-    ):
-        stored = await uow.sync.get(plan_id)
-        steps = await uow.sync.list_steps(plan_id)
+    stored: StoredSyncPlan | None
+    if args.observe:
+        async with open_runtime(config_path=args.config, execute=True) as runtime:
+            if runtime.sync is None:
+                raise InvalidRequestError("sync inspect requires configured devices")
+            stored, steps = await runtime.sync.inspect(plan_id)
+    else:
+        async with (
+            open_runtime(config_path=args.config, with_devices=False) as runtime,
+            runtime.database.unit_of_work() as uow,
+        ):
+            stored = await uow.sync.get(plan_id)
+            steps = await uow.sync.list_steps(plan_id)
     if stored is None:
         raise InvalidRequestError(f"unknown or unusable sync plan: {plan_id}")
     observations = [
@@ -175,8 +193,38 @@ async def _sync_inspect(args: argparse.Namespace) -> int:
         }
         for step in steps
     ]
+    delete_actions = [
+        {
+            "index": len(stored.plan.actions) + index,
+            "path": {"slot": delete.path.slot, "relative_path": str(delete.path.path.value)},
+            "target": {
+                "device_id": delete.target.location.device_id.value,
+                "path": delete.target.location.raw_path,
+                "size": delete.target.size,
+            },
+            "leader_device_id": delete.leader_device_id.value,
+            "proof": delete.proof,
+        }
+        for index, delete in enumerate(stored.plan.delete_actions)
+    ]
     if args.json:
-        print(render.dump_json({"plan_id": stored.plan.plan_id, "observations": observations}))
+        payload: dict[str, object] = {
+            "plan_id": stored.plan.plan_id,
+            "observations": observations,
+        }
+        if stored.plan.algorithm_version == 3:
+            payload["delete_actions"] = delete_actions
+            payload["delete_previews"] = [
+                {
+                    "slot": preview.path.slot,
+                    "relative_path": str(preview.path.path.value),
+                    "device_id": preview.target.location.device_id.value,
+                    "path": preview.target.location.raw_path,
+                    "proof": preview.proof,
+                }
+                for preview in unpromoted_delete_previews(stored.plan)
+            ]
+        print(render.dump_json(payload))
     else:
         print(render.format_sync_inspect(stored, steps))
     if any(step.observation is not None and step.observation.value == "unknown" for step in steps):

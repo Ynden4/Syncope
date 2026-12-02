@@ -21,6 +21,16 @@ from syncope.ui.cli.commands.catalog import (
     _catalog_show,
     _scan,
 )
+from syncope.ui.cli.commands.deletion import (
+    _delete_apply,
+    _delete_db_playlist,
+    _delete_db_track,
+    _delete_inspect,
+    _delete_omni,
+    _delete_playlist_device,
+    _delete_resume,
+    _delete_track_device,
+)
 from syncope.ui.cli.commands.devices import _devices_list, _devices_show
 from syncope.ui.cli.commands.matching import _matching_run
 from syncope.ui.cli.commands.playlist_sync import (
@@ -50,6 +60,22 @@ _HANDLERS = {
     ("playlists-sync", "plan"): _playlists_sync_plan,
     ("playlists-sync", "apply"): _playlists_sync_apply,
     ("playlists-sync", "inspect"): _playlists_sync_inspect,
+    ("catalog", "omni-delete"): _delete_omni,
+    ("catalog", "delete-device"): _delete_track_device,
+    ("catalog", "delete-db"): _delete_db_track,
+    ("playlists", "delete-device"): _delete_playlist_device,
+    ("playlists", "delete-db"): _delete_db_playlist,
+    ("deletion", "inspect"): _delete_inspect,
+    ("deletion", "apply"): _delete_apply,
+    ("deletion", "resume"): _delete_resume,
+    ("delete", "omni"): _delete_omni,
+    ("delete", "track-device"): _delete_track_device,
+    ("delete", "playlist-device"): _delete_playlist_device,
+    ("delete", "apply"): _delete_apply,
+    ("delete", "resume"): _delete_resume,
+    ("delete", "inspect"): _delete_inspect,
+    ("delete", "db-track"): _delete_db_track,
+    ("delete", "db-playlist"): _delete_db_playlist,
     ("matching", "run"): _matching_run,
     ("sync", "plan"): _sync_plan,
     ("sync", "apply"): _sync_apply,

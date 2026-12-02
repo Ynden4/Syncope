@@ -1,6 +1,8 @@
 """Application services for dry and physical synchronization."""
 
+from syncope.application.sync.delete_executor import SyncDeleteExecutor
 from syncope.application.sync.executor import (
+    SyncDeleteStep,
     SyncExecutionError,
     SyncExecutionResult,
     SyncExecutor,
@@ -14,6 +16,8 @@ from syncope.application.sync.service import SyncService, TransportSnapshotProvi
 
 __all__ = [
     "ScopeSnapshotProvider",
+    "SyncDeleteExecutor",
+    "SyncDeleteStep",
     "SyncExecutionError",
     "SyncExecutionResult",
     "SyncExecutor",

@@ -27,6 +27,7 @@ from syncope.application.errors import (
 )
 from syncope.application.sync.codec import compute_plan_fingerprint
 from syncope.application.sync.ports import SyncStepState
+from syncope.application.tasks.diagnostics import build_sync_apply_summary
 from syncope.application.tasks.manager import TaskManager
 from syncope.db.database import Database
 from syncope.domain.devices.models import DeviceId, DeviceKind
@@ -39,6 +40,7 @@ from syncope.domain.sync.models import (
     SyncAction,
     SyncActionKind,
     SyncDeletePreview,
+    SyncFileDelete,
     SyncSlotScope,
     SyncTopology,
 )
@@ -306,3 +308,26 @@ async def test_failed_apply_persists_a_sync_summary(database: Database) -> None:
     assert outcome.record.summary.plan_id == plan_record.context.plan_id
     assert outcome.record.summary.requires_new_plan is True
     await manager.shutdown()
+
+
+def test_v2_apply_summary_counts_copies_and_deletes_separately() -> None:
+    plan = _plan()
+    delete = SyncFileDelete(
+        path=CanonicalPath("music", RelativePath(PurePosixPath("Only/extra.mp3"))),
+        target=FileEvidence(
+            DeviceLocation(plan.right_device_id, "/storage/emulated/0/Music/Only/extra.mp3"),
+            4,
+            _NOW,
+        ),
+        leader_device_id=plan.left_device_id,
+        proof="exact_locations",
+    )
+    v2 = replace(plan, algorithm_version=3, delete_actions=(delete,), plan_fingerprint="0" * 64)
+    v2 = replace(v2, plan_fingerprint=compute_plan_fingerprint(v2))
+    summary = build_sync_apply_summary(SyncApplyOutcome(completed=2), v2, 1.0)
+    assert summary.actions_total == 2
+    assert summary.copies_total == 1
+    assert summary.copies_completed == 1
+    assert summary.deletes_total == 1
+    assert summary.deletes_completed == 1
+    assert summary.complete is True

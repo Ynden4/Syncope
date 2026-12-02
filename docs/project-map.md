@@ -1,6 +1,6 @@
 # Syncope Project Map
 
-Snapshot of the project structure and executable flows as of 2026-11-25. This map is based on the source code, CLI, and ADRs 0026–0030. It complements the README and does not replace the ADRs.
+Snapshot of the project structure and executable flows as of 2026-12-01. This map is based on the source code, CLI, and ADRs 0026–0031. It complements the README and does not replace the ADRs.
 
 ## Architecture
 
@@ -33,6 +33,10 @@ flowchart TD
     E["sync plan"] --> E1["freeze scope + config fingerprint"] --> E2["read-only observations + flat proof"] --> E3["sealed plan artifact in sync_plans"]
     F["sync apply PLAN_ID"] --> F1["claim plan + pending sync_steps"] --> F2["targeted per-action revalidation"] --> F3["create-only COPY through step CAS ledger"]
     G["sync inspect PLAN_ID"] --> G1["read ledger"] --> G2["targeted observations for uncertain steps"]
+    H["playlists discover"] --> H1["read-only name/content trace"] --> H2["optional save eligible proposals"]
+    I["playlists sync plan"] --> I1["resolve playlist pairs + scope"] --> I2["sealed v2 plan"]
+    J["playlists sync apply PLAN_ID"] --> J1["preflight + step ledger"] --> J2["guarded publish / replace"] --> J3["verify bytes + CAS-save pair link"]
+    K["playlists sync inspect PLAN_ID"] --> K1["read ledger + current bytes"] --> K2["report publish and link state"]
 ```
 
 - **`scan`** observes files and records task state. The file list exists only in memory; the durable journal does not store snapshots.
@@ -42,6 +46,10 @@ flowchart TD
 - **`sync plan`** freezes one slot, one directory pair, or all configured slots, observes both sides read-only, and stores a sealed schema-v1 artifact. `--pair` selects exactly the two physical roots of that pair, not every mirror of the slot.
 - **`sync apply`** accepts only a stored `plan_id`. It checks the sealed artifact, claim ownership, scope and config fingerprint, then revalidates each COPY target/source immediately before dispatch. A full dry-plan replay is deliberately avoided; the durable `sync_steps` CAS ledger is the execution truth.
 - **`sync inspect`** reads the plan/step ledger and performs read-only targeted observations only for uncertain steps; it never changes state, claim, or task history.
+- **`playlists discover`** traces playlist names and content across two devices without writing by default. `--save` persists only eligible proposals; unverified name matches require explicit acceptance.
+- **`playlists sync plan`** stores a sealed schema-v2 plan for selected playlist pairs. It supports guarded creation of missing copies when enabled and does not touch either device.
+- **`playlists sync apply`** claims a stored plan, rechecks applicability and destinations before each step, publishes through platform-specific guarded primitives, verifies bytes, then compare-and-swap persists the pair link. Uncertain publishes are not retried automatically.
+- **`playlists sync inspect`** reads the plan/step ledger and current playlist bytes, reporting publish and link state without publishing or changing pair configuration.
 
 Android library scans are intentionally considered partial: receiving a `DONE` frame does not prove that directory enumeration was complete. `preserve_tree` proves absence with targeted `stat` in every selected leader root; `flat` uses the bounded `find -print0` proof. Any error, timeout, or symlink is an explicit issue/conflict, never absence.
 
@@ -52,8 +60,9 @@ Android library scans are intentionally considered partial: receiving a `DONE` f
 | `src/syncope/domain/` | Entities, values, rules, and ports for devices and paths, tracks, playlists, snapshots, matching, and sealed sync models. |
 | `src/syncope/application/` | Use cases and DTOs for tasks/recovery, devices, catalog, playlists, matching, and sync planning/apply/inspect. |
 | `src/syncope/application/sync/` | Scope resolver, evidence reader, bounded hashing, planner, canonical codec, create-only executor, task-facing executor and repository ports. |
-| `src/syncope/infra/` | Port implementations: safe Windows filesystem access, Android ADB (including bounded flat proof and hard links), metadata/mutagen, hashing, temporary workspaces, and process ownership locks. |
-| `src/syncope/db/` | SQLAlchemy models, mappers, repositories, Unit of Work, and Alembic migrations for the catalog, playlists, task journal, sealed sync plans, and step ledger. |
+| `src/syncope/application/playlists/` | Playlist scan/read use cases plus discovery and scoped playlist sync planning, apply, inspect, and their ports. |
+| `src/syncope/infra/` | Port implementations: safe Windows filesystem access, Android ADB (including bounded flat proof, hard links, and guarded playlist publishing), metadata/mutagen, hashing, temporary workspaces, and process ownership locks. |
+| `src/syncope/db/` | SQLAlchemy models, mappers, repositories, Unit of Work, and Alembic migrations for the catalog, playlists, task journal, sealed sync plans, and sync step ledgers (head: `0009_playlist_sync`). |
 | `src/syncope/config/` | Pydantic schemas, YAML loading and atomic writing, pair configurations, environment secrets, and runtime settings conversion. |
 | `src/syncope/bootstrap/` | Composition root for configuration, device registry, lazy transports, services, database, sync executor, and startup/shutdown order. |
 | `src/syncope/ui/cli/` | CLI/JSON rendering. Commands and argument parsing live in `src/syncope/main.py`; `src/syncope/__main__.py` supports `python -m syncope`. |
@@ -77,6 +86,9 @@ Entry point: `uv run python -m syncope.main` (also `uv run python -m syncope`). 
 | `scan ID` | Foreground read-only device scan. |
 | `catalog scan ID`, `catalog list`, `catalog show ID`, `catalog search TEXT` | Import audio tracks and query the catalog. |
 | `playlists scan ID`, `playlists list`, `playlists show ID` | Import M3U8 files and query playlists. |
+| `playlists discover --left-device ID --right-device ID [--save]` | Trace playlist matches; optionally save eligible proposals. |
+| `playlists sync plan --left-device ID --right-device ID [--pair PAIR_ID]` | Build and persist a sealed playlist sync plan. |
+| `playlists sync apply PLAN_ID` / `playlists sync inspect PLAN_ID` | Apply a stored playlist plan or inspect its ledger and publish/link state. |
 | `matching run --local-device ID --remote-device ID [--pair PAIR_ID]` | Match catalog tracks across two sides. |
 | `sync plan --left-device ID --right-device ID [--slot SLOT \| --pair PAIR]` | Build and persist a sealed dry plan. |
 | `sync apply PLAN_ID` / `sync apply --plan-id PLAN_ID` | Apply the create-only COPY actions of a claimed plan. |
@@ -87,7 +99,7 @@ Executing commands support `--json`; pass the global `--config PATH` before the 
 
 ## Implemented and Deferred
 
-**Working vertical slices:** domain safety and identity contracts; Windows and Android adapters; configuration and SQLite; durable task journal and foreground CLI; read-only scans; catalog ingestion; M3U8 import and reads; matching with configurable rules; sealed sync plan/apply/inspect with a create-only step ledger, bounded flat proof, and local conflict isolation.
+**Working vertical slices:** domain safety and identity contracts; Windows and Android adapters; configuration and SQLite; durable task journal and foreground CLI; read-only scans; catalog ingestion; M3U8 import and reads; matching with configurable rules; playlist-pair discovery; scoped playlist sync with guarded creation/replacement and persisted links; sealed library sync plan/apply/inspect with a create-only step ledger, bounded flat proof, and local conflict isolation.
 
 **Contracts or placeholders only:** physical DELETE and full deletion proofs, change reconciliation, Omni-Delete, a full Telegram UI, source/downloader plugins, and reports. `delete_previews` are report-only and are never executed. The presence of domain types, dependencies, or ADRs does not mean the corresponding use case is wired into the application.
 
@@ -98,4 +110,5 @@ Executing commands support `--json`; pass the global `--config PATH` before the 
 - `docs/adr/0027-music-catalog-ingestion-slice.md` and `0028-catalog-tag-modes-android-partial-reads.md` — catalog ingestion.
 - `docs/adr/0029-playlist-ingestion-slice.md` — playlist import.
 - `docs/adr/0030-sync-create-only.md` — frozen scope, sealed plans, create-only apply, partial revalidation, and deferred delete proofs.
+- `docs/adr/0031-playlist-sync.md` — playlist discovery and scoped sync plans, guarded publication, step ledger, and pair-link persistence.
 - `docs/базовая концепция.txt` — original specification. Keep this file unchanged; record updates in ADRs.

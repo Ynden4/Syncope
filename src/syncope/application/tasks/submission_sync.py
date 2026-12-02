@@ -36,7 +36,11 @@ from syncope.application.playlists.sync.ports import (
     PlaylistSyncInspectOutcome,
     PlaylistSyncTaskExecutorProtocol,
 )
-from syncope.application.sync.ports import StoredSyncPlan, SyncTaskExecutorProtocol
+from syncope.application.sync.ports import (
+    StoredSyncPlan,
+    SyncDeletePreparationProtocol,
+    SyncTaskExecutorProtocol,
+)
 from syncope.application.tasks.contexts import (
     playlist_discovery_context,
     playlist_sync_apply_context,
@@ -95,6 +99,7 @@ class SyncTaskSubmissions:
         *,
         slot: str | None = None,
         pair_id: str | None = None,
+        include_deletes: bool = False,
         on_progress: ProgressPresenter | None = None,
     ) -> TaskRecord:
         """Serialize reservation and durable planning submission."""
@@ -104,6 +109,7 @@ class SyncTaskSubmissions:
                 right,
                 slot=slot,
                 pair_id=pair_id,
+                include_deletes=include_deletes,
                 on_progress=on_progress,
             )
 
@@ -114,6 +120,7 @@ class SyncTaskSubmissions:
         *,
         slot: str | None,
         pair_id: str | None,
+        include_deletes: bool,
         on_progress: ProgressPresenter | None,
     ) -> TaskRecord:
         if self._sync is None:
@@ -128,13 +135,25 @@ class SyncTaskSubmissions:
         plan_id = uuid.uuid4().hex
         self._reserve((left, right), task_id)
         try:
-            context = await self._sync.prepare(
-                left_entry,
-                right_entry,
-                slot=slot,
-                pair_id=pair_id,
-                plan_id=plan_id,
-            )
+            if include_deletes and not isinstance(self._sync, SyncDeletePreparationProtocol):
+                raise InvalidRequestError("sync_delete_unsupported: this runtime cannot plan DELETE actions")
+            if include_deletes:
+                assert isinstance(self._sync, SyncDeletePreparationProtocol)
+                context = await self._sync.prepare_with_deletes(
+                    left_entry,
+                    right_entry,
+                    slot=slot,
+                    pair_id=pair_id,
+                    plan_id=plan_id,
+                )
+            else:
+                context = await self._sync.prepare(
+                    left_entry,
+                    right_entry,
+                    slot=slot,
+                    pair_id=pair_id,
+                    plan_id=plan_id,
+                )
             if not isinstance(context, SyncTaskContext):
                 raise ExecutorStateError("sync preparation returned an invalid context")
             context = context_with_plan_id(context, plan_id)
@@ -181,16 +200,18 @@ class SyncTaskSubmissions:
         self,
         plan_id: str,
         *,
+        confirm_deletes: bool = False,
         on_progress: ProgressPresenter | None = None,
     ) -> TaskRecord:
         """Claim a sealed plan and create one pending apply task atomically."""
         async with self._submission_lock:
-            return await self._submit_sync_apply(plan_id, on_progress=on_progress)
+            return await self._submit_sync_apply(plan_id, confirm_deletes=confirm_deletes, on_progress=on_progress)
 
     async def _submit_sync_apply(
         self,
         plan_id: str,
         *,
+        confirm_deletes: bool,
         on_progress: ProgressPresenter | None,
     ) -> TaskRecord:
         if self._sync is None:
@@ -204,6 +225,10 @@ class SyncTaskSubmissions:
         if stored.apply_task_id is not None:
             raise SyncPlanConsumedError(f"sync plan is already claimed: {plan_id}")
         plan = stored.plan
+        if plan.delete_actions and not confirm_deletes:
+            raise InvalidRequestError(
+                "sync_delete_confirmation_required: sync apply with DELETE actions requires --confirm-deletes"
+            )
         if plan.blockers:
             raise SyncPlanStorageError("sync plan has global blockers")
         left_entry = self.validate_scan(plan.left_device_id)
@@ -236,7 +261,7 @@ class SyncTaskSubmissions:
                         },
                     ),
                 )
-                claimed = await uow.sync.claim(plan.plan_id, task_id, len(plan.actions))
+                claimed = await uow.sync.claim(plan.plan_id, task_id, stored.ledger_action_count)
                 if not claimed:
                     raise SyncPlanConsumedError(f"sync plan is already claimed: {plan_id}")
                 await uow.commit()
@@ -247,7 +272,7 @@ class SyncTaskSubmissions:
             entry=left_entry,
             record=record,
             done=asyncio.get_running_loop().create_future(),
-            latest=SyncTaskProgress(actions_total=len(plan.actions)),
+            latest=SyncTaskProgress(actions_total=stored.ledger_action_count),
             presenter=on_progress,
             sync=stored_with_apply_task(stored, task_id),
             sync_entries=(left_entry, right_entry),

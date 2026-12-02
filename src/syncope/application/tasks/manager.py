@@ -233,6 +233,7 @@ class TaskManager:
         *,
         slot: str | None = None,
         pair_id: str | None = None,
+        include_deletes: bool = False,
         on_progress: ProgressPresenter | None = None,
     ) -> TaskRecord:
         """Submit a durable sync planning run."""
@@ -241,6 +242,7 @@ class TaskManager:
             right,
             slot=slot,
             pair_id=pair_id,
+            include_deletes=include_deletes,
             on_progress=on_progress,
         )
 
@@ -248,10 +250,13 @@ class TaskManager:
         self,
         plan_id: str,
         *,
+        confirm_deletes: bool = False,
         on_progress: ProgressPresenter | None = None,
     ) -> TaskRecord:
         """Claim a sealed plan and create one pending apply task atomically."""
-        return await self._submissions.submit_sync_apply(plan_id, on_progress=on_progress)
+        return await self._submissions.submit_sync_apply(
+            plan_id, confirm_deletes=confirm_deletes, on_progress=on_progress
+        )
 
     async def submit_playlist_discover(
         self,

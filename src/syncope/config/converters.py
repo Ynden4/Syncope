@@ -13,7 +13,13 @@ from syncope.application.dto.playlists import PlaylistScanPolicy
 from syncope.config import defaults
 from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import validate_model
-from syncope.config.models import AppConfig, ConflictPolicy, DeviceConfig, MatchingConfig, MatchRuleConfig
+from syncope.config.models import (
+    AppConfig,
+    ConflictPolicy,
+    DeviceConfig,
+    MatchingConfig,
+    MatchRuleConfig,
+)
 from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig, infer_device_kind
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, RootRole, device_path, path_key
 from syncope.domain.sync.models import SyncTopology
@@ -459,3 +465,34 @@ __all__ = [
     "sync_topology",
     "validate_playlist_pairs",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class DeletionPolicy:
+    """Effective explicit-deletion configuration for one invocation."""
+
+    matched_copies: str
+    matching_min_score: float | None
+    playlists_purge: bool
+    playlists_unsupported: str
+    deprecated_alias: bool
+
+
+def deletion_policy(config: AppConfig) -> DeletionPolicy:
+    """Resolve the new deletion section and the deprecated playlist alias."""
+    deletion = config.deletion
+    explicit_playlists = "playlists" in deletion.model_fields_set
+    explicit_purge = explicit_playlists and "purge" in deletion.playlists.model_fields_set
+    deprecated_alias = not explicit_purge and "auto_purge_on_delete" in config.playlists.model_fields_set
+    purge = deletion.playlists.purge if explicit_purge else config.playlists.auto_purge_on_delete
+    minimum = deletion.omni.matching_min_score
+    accept = config.matching.accept_score
+    if minimum is not None and accept is not None and minimum < accept:
+        raise ConfigValidationError("deletion.omni.matching_min_score must not be lower than matching.accept_score")
+    return DeletionPolicy(
+        matched_copies=deletion.omni.matched_copies,
+        matching_min_score=minimum,
+        playlists_purge=purge,
+        playlists_unsupported=deletion.playlists.unsupported,
+        deprecated_alias=deprecated_alias,
+    )

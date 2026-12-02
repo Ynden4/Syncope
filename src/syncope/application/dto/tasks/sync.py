@@ -59,9 +59,23 @@ class SyncTaskProgress:
     failed: int = 0
     uncertain: int = 0
     conflicts: int = 0
+    deletes_total: int = 0
+    deletes_completed: int = 0
+    deletes_failed: int = 0
+    deletes_uncertain: int = 0
 
     def __post_init__(self) -> None:
-        values = (self.actions_total, self.completed, self.failed, self.uncertain, self.conflicts)
+        values = (
+            self.actions_total,
+            self.completed,
+            self.failed,
+            self.uncertain,
+            self.conflicts,
+            self.deletes_total,
+            self.deletes_completed,
+            self.deletes_failed,
+            self.deletes_uncertain,
+        )
         if any(type(value) is not int or value < 0 for value in values):
             raise InvalidTaskDataError("sync progress counters must be non-negative integers")
         if self.completed + self.failed + self.uncertain > self.actions_total:
@@ -75,6 +89,10 @@ class SyncTaskProgress:
             failed=max(self.failed, other.failed),
             uncertain=max(self.uncertain, other.uncertain),
             conflicts=max(self.conflicts, other.conflicts),
+            deletes_total=max(self.deletes_total, other.deletes_total),
+            deletes_completed=max(self.deletes_completed, other.deletes_completed),
+            deletes_failed=max(self.deletes_failed, other.deletes_failed),
+            deletes_uncertain=max(self.deletes_uncertain, other.deletes_uncertain),
         )
 
 
@@ -96,11 +114,33 @@ class SyncTaskSummary:
     delete_previews: tuple[str, ...] = ()
     blocked: bool = False
     requires_new_plan: bool = False
+    copies_total: int = 0
+    copies_completed: int = 0
+    copies_failed: int = 0
+    copies_uncertain: int = 0
+    deletes_total: int = 0
+    deletes_completed: int = 0
+    deletes_failed: int = 0
+    deletes_uncertain: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "diagnostics", tuple(self.diagnostics))
         object.__setattr__(self, "delete_previews", tuple(self.delete_previews))
-        values = (self.actions_total, self.completed, self.failed, self.uncertain, self.conflicts)
+        values = (
+            self.actions_total,
+            self.completed,
+            self.failed,
+            self.uncertain,
+            self.conflicts,
+            self.copies_total,
+            self.copies_completed,
+            self.copies_failed,
+            self.copies_uncertain,
+            self.deletes_total,
+            self.deletes_completed,
+            self.deletes_failed,
+            self.deletes_uncertain,
+        )
         if any(type(value) is not int or value < 0 for value in values):
             raise InvalidTaskDataError("sync summary counters must be non-negative integers")
         if self.completed + self.failed + self.uncertain > self.actions_total:

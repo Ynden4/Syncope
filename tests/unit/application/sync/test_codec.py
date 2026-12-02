@@ -16,12 +16,15 @@ from syncope.application.sync.codec import (
     decode_plan,
     encode_plan,
 )
+from syncope.domain.sync.errors import InvalidSyncActionError
 from syncope.domain.sync.models import (
+    FileEvidence,
     FileStructureMode,
     FrozenSyncPlan,
     ResolvedSyncScope,
     SyncAction,
     SyncActionKind,
+    SyncFileDelete,
     SyncSlotScope,
     SyncTopology,
 )
@@ -206,3 +209,58 @@ def test_wire_schema_refuses_unknown_versions_and_enums(mutate) -> None:
     mutate(payload)
     with pytest.raises(InvalidSyncPlanError):
         decode_plan(json.dumps(payload))
+
+
+def test_v2_delete_action_round_trip_and_schema() -> None:
+    plan = _plan()
+    delete = SyncFileDelete(
+        path=make_canonical("music", "Artist/old.mp3"),
+        target=FileEvidence(
+            location=make_location("phone", "/storage/emulated/0/Music/Artist/old.mp3"),
+            size=7,
+            modified_at=_NOW,
+            sha256="d" * 64,
+        ),
+        leader_device_id=plan.left_device_id,
+        proof="exact_locations",
+    )
+    v2 = replace(
+        plan,
+        algorithm_version=3,
+        delete_actions=(delete,),
+        plan_fingerprint="0" * 64,
+    )
+    v2 = replace(v2, plan_fingerprint=compute_plan_fingerprint(v2))
+    encoded = encode_plan(v2)
+    payload = json.loads(encoded)
+    assert payload["schema_version"] == 2
+    assert payload["algorithm_version"] == 3
+    assert payload["delete_actions"][0]["proof"] == "exact_locations"
+    assert payload["delete_actions"][0]["target"]["location"]["path"] == "/storage/emulated/0/Music/Artist/old.mp3"
+    decoded = decode_plan(encoded)
+    assert decoded == v2
+    assert encode_plan(decoded) == encoded
+    assert decoded.ledger_action_count == len(decoded.actions) + 1
+
+
+def test_v1_payload_has_no_delete_actions_key() -> None:
+    payload = json.loads(encode_plan(_plan()))
+    assert "delete_actions" not in payload
+    assert payload["schema_version"] == 1
+    assert payload["algorithm_version"] == 2
+
+
+def test_algorithm_v2_may_not_carry_delete_actions() -> None:
+    plan = _plan()
+    delete = SyncFileDelete(
+        path=make_canonical("music", "Artist/old.mp3"),
+        target=FileEvidence(
+            location=make_location("phone", "/storage/emulated/0/Music/Artist/old.mp3"),
+            size=7,
+            modified_at=_NOW,
+        ),
+        leader_device_id=plan.left_device_id,
+        proof="exact_locations",
+    )
+    with pytest.raises(InvalidSyncActionError):
+        replace(plan, delete_actions=(delete,))

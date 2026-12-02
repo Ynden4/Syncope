@@ -15,6 +15,11 @@ from syncope.ui.cli.render.common import (
     format_progress,
     scan_exit_code,
 )
+from syncope.ui.cli.render.deletion import (
+    format_delete_db,
+    format_deletion_artifact,
+    format_deletion_result,
+)
 from syncope.ui.cli.render.devices import devices_json, format_device_card, format_device_line
 from syncope.ui.cli.render.matching import (
     format_matching_progress,
@@ -45,6 +50,9 @@ __all__ = [
     "dump_json",
     "events_json",
     "format_catalog_progress",
+    "format_delete_db",
+    "format_deletion_artifact",
+    "format_deletion_result",
     "format_device_card",
     "format_device_line",
     "format_event",

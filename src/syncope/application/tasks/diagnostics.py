@@ -27,6 +27,7 @@ from syncope.application.dto.tasks import (
 )
 from syncope.application.matching.errors import MatchingLimitExceededError
 from syncope.application.matching.ports import MatchingOutcome
+from syncope.application.sync.codec import unpromoted_delete_previews
 from syncope.domain.devices.scan import ScanResult
 from syncope.domain.sync.models import FrozenSyncPlan
 
@@ -136,14 +137,16 @@ def build_sync_plan_summary(
 ) -> SyncTaskSummary:
     """Dry-plan report; conflicts and previews are warnings, not silent success."""
     plan = outcome.plan
-    previews = tuple(_preview_text(item.path) for item in plan.delete_previews)
+    previews = tuple(_preview_text(item.path) for item in unpromoted_delete_previews(plan))
     blocked = bool(plan.blockers)
     requires_new_plan = bool(plan.conflicts) or blocked or not plan.observations_complete
     return SyncTaskSummary(
-        actions_total=len(plan.actions),
+        actions_total=plan.ledger_action_count,
         completed=0,
         failed=0,
         uncertain=0,
+        copies_total=len(plan.actions),
+        deletes_total=len(plan.delete_actions),
         conflicts=len(plan.conflicts),
         complete=not requires_new_plan and not previews,
         duration_seconds=max(duration_seconds, 0.0),
@@ -161,11 +164,25 @@ def build_sync_apply_summary(
     duration_seconds: float,
 ) -> SyncTaskSummary:
     """Apply report; uncertain effects and previews are never a clean completion."""
+    copies_total = len(plan.actions)
+    deletes_total = len(plan.delete_actions)
+    deletes_started = deletes_total > 0 and outcome.completed >= copies_total
+    deletes_completed = max(0, min(outcome.completed - copies_total, deletes_total))
+    deletes_failed = min(outcome.failed, deletes_total) if deletes_started else 0
+    deletes_uncertain = min(outcome.uncertain, deletes_total) if deletes_started else 0
     return SyncTaskSummary(
-        actions_total=len(plan.actions),
+        actions_total=plan.ledger_action_count,
         completed=outcome.completed,
         failed=outcome.failed,
         uncertain=outcome.uncertain,
+        copies_total=copies_total,
+        copies_completed=outcome.completed - deletes_completed,
+        copies_failed=outcome.failed - deletes_failed,
+        copies_uncertain=outcome.uncertain - deletes_uncertain,
+        deletes_total=deletes_total,
+        deletes_completed=deletes_completed,
+        deletes_failed=deletes_failed,
+        deletes_uncertain=deletes_uncertain,
         conflicts=len(plan.conflicts),
         complete=(
             outcome.error is None
@@ -173,7 +190,7 @@ def build_sync_apply_summary(
             and outcome.uncertain == 0
             and not outcome.blocked
             and not outcome.requires_new_plan
-            and not outcome.delete_previews
+            and (not outcome.delete_previews or deletes_total > 0)
         ),
         duration_seconds=max(duration_seconds, 0.0),
         plan_id=plan.plan_id,

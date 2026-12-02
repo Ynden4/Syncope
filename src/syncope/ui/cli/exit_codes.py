@@ -2,6 +2,17 @@
 
 from __future__ import annotations
 
+from syncope.application.deletion.errors import (
+    DeletionAmbiguousMatchError,
+    DeletionConfirmationRequiredError,
+    DeletionCoverageUnprovenError,
+    DeletionInvalidConfigError,
+    DeletionInvalidTargetError,
+    DeletionPlanNotFoundError,
+    DeletionPlanNotResumableError,
+    DeletionPlanStartedError,
+    DeletionStalePlanError,
+)
 from syncope.application.errors import (
     DeviceBusyError,
     ExecutorBusyError,
@@ -28,6 +39,27 @@ def _exit_code(exc: BaseException) -> int:
     if isinstance(exc, (SyncPlanConsumedError, PlaylistSyncPlanConsumedError, PlaylistSyncPlanNotFoundError)):
         return render.EXIT_INVALID
     if isinstance(exc, DiscoveryLimitError):
+        return render.EXIT_PARTIAL
+    if isinstance(
+        exc,
+        (
+            DeletionPlanNotFoundError,
+            DeletionConfirmationRequiredError,
+            DeletionPlanStartedError,
+            DeletionPlanNotResumableError,
+            DeletionInvalidTargetError,
+            DeletionInvalidConfigError,
+        ),
+    ):
+        return render.EXIT_INVALID
+    if isinstance(
+        exc,
+        (
+            DeletionAmbiguousMatchError,
+            DeletionCoverageUnprovenError,
+            DeletionStalePlanError,
+        ),
+    ):
         return render.EXIT_PARTIAL
     if isinstance(exc, (ConfigError, InvalidRequestError, InvalidTaskDataError, ValueError)):
         return render.EXIT_INVALID

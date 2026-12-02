@@ -400,6 +400,27 @@ class PlaylistsConfig(ConfigModel):
     create_missing: StrictBool = False
 
 
+class DeletionOmniConfig(ConfigModel):
+    """OmniDelete matching and copy policy."""
+
+    matched_copies: Literal["off", "accepted", "sha256"] = "sha256"
+    matching_min_score: Annotated[StrictFloat, Field(ge=0, le=1)] | None = None
+
+
+class DeletionPlaylistsConfig(ConfigModel):
+    """M3U8 purge policy used only by deletion operations."""
+
+    purge: StrictBool = True
+    unsupported: Literal["block", "preserve"] = "block"
+
+
+class DeletionConfig(ConfigModel):
+    """Global explicit-deletion policy (ADR-0032)."""
+
+    omni: DeletionOmniConfig = Field(default_factory=DeletionOmniConfig)
+    playlists: DeletionPlaylistsConfig = Field(default_factory=DeletionPlaylistsConfig)
+
+
 class AppConfig(ConfigModel):
     """Root schema of `config/config.yaml`."""
 
@@ -417,6 +438,7 @@ class AppConfig(ConfigModel):
     matching: MatchingConfig = Field(default_factory=MatchingConfig)
     library: LibraryConfig = Field(default_factory=LibraryConfig)
     playlists: PlaylistsConfig = Field(default_factory=PlaylistsConfig)
+    deletion: DeletionConfig = Field(default_factory=DeletionConfig)
 
     @model_validator(mode="after")
     def _check_partial_android_metadata(self) -> Self:
@@ -438,6 +460,9 @@ __all__ = [
     "ConfigModel",
     "ConflictPolicy",
     "DatabaseConfig",
+    "DeletionConfig",
+    "DeletionOmniConfig",
+    "DeletionPlaylistsConfig",
     "DeviceConfig",
     "DevicesConfig",
     "FastHashRuleConfig",

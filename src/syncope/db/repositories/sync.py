@@ -56,7 +56,7 @@ class SqlSyncPlanRepository:
                 apply_task_id=None,
             )
         )
-        for index in range(len(plan.actions)):
+        for index in range(plan.ledger_action_count):
             self._session.add(
                 SyncStepRow(
                     plan_id=plan.plan_id,
@@ -101,7 +101,7 @@ class SqlSyncPlanRepository:
         stored = await self.get(plan_id)
         if stored is None:
             return False
-        if len(stored.plan.actions) != action_count:
+        if stored.plan.ledger_action_count != action_count:
             raise InvalidTaskDataError("claim action count does not match the sealed plan")
         result = await self._session.execute(
             update(SyncPlanRow)

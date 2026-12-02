@@ -12,16 +12,18 @@ from sqlalchemy import text
 from factories.devices import make_android_device, make_root, make_windows_device
 from factories.paths import make_canonical, make_location
 from syncope.application.dto.tasks import TaskId
-from syncope.application.errors import SyncPlanStorageError, SyncStepTransitionError
+from syncope.application.errors import InvalidTaskDataError, SyncPlanStorageError, SyncStepTransitionError
 from syncope.application.sync.codec import compute_plan_fingerprint
 from syncope.application.sync.ports import SyncRecoveryObservation, SyncStepState
 from syncope.db.database import Database
 from syncope.domain.sync.models import (
+    FileEvidence,
     FileStructureMode,
     FrozenSyncPlan,
     ResolvedSyncScope,
     SyncAction,
     SyncActionKind,
+    SyncFileDelete,
     SyncSlotScope,
     SyncTopology,
 )
@@ -180,3 +182,38 @@ async def test_corrupt_artifact_is_refused(database: Database) -> None:
     with pytest.raises(SyncPlanStorageError):
         async with database.unit_of_work() as uow:
             await uow.sync.get(plan.plan_id)
+
+
+def _v2_plan() -> FrozenSyncPlan:
+    plan = _plan()
+    delete = SyncFileDelete(
+        path=make_canonical("music", "Artist/old.mp3"),
+        target=FileEvidence(
+            location=make_location("phone", "/storage/emulated/0/Music/Artist/old.mp3"),
+            size=7,
+            modified_at=_NOW,
+        ),
+        leader_device_id=plan.left_device_id,
+        proof="exact_locations",
+    )
+    changed = replace(plan, algorithm_version=3, delete_actions=(delete,), plan_fingerprint="0" * 64)
+    return replace(changed, plan_fingerprint=compute_plan_fingerprint(changed))
+
+
+async def test_v2_ledger_uses_copy_plus_delete_count(database: Database) -> None:
+    await _task(database, "plan-task", kind="sync_plan")
+    await _task(database, "apply-task", kind="sync_apply")
+    plan = _v2_plan()
+    async with database.unit_of_work() as uow:
+        await uow.sync.save(TaskId("plan-task"), plan)
+        await uow.commit()
+    async with database.unit_of_work() as uow:
+        stored = await uow.sync.get(plan.plan_id)
+        assert stored is not None
+        assert stored.ledger_action_count == 2
+        steps = await uow.sync.list_steps(plan.plan_id)
+        assert [step.action_index for step in steps] == [0, 1]
+        with pytest.raises(InvalidTaskDataError):
+            await uow.sync.claim(plan.plan_id, TaskId("apply-task"), 1)
+        assert await uow.sync.claim(plan.plan_id, TaskId("apply-task"), 2) is True
+        await uow.commit()

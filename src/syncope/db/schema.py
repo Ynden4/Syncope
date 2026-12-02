@@ -45,6 +45,8 @@ async def verify_schema(database: Database) -> None:
             "playlists",
             "sync_plans",
             "sync_steps",
+            "deletion_plans",
+            "deletion_steps",
             "playlist_sync_plans",
             "playlist_sync_steps",
             "playlist_sync_audio_guards",

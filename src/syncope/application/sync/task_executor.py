@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from syncope.application.devices.ports import (
@@ -17,6 +17,8 @@ from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.sync import SyncApplyOutcome, SyncPlanOutcome
 from syncope.application.dto.tasks import SyncTaskContext, SyncTaskProgress, TaskError, TaskId
 from syncope.application.errors import InvalidRequestError, SyncPlanNotFoundError
+from syncope.application.sync.codec import compute_plan_fingerprint
+from syncope.application.sync.delete_executor import SyncDeleteExecutor
 from syncope.application.sync.evidence import TransportEvidenceReader
 from syncope.application.sync.executor import SyncExecutor
 from syncope.application.sync.planner import SyncPlanningError
@@ -33,14 +35,20 @@ from syncope.application.sync.scope_fingerprint import _config_fingerprint
 from syncope.application.sync.scope_planner import ScopeSnapshotProvider, plan_scope
 from syncope.application.tasks.ports import TaskUnitOfWorkFactory
 from syncope.config.pairs import DirectoryPairsConfig
-from syncope.domain.devices.models import Device, DeviceId, DeviceKind
+from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, is_excluded_path, path_key
 from syncope.domain.devices.ports import BaseDevice
+from syncope.domain.paths.normalize import location_in_root
 from syncope.domain.snapshots.models import SnapshotResult
 from syncope.domain.sync.models import (
     FileStructureMode,
+    FrozenSyncPlan,
     ResolvedSyncScope,
     SyncAction,
+    SyncDeletePreview,
+    SyncFileDelete,
     SyncTopology,
+    _keys_related,
+    _path_related,
 )
 
 
@@ -90,6 +98,31 @@ class SyncTaskExecutor:
         pair_id: str | None,
         plan_id: str,
     ) -> SyncTaskContext:
+        return await self._prepare(left, right, slot=slot, pair_id=pair_id, plan_id=plan_id, algorithm_version=2)
+
+    async def prepare_with_deletes(
+        self,
+        left: DeviceEntry,
+        right: DeviceEntry,
+        *,
+        slot: str | None,
+        pair_id: str | None,
+        plan_id: str,
+    ) -> SyncTaskContext:
+        if self._topology is SyncTopology.BIDIRECTIONAL:
+            raise InvalidRequestError("DELETE sync requires a master topology")
+        return await self._prepare(left, right, slot=slot, pair_id=pair_id, plan_id=plan_id, algorithm_version=3)
+
+    async def _prepare(
+        self,
+        left: DeviceEntry,
+        right: DeviceEntry,
+        *,
+        slot: str | None,
+        pair_id: str | None,
+        plan_id: str,
+        algorithm_version: int,
+    ) -> SyncTaskContext:
         left_device = _entry_device(left)
         right_device = _entry_device(right)
         if self._topology is SyncTopology.BIDIRECTIONAL:
@@ -123,7 +156,7 @@ class SyncTaskExecutor:
             source_fingerprint=None,
             target_fingerprint=None,
             config_fingerprint=fingerprint,
-            algorithm_version=2,
+            algorithm_version=algorithm_version,
         )
 
     async def plan(
@@ -190,9 +223,11 @@ class SyncTaskExecutor:
                 config_context=self._entry_context(left, right),
                 id_factory=lambda: context.plan_id,
             )
+            if context.algorithm_version == 3:
+                plan = _promote_deletes(plan, left_device, right_device)
             on_progress(
                 SyncTaskProgress(
-                    actions_total=len(plan.actions),
+                    actions_total=plan.ledger_action_count,
                     conflicts=len(plan.conflicts),
                 )
             )
@@ -291,16 +326,25 @@ class SyncTaskExecutor:
                 right_lease = await self._transports.acquire(right_entry)
                 leases.append(right_lease)
                 reader = TransportEvidenceReader()
+                delete_executor = SyncDeleteExecutor()
                 for step in uncertain:
-                    action = plan.actions[step.action_index]
-                    observations[step.action_index] = await self._inspect_action(
-                        reader,
-                        action,
-                        left_device,
-                        left_lease.device,
-                        right_device,
-                        right_lease.device,
-                    )
+                    if step.action_index < len(plan.actions):
+                        action = plan.actions[step.action_index]
+                        observations[step.action_index] = await self._inspect_action(
+                            reader,
+                            action,
+                            left_device,
+                            left_lease.device,
+                            right_device,
+                            right_lease.device,
+                        )
+                    else:
+                        delete = plan.delete_actions[step.action_index - len(plan.actions)]
+                        device = (
+                            left_device if delete.target.location.device_id == left_device.device_id else right_device
+                        )
+                        transport = left_lease.device if device is left_device else right_lease.device
+                        observations[step.action_index] = await delete_executor.observe(delete, device, transport)
         except Exception:
             observations = {step.action_index: SyncRecoveryObservation.UNKNOWN for step in uncertain}
         finally:
@@ -383,6 +427,90 @@ class SyncTaskExecutor:
         )
 
 
+def _promote_deletes(plan: FrozenSyncPlan, left_device: Device, right_device: Device) -> FrozenSyncPlan:
+    """Promote only fresh, proven previews that cannot collide with COPY."""
+    candidates = plan.delete_previews if not plan.blockers else ()
+    copy_physical: set[tuple[str, str]] = set()
+    for action in plan.actions:
+        for location in (action.source, action.target):
+            if location is not None:
+                kind = left_device.kind if location.device_id == left_device.device_id else right_device.kind
+                copy_physical.add((location.device_id.value, path_key(kind, location.raw_path)))
+    promoted: list[SyncFileDelete] = []
+    seen_physical: set[tuple[str, str]] = set()
+    seen_canonical: set[tuple[str, str]] = set()
+    for preview in sorted(
+        candidates,
+        key=lambda item: (item.path.slot, str(item.path.path.value), item.target.location.device_id.value),
+    ):
+        canonical_key = (preview.path.slot, str(preview.path.path.value).casefold())
+        if any(_path_related(conflict.path, preview.path) for conflict in plan.conflicts):
+            continue
+        if any(_path_related(action.path, preview.path) for action in plan.actions):
+            continue
+        leader = left_device if preview.leader_device_id == left_device.device_id else right_device
+        target_device = left_device if preview.target.location.device_id == left_device.device_id else right_device
+        if target_device.device_id == leader.device_id:
+            continue
+        roots = _follower_roots(plan, preview, leader)
+        if not roots:
+            continue
+        target_key = (
+            preview.target.location.device_id.value,
+            path_key(target_device.kind, preview.target.location.raw_path),
+        )
+        if any(device_id == target_key[0] and _keys_related(key, target_key[1]) for device_id, key in copy_physical):
+            continue
+        if not _target_in_roots(preview, target_device, roots):
+            continue
+        if any(slot == canonical_key[0] and _related_text(path, canonical_key[1]) for slot, path in seen_canonical):
+            continue
+        if any(device_id == target_key[0] and _keys_related(key, target_key[1]) for device_id, key in seen_physical):
+            continue
+        seen_canonical.add(canonical_key)
+        seen_physical.add(target_key)
+        promoted.append(
+            SyncFileDelete(
+                path=preview.path,
+                target=preview.target,
+                leader_device_id=preview.leader_device_id,
+                proof=preview.proof,
+            )
+        )
+    promoted.sort(key=lambda item: (item.path.slot, str(item.path.path.value), item.target.location.device_id.value))
+    promoted_plan = replace(
+        plan,
+        delete_actions=tuple(promoted),
+        algorithm_version=3,
+        plan_fingerprint="0" * 64,
+    )
+    return replace(promoted_plan, plan_fingerprint=compute_plan_fingerprint(promoted_plan))
+
+
+def _follower_roots(plan: FrozenSyncPlan, preview: SyncDeletePreview, leader: Device) -> tuple[DeviceRoot, ...]:
+    for slot_scope in plan.scope.slots:
+        if slot_scope.slot != preview.path.slot:
+            continue
+        if leader.device_id == plan.left_device_id:
+            return slot_scope.right_roots
+        if leader.device_id == plan.right_device_id:
+            return slot_scope.left_roots
+    return ()
+
+
+def _target_in_roots(preview: SyncDeletePreview, device: Device, roots: tuple[DeviceRoot, ...]) -> bool:
+    if is_excluded_path(device, preview.target.location.raw_path):
+        return False
+    for root in roots:
+        try:
+            expected = location_in_root(preview.path, device, root)
+        except Exception:
+            continue
+        if path_key(device.kind, expected.raw_path) == path_key(device.kind, preview.target.location.raw_path):
+            return True
+    return False
+
+
 def _entry_device(entry: DeviceEntry) -> Device:
     if not entry.enabled or entry.device is None or entry.config_error is not None:
         raise SyncPlanningError(f"device {entry.device_id.value!r} is not runnable")
@@ -390,3 +518,7 @@ def _entry_device(entry: DeviceEntry) -> Device:
 
 
 __all__ = ["SyncTaskExecutor", "_entry_device"]
+
+
+def _related_text(left: str, right: str) -> bool:
+    return left == right or left.startswith(right.rstrip("/") + "/") or right.startswith(left.rstrip("/") + "/")

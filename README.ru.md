@@ -4,7 +4,7 @@
 
 Локальный асинхронный сервис для каталогизации, интеллектуальной дедупликации и кроссплатформенной синхронизации музыкальной медиатеки между ПК (Windows) и Android-устройством (через ADB), а также управления плейлистами.
 
-> **Статус:** ранняя стадия разработки. Реализованы: доменный слой, архитектурная документация, инструменты, Windows- и Android ADB-транспорты, персистентность и конфигурация, read-only сканирование устройств, приём музыкального каталога, приём плейлистов, matching, discovery пар плейлистов, scoped-синхронизация плейлистов с guarded create и сохранением связей, долговечный журнал задач, а также sealed create-only синхронизация файлов (`sync plan`/`apply`/`inspect`) с inspectable step ledger. Удаление, Telegram UI и плагины загрузок ещё не реализованы.
+> **Статус:** ранняя стадия разработки. Реализованы: доменный слой, архитектурная документация, инструменты, Windows- и Android ADB-транспорты, персистентность и конфигурация, read-only сканирование устройств, приём музыкального каталога, приём плейлистов, matching, discovery пар плейлистов, scoped-синхронизация плейлистов с guarded create и сохранением связей, долговечный журнал задач, sealed-синхронизация файлов (`sync plan`/`apply`/`inspect`) с inspectable step ledger: COPY по умолчанию и opt-in versioned DELETE; явное удаление (OmniDelete, device-only и DB-only). Telegram UI и плагины загрузок ещё не реализованы.
 >
 > **Полнота Android:** сканирование библиотеки намеренно консервативно. Кадр sync `DONE` не доказывает успешный `opendir`/`readdir`, поэтому LIBRARY-снапшоты Android остаются частичными и не могут служить основанием для автоматического destructive reconciliation. Для `preserve_tree` отсутствие проверяется точечным `stat` по всем выбранным roots; для `flat` используется bounded recursive proof с `find -print0`, `stat_v2` и проверкой идентичности каталогов. Любая ошибка, тайм-аут или symlink дают явный issue/conflict, а не absence.
 
@@ -45,6 +45,7 @@ docs/adr/          # архитектурные решения (EN)
 
 - `config/directory_pairs.yaml` — корни библиотеки, сопоставленные между устройствами по id (`targets`, `playlist_targets`, `paths`, `roles`, `excluded`). Файл ведётся вручную. `roles` (`tracks`/`playlists`) применяются к самому глубокому подходящему корню; отсутствующая запись означает обе роли. `targets` обязан указывать на существующий корень с ролью `tracks`, `playlist_targets` — с ролью `playlists`; для playlist-only устройства оба ключа необязательны. Исключения устройства действуют независимо от роли и глубины.
 - `config/playlist_pairs.yaml` — пары плейлистов с необязательным `master`-устройством и одной или несколькими ссылками. Заполняется командой `playlists discover --save` или подтверждённым `playlists sync apply`; новые auto-пары создаются с `master: null`, ручные правки (`source: manual`) сохраняются, а созданные пары получают `matched_by: created` и `confidence: null`. Пара может начинаться с одной ссылки; `playlists.create_missing: true` создаёт отсутствующую копию, а вторая ссылка добавляется compare-and-swap после проверенной публикации.
+- Секция `deletion` в `config.yaml` управляет только OmniDelete: `omni.matched_copies` (`off`, `accepted` или `sha256` по умолчанию), необязательный `omni.matching_min_score`, `playlists.purge` (по умолчанию `true`) и `playlists.unsupported` (`block` или `preserve`). `playlists.auto_purge_on_delete` остаётся deprecated-алиасом `deletion.playlists.purge`. Прямое device-only/DB-only удаление от этой политики не зависит.
 
 Создайте рабочие файлы из примеров:
 
@@ -75,12 +76,24 @@ uv run python -m syncope.main playlists sync apply <32 hex> --json
 uv run python -m syncope.main playlists sync inspect <32 hex> --json
 uv run python -m syncope.main matching run --local-device pc --remote-device phone
 uv run python -m syncope.main sync plan --left-device pc --right-device phone --slot music
+uv run python -m syncope.main sync plan --left-device pc --right-device phone --slot music --include-deletes
 uv run python -m syncope.main sync apply --plan-id <32 hex> --json
+uv run python -m syncope.main sync apply --plan-id <32 hex> --confirm-deletes --json
 uv run python -m syncope.main sync inspect --plan-id <32 hex> --json
+uv run python -m syncope.main sync inspect --plan-id <32 hex> --observe --json
+uv run python -m syncope.main catalog omni-delete <track id> --json
+uv run python -m syncope.main catalog delete-device <track id> --device pc --json
+uv run python -m syncope.main catalog delete-db <track id> --confirm --json
+uv run python -m syncope.main playlists delete-device <playlist id> --json
+uv run python -m syncope.main playlists delete-db <playlist id> --confirm --json
+uv run python -m syncope.main deletion inspect <plan id> --json
+uv run python -m syncope.main deletion inspect <plan id> --observe --json
+uv run python -m syncope.main deletion apply <plan id> --confirm --json
+uv run python -m syncope.main deletion resume <plan id> --confirm --json
 uv run python -m syncope.main tasks list
 ```
 
-`scan DEVICE` снимает read-only снапшот устройства. `catalog scan DEVICE` читает метаданные, хеширует подходящее аудио и сохраняет треки; аудио вне корней с ролью `tracks` отбрасывается до I/O. `playlists scan DEVICE` импортирует `.m3u8` только из корней с ролью `playlists` и сопоставляет записи только с уже существующими треками каталога: сначала выполните `catalog scan`; отсутствующие треки попадают в диагностику и никогда не создаются импортом плейлистов. Вложенный playlist-only корень не считается музыкальным, а запись может ссылаться из playlist-корня в tracks-корень, но не наоборот. Android-записи с `/sdcard`, `/storage/self/primary` или `/mnt/sdcard` перед сопоставлением приводятся к тому варианту storage-пути, который используют настроенные корни. Read-команды не захватывают транспорт и executor lock. Добавьте `--json` для UTF-8 JSON. Коды выхода: `0` успех, `2` неверный ввод или неизвестный id, `3` частичный скан/uncertain apply, `4` сбой транспорта/БД/журнала, `5` executor занят, `130` отменено.
+`scan DEVICE` снимает read-only снапшот устройства. `catalog scan DEVICE` читает метаданные, хеширует подходящее аудио и сохраняет треки; аудио вне корней с ролью `tracks` отбрасывается до I/O. `playlists scan DEVICE` импортирует `.m3u8` только из корней с ролью `playlists` и сопоставляет записи только с уже существующими треками каталога: сначала выполните `catalog scan`; отсутствующие треки попадают в диагностику и никогда не создаются импортом плейлистов. Вложенный playlist-only корень не считается музыкальным, а запись может ссылаться из playlist-корня в tracks-корень, но не наоборот. Android-записи с `/sdcard`, `/storage/self/primary` или `/mnt/sdcard` перед сопоставлением приводятся к тому варианту storage-пути, который используют настроенные корни. Read-команды не захватывают транспорт и executor lock. Добавьте `--json` для UTF-8 JSON. Коды выхода: `0` успех, `2` неверный ввод/неизвестный id/нет подтверждения/неизвестный или уже запущенный план, `3` частичный скан, конфликт, недоказанная проверка, незавершённый или uncertain apply, `4` сбой транспорта/БД/журнала, `5` executor занят, `130` отменено.
 
 ### Синхронизация плейлистов
 
@@ -90,7 +103,13 @@ uv run python -m syncope.main tasks list
 
 `playlists sync apply` принимает только сохранённый `plan_id`. Перед стартом каждого шага ledger он заново читает pair store и fingerprint конфигурации, проверяет применимость, перед dispatch перепроверяет цель, после публикации проверяет байты и только затем сохраняет ссылку пары через compare-and-swap. Backup есть только у replace-шагов; у create `backup = NULL`. Windows использует проверенную родительскую цепочку и `rename_without_replacing`; Android — проверенную публикацию hard-link из той же папки, без `mv -n`, прямого `push` и частично видимой копии. Если безопасного примитива нет — `create_unavailable`. Если dispatch нельзя доказать или YAML-ссылка не сохранилась, apply останавливается со статусом `uncertain` (`create_uncertain` / `playlist_link_unsaved`) и никогда не повторяет публикацию. `playlists sync inspect` читает ledger и текущие байты без устройств (опционально экспортирует сохранённые backup'ы replace), показывает `published`/`absent`/`divergent`/`unknown`, `link_state` (`saved`/`missing`/`not_required`) и наличие backup.
 
-`sync plan` создаёт durable задачу `sync_plan`, наблюдает обе стороны и сохраняет sealed JSON-план в `sync_plans`; `plan_id` выделяется до I/O. `--slot` и `--pair` взаимоисключающие: `--pair` берёт ровно два физических root одного pair, без остальных зеркал слота. `sync apply` принимает только `plan_id` (позиционно или через `--plan-id`), перед первой записью заново проверяет sealed plan, конфигурацию, source facts и отсутствие target, затем выполняет только COPY через ledger `pending -> running -> done|failed|uncertain`; удаления не выполняются, а `delete_previews` печатаются как `would delete ... (not executed)`. `sync inspect` читает `sync_plans`/`sync_steps` без устройств и транспортов. Повторный apply того же плана — ошибка `sync_plan_consumed`.
+`sync plan` создаёт durable задачу `sync_plan`, наблюдает обе стороны и сохраняет sealed JSON-план в `sync_plans`; `plan_id` выделяется до I/O. `--slot` и `--pair` взаимоисключающие: `--pair` берёт ровно два физических root одного pair, без остальных зеркал слота. `--include-deletes` повышает только те sealed preview, для которых scoped-доказательство отсутствия свежее и проверено; исполняемые DELETE индексируются после всех COPY в `sync_steps`. `sync apply` принимает только `plan_id` (позиционно или через `--plan-id`), перед первой записью заново проверяет sealed plan, конфигурацию, source facts и отсутствие target, затем выполняет COPY и DELETE через ledger `pending -> running -> done|failed|uncertain`. Для плана с DELETE обязателен `--confirm-deletes`; без него команда завершается до создания apply-задачи. `sync inspect` читает `sync_plans`/`sync_steps` без устройств и транспортов. Повторный apply того же плана — ошибка `sync_plan_consumed`.
+
+### Явное удаление
+
+Удаление — отдельный hard-delete-контур; оно никогда не выводится из sync-плана. `catalog omni-delete` запечатывает OmniDelete-артефакт для одного трека. `deletion apply` / `resume` требуют `--confirm`, сначала перезаписывают M3U8, затем удаляют аудиофайлы и одной транзакцией удаляют каталожные записи; каждый шаг фиксируется в `deletion_plans` / `deletion_steps`. `deletion inspect` только читает журнал; `--observe` записывает read-only наблюдения по uncertain-целям.
+
+`catalog delete-device` удаляет один точный аудиофайл и ссылки на него в управляемых M3U8 на выбранном устройстве, сохраняя каталожные строки; `playlists delete-device` удаляет один управляемый `.m3u8`, сохраняя строки плейлистов. `catalog delete-db` / `playlists delete-db` удаляют только каталожные строки и никогда файлы. Режим OmniDelete задаёт `deletion.omni.matched_copies`: `off` удаляет только выбранный трек, `accepted` — также принятые каталожные совпадения, `sha256` (по умолчанию) — только принятые совпадения с одинаковым полным SHA-256. Отсутствие полного хеша никогда не запускает новое хеширование ради разрешения удаления. Внешние и неуправляемые локации сохраняются с warning `unmanaged_locations_kept`. `deletion.playlists.purge=false` пропускает перезапись M3U8, но всё равно удаляет позиции из плейлистов; `unsupported=preserve` сохраняет неподдерживаемые строки M3U8 и выдаёт warning `unsupported_lines_preserved`.
 
 ## Подключение Android
 
@@ -108,9 +127,13 @@ uv run python scripts/adb_setup.py status
 Hardware-тесты опциональны и создают только одноразовые подкаталоги внутри указанного root:
 
 ```bash
-SYNCOPE_ANDROID_SERIAL=emulator-5554 SYNCOPE_ANDROID_ROOT=/sdcard/Download \
+SYNCOPE_ANDROID_SERIAL=emulator-5554 \
+SYNCOPE_ANDROID_ROOT=/sdcard/Download \
+SYNCOPE_HARDWARE_MEDIA_DIR=/path/to/local/music \
   uv run pytest tests/integration/adb -m hardware
 ```
+
+`SYNCOPE_HARDWARE_MEDIA_DIR` нужен только real-media hardware-проверкам. Без hardware-переменных opt-in проверки пропускаются.
 
 ## Разработка
 
@@ -122,10 +145,12 @@ uv run mypy             # проверка типов (strict)
 uv run pytest           # тесты
 ```
 
+Один и тот же набор тестов запускается в CI на Windows и Linux. Windows-тесты файловых адаптеров и ADB hardware-тесты автоматически пропускаются на Linux/без opt-in устройства; ни один платформенный тест не должен валить Linux job.
+
 ## Документация
 
 - Карта проекта (EN): [`docs/project-map.md`](docs/project-map.md)
-- Базовая концепция (RU): [`docs/базовая концепция.txt`](docs/%D0%B1%D0%B0%D0%B7%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BA%D0%BE%D0%BD%D1%86%D0%B5%D0%BF%D1%86%D0%B8%D1%8F.txt)
+- Базовая концепция (RU): [`docs/базовая концепция.md`](docs/%D0%B1%D0%B0%D0%B7%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BA%D0%BE%D0%BD%D1%86%D0%B5%D0%BF%D1%86%D0%B8%D1%8F.md)
 - ADR (EN): [`docs/adr/README.md`](docs/adr/README.md)
 
 ## Лицензия

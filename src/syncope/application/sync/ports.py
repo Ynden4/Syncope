@@ -113,6 +113,10 @@ class StoredSyncPlan:
     apply_task_id: TaskId | None
     plan: FrozenSyncPlan
 
+    @property
+    def ledger_action_count(self) -> int:
+        return self.plan.ledger_action_count
+
 
 StoredSyncPlanAlias = StoredSyncPlan
 StoredSyncPlan = StoredSyncPlan
@@ -188,6 +192,21 @@ class SyncTaskExecutorProtocol(Protocol):
     ) -> SyncApplyOutcome: ...
 
 
+@runtime_checkable
+class SyncDeletePreparationProtocol(Protocol):
+    """Optional capability for opt-in schema-v2 DELETE planning."""
+
+    async def prepare_with_deletes(
+        self,
+        left: DeviceEntry,
+        right: DeviceEntry,
+        *,
+        slot: str | None,
+        pair_id: str | None,
+        plan_id: str,
+    ) -> SyncTaskContext: ...
+
+
 class SyncEvidenceError(Exception):
     """A targeted observation could not prove presence or absence."""
 
@@ -195,6 +214,7 @@ class SyncEvidenceError(Exception):
 __all__ = [
     "FlatProofDeviceProtocol",
     "LegacySyncSnapshotProviderProtocol",
+    "SyncDeletePreparationProtocol",
     "SyncEvidenceError",
     "SyncEvidenceReader",
     "SyncPlanRepositoryProtocol",

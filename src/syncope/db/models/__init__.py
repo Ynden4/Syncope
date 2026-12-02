@@ -1,6 +1,7 @@
 """ORM rows of the persistence layer."""
 
 from syncope.db.models.base import Base
+from syncope.db.models.deletion import DeletionPlanRow, DeletionStepRow
 from syncope.db.models.playlist_discovery import PlaylistScanReportRow
 from syncope.db.models.playlist_sync import (
     PlaylistSyncAudioGuardRow,
@@ -15,6 +16,8 @@ from syncope.db.models.tracks import TrackLocationRow, TrackRow
 
 __all__ = [
     "Base",
+    "DeletionPlanRow",
+    "DeletionStepRow",
     "PlaylistEntryRow",
     "PlaylistRow",
     "PlaylistScanReportRow",

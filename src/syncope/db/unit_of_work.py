@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from syncope.db.errors import DatabaseTransactionError, UnitOfWorkStateError
 from syncope.db.repositories.catalog import SqlCatalogRepository
+from syncope.db.repositories.deletion import SqlDeletionRepository
 from syncope.db.repositories.matching import SqlMatchingReadRepository
 from syncope.db.repositories.playlist_discovery import SqlPlaylistDiscoveryRepository
 from syncope.db.repositories.playlist_sync import SqlPlaylistSyncRepository
@@ -40,6 +41,7 @@ class SqlUnitOfWork:
     matching_reads: MatchingReadRepositoryProtocol
     tasks: TaskJournalProtocol
     sync: SyncPlanRepositoryProtocol
+    deletion: SqlDeletionRepository
     playlist_sync: PlaylistSyncRepositoryProtocol
     playlist_discovery: PlaylistDiscoveryRepositoryProtocol
     catalog: CatalogRepositoryProtocol
@@ -75,6 +77,7 @@ class SqlUnitOfWork:
             self.matching_reads = SqlMatchingReadRepository(session)
             self.tasks = SqlTaskJournalRepository(session)
             self.sync = SqlSyncPlanRepository(session)
+            self.deletion = SqlDeletionRepository(session)
             self.playlist_sync = SqlPlaylistSyncRepository(session)
             self.playlist_discovery = SqlPlaylistDiscoveryRepository(session)
             self.catalog = SqlCatalogRepository(session)

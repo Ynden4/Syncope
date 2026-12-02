@@ -25,14 +25,26 @@ from syncope.application.devices.ports import (
 from syncope.application.dto.sync import SyncApplyOutcome
 from syncope.application.dto.tasks import SyncTaskProgress, TaskError, TaskId
 from syncope.application.errors import CatalogConfigurationError, DeviceNotRunnableError
-from syncope.application.sync.ports import StoredSyncPlan, SyncStepRecord, SyncStepState
+from syncope.application.sync.codec import unpromoted_delete_previews
+from syncope.application.sync.delete_executor import (
+    SyncDeleteExecutor,
+    SyncDeleteFailedError,
+    SyncDeleteUncertainError,
+)
+from syncope.application.sync.evidence import HashingBudget
+from syncope.application.sync.ports import (
+    StoredSyncPlan,
+    SyncRecoveryObservation,
+    SyncStepRecord,
+    SyncStepState,
+)
 from syncope.application.tasks.ports import TaskUnitOfWorkFactory
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, device_path, path_key
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.snapshots.models import SnapshotScopeKind, TrackSnapshot
-from syncope.domain.sync.models import FrozenSyncPlan, SyncAction, SyncActionKind
+from syncope.domain.sync.models import FrozenSyncPlan, SyncAction, SyncActionKind, SyncFileDelete
 from syncope.infra.cache.workspace import CatalogWorkspace, cleanup_orphan_runs, ensure_outside_roots
 
 _HASH_CHUNK = 1024 * 1024
@@ -60,12 +72,23 @@ class SyncStep:
     code: str | None = None
 
 
+@dataclass(slots=True)
+class SyncDeleteStep:
+    """Runtime state of one promoted DELETE action."""
+
+    delete: SyncFileDelete
+    state: SyncStepState = SyncStepState.PENDING
+    code: str | None = None
+    observation: SyncRecoveryObservation | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class SyncExecutionResult:
     """Final counts of one apply; steps after the first failure stay pending."""
 
     plan_id: str
     steps: tuple[SyncStep, ...]
+    delete_steps: tuple[SyncDeleteStep, ...] = ()
     completed: int = 0
     failed: int = 0
     uncertain: int = 0
@@ -100,6 +123,7 @@ class SyncExecutor:
         self._uow_factory = uow_factory
         self._temp_root = temp_root
         self._max_cache_bytes = max_cache_bytes
+        self._delete_executor = SyncDeleteExecutor()
 
     async def apply(
         self,
@@ -110,9 +134,28 @@ class SyncExecutor:
         is_stopping: Callable[[], bool] = lambda: False,
     ) -> SyncApplyOutcome:
         """Manager-facing apply; never raises for a normal failed/uncertain step."""
+        if stored.plan.delete_actions:
+            fresh = await self._fresh_stored_plan(stored.plan.plan_id)
+            if (
+                fresh is None
+                or fresh.apply_task_id != task_id
+                or fresh.plan.plan_fingerprint != stored.plan.plan_fingerprint
+            ):
+                precheck = self._precheck_result(
+                    stored.plan,
+                    "sync_delete_unclaimed",
+                    "the persisted DELETE plan claim does not belong to this task",
+                )
+                return SyncApplyOutcome(
+                    delete_previews=precheck.delete_previews,
+                    error=precheck.error,
+                    requires_new_plan=True,
+                )
+            stored = fresh
         result = await self.execute(
             stored.plan,
             task_id=task_id,
+            claimed_apply_task_id=stored.apply_task_id,
             on_progress=on_progress,
             is_stopping=is_stopping,
         )
@@ -131,17 +174,26 @@ class SyncExecutor:
         plan: FrozenSyncPlan,
         *,
         task_id: TaskId,
+        claimed_apply_task_id: TaskId | None = None,
         on_progress: Callable[[SyncTaskProgress], None] | None = None,
         is_stopping: Callable[[], bool] = lambda: False,
     ) -> SyncExecutionResult:
-        """Validate the plan and ledger, then execute COPY actions without retry."""
-        del task_id  # the ledger is addressed by the plan id; kept for audit symmetry
+        """Validate the plan and ledger, then execute COPY and DELETE without retry."""
+        if plan.delete_actions and claimed_apply_task_id != task_id:
+            return self._precheck_result(
+                plan,
+                "sync_delete_unclaimed",
+                "DELETE actions require the claimed apply task that owns this plan",
+            )
         if plan.blockers:
             return self._precheck_result(plan, "sync_plan_blocked", "plan has global blockers")
         steps = [SyncStep(action) for action in plan.actions]
-        previews = tuple(f"{preview.path.slot}/{preview.path.path.value}" for preview in plan.delete_previews)
-        if not plan.actions:
-            self._report(plan, steps, on_progress)
+        delete_steps = [SyncDeleteStep(delete) for delete in plan.delete_actions]
+        previews = tuple(
+            f"{preview.path.slot}/{preview.path.path.value}" for preview in unpromoted_delete_previews(plan)
+        )
+        if not plan.actions and not plan.delete_actions:
+            self._report(plan, steps, delete_steps, on_progress)
             return SyncExecutionResult(
                 plan_id=plan.plan_id,
                 steps=tuple(steps),
@@ -159,8 +211,9 @@ class SyncExecutor:
                 previews=previews,
             )
         workspace: CatalogWorkspace | None = None
+        hashing = HashingBudget()
         try:
-            precheck = await self._validate_plan(plan, steps)
+            precheck = await self._validate_plan(plan, steps, delete_steps)
             if precheck is not None:
                 return self._precheck_result(
                     plan,
@@ -169,6 +222,24 @@ class SyncExecutor:
                     previews=previews,
                     diagnostics=(precheck.message,),
                 )
+            for delete in plan.delete_actions:
+                preflight_error = await self._delete_executor.precheck(
+                    delete,
+                    plan,
+                    devices[delete.leader_device_id],
+                    leases[delete.leader_device_id].device,
+                    devices[delete.target.location.device_id],
+                    leases[delete.target.location.device_id].device,
+                    budget=hashing,
+                )
+                if preflight_error is not None:
+                    return self._precheck_result(
+                        plan,
+                        preflight_error.code,
+                        preflight_error.message,
+                        previews=previews,
+                        diagnostics=(preflight_error.message,),
+                    )
             if steps:
                 if self._temp_root is None:
                     return self._precheck_result(
@@ -192,7 +263,7 @@ class SyncExecutor:
                         f"cannot prepare sync workspace: {type(exc).__name__}",
                         previews=previews,
                     )
-            self._report(plan, steps, on_progress)
+            self._report(plan, steps, delete_steps, on_progress)
             error: TaskError | None = None
             for index, step in enumerate(steps):
                 if is_stopping():
@@ -267,18 +338,122 @@ class SyncExecutor:
                     await self._safe_transition(plan.plan_id, index, SyncStepState.RUNNING, state, code)
                     break
                 finally:
-                    self._report(plan, steps, on_progress)
+                    self._report(plan, steps, delete_steps, on_progress)
+            delete_error: TaskError | None = None
+            if error is None and not is_stopping():
+                for offset, delete_step in enumerate(delete_steps):
+                    if is_stopping():
+                        break
+                    index = len(steps) + offset
+                    delete = delete_step.delete
+                    try:
+                        await self._transition(plan.plan_id, index, SyncStepState.PENDING, SyncStepState.RUNNING)
+                    except Exception as exc:
+                        delete_error = TaskError(
+                            code="sync_step_conflict",
+                            message=f"delete step {index} is no longer pending: {type(exc).__name__}",
+                        )
+                        break
+                    delete_step.state = SyncStepState.RUNNING
+                    recheck = await self._delete_executor.precheck(
+                        delete,
+                        plan,
+                        devices[delete.leader_device_id],
+                        leases[delete.leader_device_id].device,
+                        devices[delete.target.location.device_id],
+                        leases[delete.target.location.device_id].device,
+                        budget=hashing,
+                    )
+                    if recheck is not None:
+                        delete_step.state = SyncStepState.FAILED
+                        delete_step.code = recheck.code
+                        delete_error = recheck
+                        await self._safe_transition(
+                            plan.plan_id,
+                            index,
+                            SyncStepState.RUNNING,
+                            SyncStepState.FAILED,
+                            recheck.code,
+                        )
+                        break
+                    try:
+                        await self._delete_executor.dispatch(
+                            delete,
+                            leases[delete.target.location.device_id].device,
+                        )
+                    except SyncDeleteFailedError as exc:
+                        delete_step.state = SyncStepState.FAILED
+                        delete_step.code = "sync_delete_failed"
+                        delete_error = TaskError("sync_delete_failed", str(exc))
+                        await self._safe_transition(
+                            plan.plan_id,
+                            index,
+                            SyncStepState.RUNNING,
+                            SyncStepState.FAILED,
+                            "sync_delete_failed",
+                        )
+                        break
+                    except SyncDeleteUncertainError as exc:
+                        delete_step.state = SyncStepState.UNCERTAIN
+                        delete_step.code = "sync_delete_uncertain"
+                        delete_error = TaskError("sync_delete_uncertain", str(exc))
+                        await self._safe_transition(
+                            plan.plan_id,
+                            index,
+                            SyncStepState.RUNNING,
+                            SyncStepState.UNCERTAIN,
+                            "sync_delete_uncertain",
+                        )
+                        break
+                    except asyncio.CancelledError:
+                        delete_step.state = SyncStepState.UNCERTAIN
+                        delete_step.code = "sync_cancelled"
+                        await self._safe_transition(
+                            plan.plan_id,
+                            index,
+                            SyncStepState.RUNNING,
+                            SyncStepState.UNCERTAIN,
+                            "sync_cancelled",
+                        )
+                        raise
+                    observation = await self._delete_executor.observe(
+                        delete,
+                        devices[delete.target.location.device_id],
+                        leases[delete.target.location.device_id].device,
+                    )
+                    delete_step.observation = observation
+                    if observation is not SyncRecoveryObservation.ABSENT_NOW:
+                        delete_step.state = SyncStepState.UNCERTAIN
+                        delete_step.code = "sync_delete_uncertain"
+                        delete_error = TaskError(
+                            "sync_delete_uncertain",
+                            "delete postcheck did not prove exact absence",
+                        )
+                        await self._safe_transition(
+                            plan.plan_id,
+                            index,
+                            SyncStepState.RUNNING,
+                            SyncStepState.UNCERTAIN,
+                            "sync_delete_uncertain",
+                        )
+                        break
+                    await self._transition(plan.plan_id, index, SyncStepState.RUNNING, SyncStepState.DONE)
+                    delete_step.state = SyncStepState.DONE
+                    self._report(plan, steps, delete_steps, on_progress)
+                if delete_error is not None and error is None:
+                    error = delete_error
             if not is_stopping():
-                postcheck = await self._postcheck(steps, devices, leases)
+                postcheck = await self._postcheck(steps, delete_steps, devices, leases)
                 if postcheck is not None and error is None:
                     error = postcheck
-            counts = _counts(steps)
+            counts = _counts(steps, delete_steps)
             requires_new_plan = (
                 error is not None or counts["failed"] > 0 or counts["uncertain"] > 0 or counts["pending"] > 0
             )
             return SyncExecutionResult(
                 plan_id=plan.plan_id,
                 steps=tuple(steps),
+                delete_steps=tuple(delete_steps),
                 completed=counts["done"],
                 failed=counts["failed"],
                 uncertain=counts["uncertain"],
@@ -302,6 +477,8 @@ class SyncExecutor:
     ) -> tuple[dict[DeviceId, Device], dict[DeviceId, TransportLeaseProtocol]]:
         device_ids = {action.target.device_id for action in plan.actions}
         device_ids.update(action.source.device_id for action in plan.actions if action.source is not None)
+        device_ids.update(delete.target.location.device_id for delete in plan.delete_actions)
+        device_ids.update(delete.leader_device_id for delete in plan.delete_actions)
         devices: dict[DeviceId, Device] = {}
         leases: dict[DeviceId, TransportLeaseProtocol] = {}
         for device_id in sorted(device_ids, key=lambda item: item.value):
@@ -321,23 +498,31 @@ class SyncExecutor:
         self,
         plan: FrozenSyncPlan,
         steps: list[SyncStep],
+        delete_steps: list[SyncDeleteStep] | None = None,
     ) -> TaskError | None:
         """Validate the sealed plan and step ledger without transport I/O."""
-        if len(plan.actions) != len(steps):
+        if delete_steps is None:
+            delete_steps = [SyncDeleteStep(delete) for delete in plan.delete_actions]
+        if len(plan.actions) != len(steps) or len(plan.delete_actions) != len(delete_steps):
             return TaskError("sync_plan_invalid", "sealed action count changed")
         try:
             stored_steps = await self._list_steps(plan.plan_id)
         except Exception as exc:
             return TaskError("sync_plan_invalid", f"cannot read the step ledger: {type(exc).__name__}")
-        if len(stored_steps) != len(plan.actions) or any(
+        if len(stored_steps) != plan.ledger_action_count or any(
             step.state is not SyncStepState.PENDING for step in stored_steps
         ):
             return TaskError("sync_plan_consumed", "plan steps are not all pending")
+        if any(step.action_index != index for index, step in enumerate(stored_steps)):
+            return TaskError("sync_plan_invalid", "step ledger indices are not contiguous")
         for action in plan.actions:
             if action.kind is not SyncActionKind.COPY or action.source is None:
                 return TaskError("sync_plan_invalid", "only COPY actions are executable")
             if action.expected_size is None or action.expected_size > self._max_cache_bytes:
                 return TaskError("sync_staging_budget", "action exceeds the staging budget")
+        for delete in plan.delete_actions:
+            if delete.target.size > self._max_cache_bytes:
+                return TaskError("sync_staging_budget", "delete target exceeds the hashing budget")
         return None
 
     async def _precheck_action(
@@ -449,6 +634,7 @@ class SyncExecutor:
     async def _postcheck(
         self,
         steps: list[SyncStep],
+        delete_steps: list[SyncDeleteStep],
         devices: dict[DeviceId, Device],
         leases: dict[DeviceId, TransportLeaseProtocol],
     ) -> TaskError | None:
@@ -473,6 +659,20 @@ class SyncExecutor:
                 target_entry.modified_at, expected_modified, devices[action.target.device_id]
             ):
                 return TaskError("sync_postcheck_failed", f"postcheck facts changed: {action.path.path.value}")
+        for delete_step in delete_steps:
+            if delete_step.state is not SyncStepState.DONE:
+                continue
+            delete = delete_step.delete
+            observation = await self._delete_executor.observe(
+                delete,
+                devices[delete.target.location.device_id],
+                leases[delete.target.location.device_id].device,
+            )
+            delete_step.observation = observation
+            if observation is not SyncRecoveryObservation.ABSENT_NOW:
+                return TaskError(
+                    "sync_postcheck_failed", f"postcheck delete target is still present: {delete.path.path.value}"
+                )
         return None
 
     async def _transition(
@@ -498,6 +698,10 @@ class SyncExecutor:
         with contextlib.suppress(Exception):
             await self._transition(plan_id, index, expected, updated, code)
 
+    async def _fresh_stored_plan(self, plan_id: str) -> StoredSyncPlan | None:
+        async with self._uow_factory() as uow:
+            return await uow.sync.get(plan_id)
+
     async def _list_steps(self, plan_id: str) -> tuple[SyncStepRecord, ...]:
         async with self._uow_factory() as uow:
             return await uow.sync.list_steps(plan_id)
@@ -511,10 +715,12 @@ class SyncExecutor:
         previews: tuple[str, ...] = (),
         diagnostics: tuple[str, ...] = (),
     ) -> SyncExecutionResult:
+        delete_steps = tuple(SyncDeleteStep(delete) for delete in plan.delete_actions)
         return SyncExecutionResult(
             plan_id=plan.plan_id,
             steps=tuple(SyncStep(action) for action in plan.actions),
-            pending=len(plan.actions),
+            delete_steps=delete_steps,
+            pending=plan.ledger_action_count,
             requires_new_plan=True,
             blocked=bool(plan.blockers),
             delete_previews=previews,
@@ -526,18 +732,23 @@ class SyncExecutor:
         self,
         plan: FrozenSyncPlan,
         steps: list[SyncStep],
+        delete_steps: list[SyncDeleteStep],
         on_progress: Callable[[SyncTaskProgress], None] | None,
     ) -> None:
         if on_progress is None:
             return
-        counts = _counts(steps)
+        counts = _counts(steps, delete_steps)
         on_progress(
             SyncTaskProgress(
-                actions_total=len(plan.actions),
+                actions_total=plan.ledger_action_count,
                 completed=counts["done"],
                 failed=counts["failed"],
                 uncertain=counts["uncertain"],
                 conflicts=len(plan.conflicts),
+                deletes_total=len(delete_steps),
+                deletes_completed=sum(step.state is SyncStepState.DONE for step in delete_steps),
+                deletes_failed=sum(step.state is SyncStepState.FAILED for step in delete_steps),
+                deletes_uncertain=sum(step.state is SyncStepState.UNCERTAIN for step in delete_steps),
             )
         )
 
@@ -548,12 +759,18 @@ def _timestamp_matches(actual: datetime, expected: datetime, device: Device) -> 
     return int(actual.timestamp()) == int(expected.timestamp())
 
 
-def _counts(steps: list[SyncStep]) -> dict[str, int]:
+def _counts(
+    steps: list[SyncStep],
+    delete_steps: list[SyncDeleteStep] | None = None,
+) -> dict[str, int]:
+    all_states = [step.state for step in steps]
+    if delete_steps:
+        all_states.extend(step.state for step in delete_steps)
     return {
-        "done": sum(step.state is SyncStepState.DONE for step in steps),
-        "failed": sum(step.state is SyncStepState.FAILED for step in steps),
-        "uncertain": sum(step.state is SyncStepState.UNCERTAIN for step in steps),
-        "pending": sum(step.state is SyncStepState.PENDING for step in steps),
+        "done": sum(state is SyncStepState.DONE for state in all_states),
+        "failed": sum(state is SyncStepState.FAILED for state in all_states),
+        "uncertain": sum(state is SyncStepState.UNCERTAIN for state in all_states),
+        "pending": sum(state is SyncStepState.PENDING for state in all_states),
     }
 
 
@@ -613,6 +830,7 @@ async def _hash_source(transport: BaseDevice, location: DeviceLocation, size: in
 
 
 __all__ = [
+    "SyncDeleteStep",
     "SyncExecutionError",
     "SyncExecutionResult",
     "SyncExecutor",

@@ -29,13 +29,16 @@ from syncope.domain.sync.models import (
     SyncConflict,
     SyncCounts,
     SyncDeletePreview,
+    SyncFileDelete,
     SyncSideIssue,
     SyncSlotScope,
     SyncTopology,
 )
 
 SCHEMA_VERSION = 1
+SCHEMA_VERSION_V2 = 2
 ALGORITHM_VERSION = 2
+ALGORITHM_VERSION_V2 = 3
 MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
@@ -56,7 +59,7 @@ _REASONS = frozenset(
     }
 )
 _RESOLUTIONS = frozenset({"unresolved", "preferred_blocked"})
-_TOP_KEYS = frozenset(
+_TOP_KEYS_V1 = frozenset(
     {
         "schema_version",
         "algorithm_version",
@@ -81,6 +84,7 @@ _TOP_KEYS = frozenset(
         "delete_previews",
     }
 )
+_TOP_KEYS_V2 = _TOP_KEYS_V1 | {"delete_actions"}
 _MAX_TEXT = 4096
 
 
@@ -331,6 +335,15 @@ def _preview_payload(preview: SyncDeletePreview) -> dict[str, Any]:
     }
 
 
+def _delete_payload(delete: SyncFileDelete) -> dict[str, Any]:
+    return {
+        "path": _path_payload(delete.path),
+        "target": _evidence_payload(delete.target),
+        "leader_device_id": delete.leader_device_id.value,
+        "proof": delete.proof,
+    }
+
+
 def _issue_payload(issue: SyncSideIssue) -> dict[str, Any]:
     return {"device_id": issue.device_id.value, "code": issue.code, "path": issue.path}
 
@@ -373,10 +386,19 @@ def _preview_key(preview: SyncDeletePreview) -> tuple[Any, ...]:
     )
 
 
+def _delete_key(delete: SyncFileDelete) -> tuple[Any, ...]:
+    return (
+        delete.path.slot,
+        str(delete.path.path.value),
+        delete.target.location.device_id.value,
+        _norm_raw(delete.target.location.raw_path),
+    )
+
+
 def canonical_payload(plan: FrozenSyncPlan) -> dict[str, Any]:
     """Wire payload without `plan_id`, `created_at` and `plan_fingerprint`."""
-    return {
-        "schema_version": SCHEMA_VERSION,
+    payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION_V2 if plan.algorithm_version == ALGORITHM_VERSION_V2 else SCHEMA_VERSION,
         "algorithm_version": plan.algorithm_version,
         "left_device_id": plan.left_device_id.value,
         "right_device_id": plan.right_device_id.value,
@@ -404,6 +426,9 @@ def canonical_payload(plan: FrozenSyncPlan) -> dict[str, Any]:
         "conflicts": [_conflict_payload(conflict) for conflict in sorted(plan.conflicts, key=_conflict_key)],
         "delete_previews": [_preview_payload(preview) for preview in sorted(plan.delete_previews, key=_preview_key)],
     }
+    if plan.algorithm_version == ALGORITHM_VERSION_V2:
+        payload["delete_actions"] = [_delete_payload(delete) for delete in sorted(plan.delete_actions, key=_delete_key)]
+    return payload
 
 
 def _fingerprint_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -471,6 +496,18 @@ def _fingerprint_payload(payload: dict[str, Any]) -> dict[str, Any]:
         key=lambda item: (item["device_id"], item["code"], item["path"] or ""),
     )
     normalized["blockers"] = sorted(normalized["blockers"], key=lambda item: (item["code"], item["slot"] or ""))
+    if "delete_actions" in normalized:
+        for delete in normalized["delete_actions"]:
+            delete["target"]["location"]["path"] = _norm_raw(delete["target"]["location"]["path"])
+        normalized["delete_actions"] = sorted(
+            normalized["delete_actions"],
+            key=lambda item: (
+                item["path"]["slot"],
+                item["path"]["relative_path"],
+                item["target"]["location"]["device_id"],
+                item["target"]["location"]["path"],
+            ),
+        )
     return normalized
 
 
@@ -507,11 +544,17 @@ def encode_plan(plan: FrozenSyncPlan) -> str:
 def decode_plan(data: bytes | str) -> FrozenSyncPlan:
     """Decode and verify a canonical plan payload; no physical I/O."""
     raw = _parse(data)
-    payload = _obj(raw, "plan", _TOP_KEYS)
-    if _int(payload["schema_version"], "schema_version") != SCHEMA_VERSION:
-        _fail(f"unsupported plan schema version: {payload['schema_version']!r}")
-    if _int(payload["algorithm_version"], "algorithm_version") != ALGORITHM_VERSION:
-        _fail(f"unsupported plan algorithm version: {payload['algorithm_version']!r}")
+    if type(raw) is not dict:
+        _fail("plan must be an object")
+    schema_version = _int(raw.get("schema_version"), "schema_version")
+    algorithm_version = _int(raw.get("algorithm_version"), "algorithm_version")
+    if (schema_version, algorithm_version) == (SCHEMA_VERSION, ALGORITHM_VERSION):
+        top_keys = _TOP_KEYS_V1
+    elif (schema_version, algorithm_version) == (SCHEMA_VERSION_V2, ALGORITHM_VERSION_V2):
+        top_keys = _TOP_KEYS_V2
+    else:
+        _fail(f"unsupported plan schema/algorithm pair: {schema_version}/{algorithm_version}")
+    payload = _obj(raw, "plan", top_keys)
     plan_id = _plan_id(payload["plan_id"])
     created_at = _timestamp(payload["created_at"], "created_at")
     try:
@@ -553,6 +596,14 @@ def decode_plan(data: bytes | str) -> FrozenSyncPlan:
         _decode_preview(item, f"delete_previews[{index}]")
         for index, item in enumerate(_list(payload["delete_previews"], "delete_previews"))
     )
+    deletes = (
+        tuple(
+            _decode_delete(item, f"delete_actions[{index}]")
+            for index, item in enumerate(_list(payload["delete_actions"], "delete_actions"))
+        )
+        if "delete_actions" in payload
+        else ()
+    )
     fingerprint = _digest(payload["plan_fingerprint"], "plan_fingerprint")
     try:
         plan = FrozenSyncPlan(
@@ -575,7 +626,8 @@ def decode_plan(data: bytes | str) -> FrozenSyncPlan:
             blockers=blockers,
             counts=counts,
             delete_previews=previews,
-            algorithm_version=ALGORITHM_VERSION,
+            delete_actions=deletes,
+            algorithm_version=algorithm_version,
         )
     except Exception as exc:
         raise SyncArtifactError(f"plan is inconsistent: {exc}") from exc
@@ -753,14 +805,58 @@ def _decode_preview(value: Any, name: str) -> SyncDeletePreview:
     )
 
 
+def _decode_delete(value: Any, name: str) -> SyncFileDelete:
+    payload = _obj(value, name, frozenset({"path", "target", "leader_device_id", "proof"}))
+    proof = payload["proof"]
+    if proof not in ("exact_locations", "recursive_names"):
+        _fail(f"{name}.proof is invalid")
+    return SyncFileDelete(
+        path=_canonical_path(payload["path"], f"{name}.path"),
+        target=_evidence(payload["target"], f"{name}.target"),
+        leader_device_id=_device_id(payload["leader_device_id"], f"{name}.leader_device_id"),
+        proof=proof,
+    )
+
+
+def _kind_for_raw(raw: str) -> DeviceKind:
+    return DeviceKind.WINDOWS if PureWindowsPath(raw).is_absolute() or "\\\\" in raw else DeviceKind.ANDROID
+
+
+def unpromoted_delete_previews(plan: FrozenSyncPlan) -> tuple[Any, ...]:
+    """Previews that were not promoted into executable DELETE actions."""
+    promoted = {
+        (
+            delete.path.slot,
+            str(delete.path.path.value),
+            delete.target.location.device_id.value,
+            path_key(_kind_for_raw(delete.target.location.raw_path), delete.target.location.raw_path),
+        )
+        for delete in plan.delete_actions
+    }
+    return tuple(
+        preview
+        for preview in plan.delete_previews
+        if (
+            preview.path.slot,
+            str(preview.path.path.value),
+            preview.target.location.device_id.value,
+            path_key(_kind_for_raw(preview.target.location.raw_path), preview.target.location.raw_path),
+        )
+        not in promoted
+    )
+
+
 __all__ = [
     "ALGORITHM_VERSION",
+    "ALGORITHM_VERSION_V2",
     "MAX_ARTIFACT_BYTES",
     "SCHEMA_VERSION",
+    "SCHEMA_VERSION_V2",
     "InvalidSyncPlanError",
     "SyncArtifactError",
     "canonical_payload",
     "compute_plan_fingerprint",
     "decode_plan",
     "encode_plan",
+    "unpromoted_delete_previews",
 ]

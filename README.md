@@ -4,7 +4,7 @@
 
 Local async service for cataloging, intelligent deduplication and cross-platform synchronization of a music library between a Windows PC and an Android device (via ADB), with playlist management.
 
-> **Status:** early development. Implemented: the domain layer, architecture documentation, tooling, the Windows filesystem and Android ADB transports, persistence and configuration, read-only device scans, music catalog ingestion, playlist ingestion, matching, playlist pair discovery, scoped playlist sync with guarded creation and link persistence, the durable task journal, and sealed create-only synchronization planning/apply with an inspectable step ledger. Deletion, the Telegram UI and download plugins are not implemented yet.
+> **Status:** early development. Implemented: the domain layer, architecture documentation, tooling, the Windows filesystem and Android ADB transports, persistence and configuration, read-only device scans, music catalog ingestion, playlist ingestion, matching, playlist pair discovery, scoped playlist sync with guarded creation and link persistence, the durable task journal, sealed synchronization planning/apply (COPY by default, opt-in DELETE) with an inspectable step ledger, explicit deletion (OmniDelete, device-only and DB-only removal), and opt-in versioned sync DELETE actions. The Telegram UI and download plugins are not implemented yet.
 >
 > **Android completeness:** library scans are deliberately conservative. A sync `DONE` frame does not prove a successful `opendir`/`readdir`, so Android LIBRARY snapshots stay partial and cannot justify automatic destructive reconciliation. For `preserve_tree`, absence is checked by a targeted `stat` of every selected root; for `flat`, a bounded recursive proof with `find -print0`, `stat_v2` and directory identity is used. Any error, timeout or symlink yields an explicit issue/conflict instead of absence.
 
@@ -45,6 +45,7 @@ docs/adr/          # architectural decision records (EN)
 
 - `config/directory_pairs.yaml` — library roots mapped between devices by device id (`targets`, `playlist_targets`, `paths`, `roles`, `excluded`). This file is maintained manually. `roles` (`tracks`/`playlists`) apply to the deepest matching root; omitted roles mean both. `targets` must name an existing tracks-role root, `playlist_targets` a playlists-role root; both are optional for a playlist-only device. Device `excluded` folders apply regardless of role.
 - `config/playlist_pairs.yaml` — playlist pairs with an optional `master` device and one or more refs. It is populated by `playlists discover --save` or by a confirmed `playlists sync apply`; new auto pairs start with `master: null`, manual edits (`source: manual`) are preserved, and created pairs use `matched_by: created` with `confidence: null`. A pair may start with only one ref; `playlists.create_missing: true` creates the missing copy and compare-and-swap adds the second ref after a verified publish.
+- `deletion` in `config.yaml` controls OmniDelete only: `omni.matched_copies` (`off`, `accepted`, or the default `sha256`), an optional `omni.matching_min_score`, `playlists.purge` (default `true`), and `playlists.unsupported` (`block` or `preserve`). `playlists.auto_purge_on_delete` remains a deprecated alias for `deletion.playlists.purge`. Direct device/DB deletion does not depend on this policy.
 
 Bootstrap the working files from the shipped examples:
 
@@ -75,14 +76,26 @@ uv run python -m syncope.main playlists sync apply <32 hex> --json
 uv run python -m syncope.main playlists sync inspect <32 hex> --json
 uv run python -m syncope.main matching run --local-device pc --remote-device phone
 uv run python -m syncope.main sync plan --left-device pc --right-device phone --slot music
+uv run python -m syncope.main sync plan --left-device pc --right-device phone --slot music --include-deletes
 uv run python -m syncope.main sync apply --plan-id <32 hex> --json
+uv run python -m syncope.main sync apply --plan-id <32 hex> --confirm-deletes --json
 uv run python -m syncope.main sync inspect --plan-id <32 hex> --json
+uv run python -m syncope.main sync inspect --plan-id <32 hex> --observe --json
+uv run python -m syncope.main catalog omni-delete <track id> --json
+uv run python -m syncope.main catalog delete-device <track id> --device pc --json
+uv run python -m syncope.main catalog delete-db <track id> --confirm --json
+uv run python -m syncope.main playlists delete-device <playlist id> --json
+uv run python -m syncope.main playlists delete-db <playlist id> --confirm --json
+uv run python -m syncope.main deletion inspect <plan id> --json
+uv run python -m syncope.main deletion inspect <plan id> --observe --json
+uv run python -m syncope.main deletion apply <plan id> --confirm --json
+uv run python -m syncope.main deletion resume <plan id> --confirm --json
 uv run python -m syncope.main tasks list
 ```
 
-Synchronization is fail-stop and create-only: `sync plan` stores a sealed plan, `sync apply` accepts only its `plan_id`, never a plan file, and performs COPY actions through the durable `sync_steps` ledger. Deletion candidates are reported as `delete_previews` and are never executed in this slice. `sync inspect` reads the stored plan and step ledger without devices or transports.
+Synchronization is fail-stop. By default `sync plan` stores a sealed schema-v1 plan and `sync apply` performs COPY actions through the durable `sync_steps` ledger; delete previews are report-only and never executed. With `--include-deletes`, the plan is sealed as schema-v2/algorithm-3 and only fresh, proven DELETE previews become executable actions; `sync apply` then requires `--confirm-deletes`. `sync inspect` reads the stored plan and step ledger without devices or transports, and `--observe` records read-only observations of uncertain steps.
 
-`scan DEVICE` takes the read-only device snapshot. `catalog scan DEVICE` parses metadata, hashes eligible audio and stores tracks; audio outside `tracks`-role roots is skipped before I/O. `playlists scan DEVICE` imports `.m3u8` files only from `playlists`-role roots and resolves entries only against tracks already in the catalog: run `catalog scan` first; missing tracks are reported as diagnostics and are never created by playlist import. A nested playlist-only root is never treated as a music root, and an entry may point from a playlist root into a tracks root but not the reverse. Android playlist entries written with `/sdcard`, `/storage/self/primary` or `/mnt/sdcard` are normalized to the storage path used by the configured roots before matching. Read commands do not acquire a transport or the executor lock. Add `--json` for UTF-8 JSON output. Exit codes: `0` success, `2` invalid input or unknown id, `3` partial scan/uncertain apply, `4` transport/database/journal failure, `5` executor busy, `130` cancelled.
+`scan DEVICE` takes the read-only device snapshot. `catalog scan DEVICE` parses metadata, hashes eligible audio and stores tracks; audio outside `tracks`-role roots is skipped before I/O. `playlists scan DEVICE` imports `.m3u8` files only from `playlists`-role roots and resolves entries only against tracks already in the catalog: run `catalog scan` first; missing tracks are reported as diagnostics and are never created by playlist import. A nested playlist-only root is never treated as a music root, and an entry may point from a playlist root into a tracks root but not the reverse. Android playlist entries written with `/sdcard`, `/storage/self/primary` or `/mnt/sdcard` are normalized to the storage path used by the configured roots before matching. Read commands do not acquire a transport or the executor lock. Add `--json` for UTF-8 JSON output. Exit codes: `0` success, `2` invalid input/unknown id/missing confirmation/unknown or already-started plan, `3` partial scan, conflict, unproven proof, incomplete or uncertain apply, `4` transport/database/journal failure, `5` executor busy, `130` cancelled.
 
 ### Playlist sync
 
@@ -92,7 +105,13 @@ Synchronization is fail-stop and create-only: `sync plan` stores a sealed plan, 
 
 `playlists sync apply` accepts only a stored `plan_id`. It re-reads the pair store and config fingerprint, preflights applicability before starting each ledger step, rechecks the target before dispatch, verifies the published bytes and only then persists the pair link with compare-and-swap. Only replacement steps carry a backup; create steps have `backup = NULL`. Windows uses a guarded parent chain plus `rename_without_replacing`; Android uses a verified same-directory hard-link publication, never `mv -n`, a direct `push` or a partially visible copy. A missing safe primitive yields `create_unavailable`. If dispatch cannot be proven or the YAML link cannot be saved, the apply stops with `uncertain` (`create_uncertain` / `playlist_link_unsaved`) and never retries the publish. `playlists sync inspect` reads the ledger and current bytes without devices (optionally exporting stored replace backups), reports `published`/`absent`/`divergent`/`unknown`, `link_state` (`saved`/`missing`/`not_required`) and backup availability.
 
-`sync plan` creates a durable `sync_plan` task, observes both sides and stores a sealed JSON plan in `sync_plans`; `plan_id` is allocated before I/O. `--slot` and `--pair` are mutually exclusive: `--pair` takes exactly the two physical roots of one directory pair, without the other mirrors of the slot. `sync apply` accepts only `plan_id` (positionally or via `--plan-id`), revalidates the sealed plan, configuration, source facts and target absence before the first write, then performs COPY actions through the `pending -> running -> done|failed|uncertain` ledger; deletion is never executed and `delete_previews` are printed as `would delete ... (not executed)`. `sync inspect` reads `sync_plans`/`sync_steps` without devices or transports. Re-applying a consumed plan is `sync_plan_consumed`.
+`sync plan` creates a durable `sync_plan` task, observes both sides and stores a sealed JSON plan in `sync_plans`; `plan_id` is allocated before I/O. `--slot` and `--pair` are mutually exclusive: `--pair` takes exactly the two physical roots of one directory pair, without the other mirrors of the slot. `--include-deletes` promotes only sealed previews whose scoped absence proof is fresh and verified; promoted actions are indexed after all COPY actions in `sync_steps`. `sync apply` accepts only `plan_id` (positionally or via `--plan-id`), revalidates the sealed plan, configuration, source facts and target absence before the first write, then executes COPY and DELETE actions through the `pending -> running -> done|failed|uncertain` ledger. A DELETE plan also requires `--confirm-deletes`; without it the command fails before creating an apply task. `sync inspect` reads `sync_plans`/`sync_steps` without devices or transports. Re-applying a consumed plan is `sync_plan_consumed`.
+
+### Explicit deletion
+
+Deletion is a separate hard-delete path; it is never inferred from a sync plan. `catalog omni-delete` seals an OmniDelete artifact for one track. `deletion apply` / `resume` require `--confirm`, execute M3U8 rewrites first, then audio unlinks, then one catalog transaction, and record every step in `deletion_plans` / `deletion_steps`. `deletion inspect` is read-only; `--observe` records read-only observations of uncertain targets.
+
+`catalog delete-device` removes one exact audio file and its managed M3U8 references on one device while keeping catalog rows; `playlists delete-device` removes one managed `.m3u8` file while keeping playlist rows. `catalog delete-db` / `playlists delete-db` remove catalog rows only, never files. OmniDelete is controlled by `deletion.omni.matched_copies`: `off` deletes the selected track only, `accepted` also deletes accepted catalog matches, and `sha256` (default) deletes only accepted matches with the same complete SHA-256. Missing full hashes never trigger a new hash just to authorize deletion. External or unmanaged locations are kept with the `unmanaged_locations_kept` warning. `deletion.playlists.purge=false` skips M3U8 rewrites but still removes playlist positions; `unsupported=preserve` keeps unsupported M3U8 lines and emits `unsupported_lines_preserved`.
 
 ## Android setup
 
@@ -110,9 +129,13 @@ uv run python scripts/adb_setup.py status
 Hardware checks are opt-in and create only disposable subdirectories below the supplied root:
 
 ```bash
-SYNCOPE_ANDROID_SERIAL=emulator-5554 SYNCOPE_ANDROID_ROOT=/sdcard/Download \
+SYNCOPE_ANDROID_SERIAL=emulator-5554 \
+SYNCOPE_ANDROID_ROOT=/sdcard/Download \
+SYNCOPE_HARDWARE_MEDIA_DIR=/path/to/local/music \
   uv run pytest tests/integration/adb -m hardware
 ```
+
+`SYNCOPE_HARDWARE_MEDIA_DIR` is required only by the real-media hardware checks. Without the hardware environment variables the opt-in checks are skipped.
 
 ## Development
 
@@ -124,10 +147,12 @@ uv run mypy             # type-check (strict)
 uv run pytest           # tests
 ```
 
+The same suite runs in CI on Windows and Linux. Windows filesystem-adapter tests and ADB hardware tests are skipped automatically on Linux/without an opted-in device; no platform-specific test is expected to fail the Linux job.
+
 ## Documentation
 
 - Project map (EN): [`docs/project-map.md`](docs/project-map.md)
-- Base concept (RU): [`docs/базовая концепция.txt`](docs/%D0%B1%D0%B0%D0%B7%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BA%D0%BE%D0%BD%D1%86%D0%B5%D0%BF%D1%86%D0%B8%D1%8F.txt)
+- Base concept (RU): [`docs/базовая концепция.md`](docs/%D0%B1%D0%B0%D0%B7%D0%BE%D0%B2%D0%B0%D1%8F%20%D0%BA%D0%BE%D0%BD%D1%86%D0%B5%D0%BF%D1%86%D0%B8%D1%8F.md)
 - ADRs (EN): [`docs/adr/README.md`](docs/adr/README.md)
 
 ## License
