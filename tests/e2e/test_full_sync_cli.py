@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -15,18 +16,18 @@ def _write_two_local_devices(directory: Path) -> Path:
     phone_root = directory / "phone"
     pc_root.mkdir(exist_ok=True)
     phone_root.mkdir(exist_ok=True)
+    kind = "windows" if os.name == "nt" else "android"
+    pc = {"id": "pc", "kind": kind, "name": "PC"}
+    phone = {"id": "phone", "kind": kind, "name": "Phone"}
+    if kind == "android":
+        pc["serial"] = "test-pc"
+        phone["serial"] = "test-phone"
     config = {
         "schema_version": 1,
         "database": {"url": "sqlite+aiosqlite:///journal.sqlite3"},
         "logging": {"file": None, "console": False},
         "files": {"directory_pairs": "directory_pairs.yaml", "playlist_pairs": "playlist_pairs.yaml"},
-        "devices": {
-            "master": "pc",
-            "items": [
-                {"id": "pc", "kind": "windows", "name": "PC"},
-                {"id": "phone", "kind": "windows", "name": "Phone"},
-            ],
-        },
+        "devices": {"master": "pc", "items": [pc, phone]},
     }
     (directory / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
     pairs = {
