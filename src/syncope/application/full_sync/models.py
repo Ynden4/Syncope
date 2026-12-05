@@ -205,6 +205,7 @@ class FullSyncDeletionPlan:
     preserved_tracks: tuple[PreservedTrack, ...]
     warnings: tuple[FullSyncWarning, ...]
     config_fingerprint: str
+    merged_track_ids: tuple[TrackId, ...] = ()
     schema_version: int = DELETION_PLAN_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -213,6 +214,7 @@ class FullSyncDeletionPlan:
         object.__setattr__(self, "catalog_delete_track_ids", tuple(self.catalog_delete_track_ids))
         object.__setattr__(self, "preserved_tracks", tuple(self.preserved_tracks))
         object.__setattr__(self, "warnings", tuple(self.warnings))
+        object.__setattr__(self, "merged_track_ids", tuple(self.merged_track_ids))
         if self.schema_version != DELETION_PLAN_SCHEMA_VERSION:
             raise ValueError("full-sync deletion plans require schema version 1")
         if not isinstance(self.topology, SyncTopology):
@@ -241,8 +243,15 @@ class FullSyncDeletionPlan:
             raise ValueError("preserved tracks must be unique")
         if set(delete_ids) & set(preserved_ids):
             raise ValueError("a track cannot be deleted and preserved in one full-sync plan")
+        merged_ids = [track_id.value for track_id in self.merged_track_ids]
+        if len(merged_ids) != len(set(merged_ids)):
+            raise ValueError("full-sync merged tracks must be unique")
+        if set(merged_ids) & (set(delete_ids) | set(preserved_ids)):
+            raise ValueError("a merged track cannot also be deleted or preserved")
         if any(type(item) is not TrackId for item in self.catalog_delete_track_ids):
             raise ValueError("catalog deletes must be TrackId values")
+        if any(type(item) is not TrackId for item in self.merged_track_ids):
+            raise ValueError("merged tracks must be TrackId values")
         for unlink in self.unlinks:
             if type(unlink) is not FullSyncUnlink:
                 raise ValueError("unlinks must be FullSyncUnlink values")
@@ -369,6 +378,7 @@ class DeletionCandidatePlan:
     catalog_delete_track_ids: tuple[TrackId, ...] = ()
     preserved_tracks: tuple[PreservedTrack, ...] = ()
     warnings: tuple[FullSyncWarning, ...] = ()
+    merged_track_ids: tuple[TrackId, ...] = ()
     playlist_purge_track_ids: tuple[TrackId, ...] = ()
     purge_path_keys: frozenset[str] = frozenset()
     suppressed_path_keys: frozenset[tuple[str, str]] = frozenset()
@@ -378,6 +388,7 @@ class DeletionCandidatePlan:
         object.__setattr__(self, "catalog_delete_track_ids", tuple(self.catalog_delete_track_ids))
         object.__setattr__(self, "preserved_tracks", tuple(self.preserved_tracks))
         object.__setattr__(self, "warnings", tuple(self.warnings))
+        object.__setattr__(self, "merged_track_ids", tuple(self.merged_track_ids))
         object.__setattr__(self, "playlist_purge_track_ids", tuple(self.playlist_purge_track_ids))
         object.__setattr__(self, "purge_path_keys", frozenset(self.purge_path_keys))
         object.__setattr__(self, "suppressed_path_keys", frozenset(self.suppressed_path_keys))

@@ -53,8 +53,10 @@ the live world, must abort before the next phase instead of being guessed.
    partial by protocol (ADR-0028), so full sync accepts a blocker-free,
    conflict-free catalog plan even when `observations_complete` is false; COPY
    sources still use exact file facts and destructive previews still require the
-   exact target/absence proofs, and partial enumeration is never promoted to
-   absence.
+   exact target/absence proofs, and    partial enumeration is never promoted to
+   absence. A playlist may already name a future COPY target that does not exist
+   yet; reads accept that line only when it matches a sealed projected COPY
+   target, without a catalog owner or live file.
 4. **One durable task.** On confirmation exactly one `full_sync` task is
    created. In one transaction the run stores/claims both subplans, inserts the
    run row and mirrors every catalog COPY, playlist write, audio unlink,
@@ -75,7 +77,13 @@ the live world, must abort before the next phase instead of being guessed.
    idempotent, a different owner rejects the transaction. Full sync never
    imports `playlist_entries` from written playlist files. Catalog rows for
    proven last-copy deletions are removed in the same transaction, which also
-   compacts existing playlist positions.
+   compacts existing playlist positions. Catalog scans are additive, so a
+   target path can still be owned by a stale track whose only known location is
+   that absent target; full sync reconciles such a single-location owner by
+   reassigning its playlist references to the copied source `TrackId`, deleting
+   the stale row and ingesting the target before commit. A stale owner with any
+   other known location, or with an unprovable target, remains a blocking
+   conflict.
 7. **Deletion scope.** A master plan unlinks exact pair-scoped preview files and
    deletes a row only when no known location remains. `full_sync.scope_policy`
    is `device` (default) or `catalog_scope`; `device` preserves rows with a copy
@@ -107,7 +115,7 @@ the live world, must abort before the next phase instead of being guessed.
 - Copy planning and deletion planning share one snapshot pass, keeping local
   file I/O bounded.
 - Destructive work is impossible without an explicit confirmation and a sealed
-  plan; any stale fact, target-owner conflict or unsafe playlist rewrite blocks
+  plan; any stale fact, non-mergeable target-owner conflict or unsafe playlist rewrite blocks
   before the first mutation.
 - The catalog and playlist ledgers gain full-sync claims; later ordinary
   commands cannot consume those plans, including after the full-sync task ends.

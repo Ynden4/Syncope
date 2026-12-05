@@ -552,6 +552,9 @@ class FullSyncTaskService:
                     code="full_sync_cleanup_blocked",
                 )
         observations: dict[TrackId, list[TrackLocationObservation]] = {}
+        merges: dict[TrackId, TrackId] = {}
+        delete_ids = plan.deletion_plan.catalog_delete_track_ids + plan.deletion_plan.merged_track_ids
+        delete_id_set = set(delete_ids)
         now = self._clock()
         for copy_action in plan.catalog_plan.actions:
             if copy_action.kind is not SyncActionKind.COPY or copy_action.source is None:
@@ -601,14 +604,27 @@ class FullSyncTaskService:
                         code="full_sync_cleanup_blocked",
                     )
             source_key = self._source_key(copy_action, devices)
+            target_key = location_keys(copy_action.target).path_key
             async with self._uow_factory() as uow:
-                owners = await uow.catalog.lookup_locations([(copy_action.source.device_id, source_key)])
+                owners = await uow.catalog.lookup_locations(
+                    [
+                        (copy_action.source.device_id, source_key),
+                        (copy_action.target.device_id, target_key),
+                    ]
+                )
             owner = owners.get((copy_action.source.device_id.value, source_key))
             if owner is None:
                 raise FullSyncApplyError(
                     "a copied source has no catalog owner",
                     code="full_sync_cleanup_blocked",
                 )
+            target_owner = owners.get((copy_action.target.device_id.value, target_key))
+            if (
+                target_owner is not None
+                and target_owner.track_id != owner.track_id
+                and target_owner.track_id in delete_id_set
+            ):
+                merges[target_owner.track_id] = owner.track_id
             observations.setdefault(owner.track_id, []).append(
                 TrackLocationObservation(
                     location=copy_action.target,
@@ -618,8 +634,10 @@ class FullSyncTaskService:
                     source_task_id=task_id.value,
                 )
             )
-        delete_ids = plan.deletion_plan.catalog_delete_track_ids
-        external = await self._external_refs(plan, delete_ids, devices)
+        rechecked_ids = tuple(
+            track_id for track_id in plan.deletion_plan.catalog_delete_track_ids if track_id not in merges
+        )
+        external = await self._external_refs(plan, rechecked_ids, devices)
         if external:
             raise FullSyncApplyError(
                 "external playlist references appeared before database cleanup",
@@ -627,9 +645,13 @@ class FullSyncTaskService:
                 partial=True,
             )
         async with self._uow_factory() as uow:
+            for stale_id, copied_id in sorted(merges.items(), key=lambda item: item[0].value):
+                await uow.playlists.reassign_track_references(stale_id, copied_id)
+            # Stale target owners must release their unique path before the new
+            # source location can be attached.
+            deleted = await uow.deletion.hard_delete_tracks(delete_ids)
             for track_id, items in observations.items():
                 await uow.catalog.ingest_locations(track_id, tuple(items))
-            deleted = await uow.deletion.hard_delete_tracks(plan.deletion_plan.catalog_delete_track_ids)
             await uow.commit()
         return deleted
 
@@ -747,7 +769,8 @@ class FullSyncTaskService:
             playlist_writes_done=_count_kind(plan, states, FullSyncActionKind.PLAYLIST_WRITE),
             purges_done=_count_kind(plan, states, FullSyncActionKind.PLAYLIST_PURGE),
             unlinks_done=_count_kind(plan, states, FullSyncActionKind.AUDIO_UNLINK),
-            deleted_tracks=deleted,
+            deleted_tracks=max(0, deleted - len(plan.deletion_plan.merged_track_ids)),
+            merged_tracks=0 if error is not None else len(plan.deletion_plan.merged_track_ids),
             preserved_tracks=len(plan.deletion_plan.preserved_tracks),
             plan_id=plan.plan_id,
             warnings=tuple(

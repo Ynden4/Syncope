@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Any, cast
 
 from sqlalchemy import Table, bindparam, delete, insert, select, tuple_, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -251,6 +252,26 @@ class SqlPlaylistRepository:
                 raise_mapped(exc, operation="find playlist references")
             found.update(result.scalars().all())
         return frozenset(found)
+
+    async def reassign_track_references(
+        self,
+        source_track_id: TrackId,
+        target_track_id: TrackId,
+    ) -> int:
+        """Move playlist entry references from a stale owner to the copied track."""
+        if source_track_id == target_track_id:
+            return 0
+        try:
+            result = await self._session.execute(
+                update(PlaylistEntryRow)
+                .where(PlaylistEntryRow.track_id == source_track_id.value)
+                .values(track_id=target_track_id.value)
+                .execution_options(synchronize_session=False)
+            )
+            await self._session.flush()
+            return int(cast(CursorResult[Any], result).rowcount or 0)
+        except SQLAlchemyError as exc:
+            raise_mapped(exc, operation="reassign playlist references")
 
     async def add_playlists(self, playlists: Sequence[Playlist]) -> None:
         items = tuple(playlists)

@@ -15,6 +15,7 @@ def format_full_sync_plan(plan: FullSyncPlan) -> str:
         f"catalog_actions={len(plan.catalog_plan.actions)} playlist_writes={len(plan.playlist_plan.writes)} "
         f"purges={len(deletion.playlist_purges)} unlinks={len(deletion.unlinks)} "
         f"catalog_deletes={len(deletion.catalog_delete_track_ids)} "
+        f"merged_tracks={len(deletion.merged_track_ids)} "
         f"preserved={len(deletion.preserved_tracks)} partial={str(deletion.partial).lower()}",
     ]
     for write in plan.playlist_plan.writes:
@@ -29,6 +30,8 @@ def format_full_sync_plan(plan: FullSyncPlan) -> str:
         lines.append(f"unlink {unlink.track_id.value} {escape_control(unlink.target.location.raw_path)}")
     for track_id in deletion.catalog_delete_track_ids:
         lines.append(f"delete-track {track_id.value}")
+    for track_id in deletion.merged_track_ids:
+        lines.append(f"merge-track {track_id.value}")
     for warning in deletion.warnings:
         location = ""
         if warning.device_id is not None:
@@ -54,7 +57,8 @@ def format_full_sync_result(record: TaskRecord) -> str:
         f"complete={str(summary.complete).lower()} duration={summary.duration_seconds:.3f}s",
         f"catalog_copies={summary.catalog_copies_done} playlist_writes={summary.playlist_writes_done} "
         f"purges={summary.purges_done} unlinks={summary.unlinks_done} "
-        f"deleted_tracks={summary.deleted_tracks} preserved_tracks={summary.preserved_tracks}",
+        f"deleted_tracks={summary.deleted_tracks} merged_tracks={summary.merged_tracks} "
+        f"preserved_tracks={summary.preserved_tracks}",
     ]
     for warning in summary.warnings:
         lines.append(
@@ -82,6 +86,7 @@ def full_sync_plan_json(plan: FullSyncPlan) -> dict[str, object]:
             {"track_id": unlink.track_id.value, "path": unlink.target.location.raw_path} for unlink in deletion.unlinks
         ],
         "catalog_delete_track_ids": [track_id.value for track_id in deletion.catalog_delete_track_ids],
+        "merged_track_ids": [track_id.value for track_id in deletion.merged_track_ids],
         "preserved_tracks": [
             {"track_id": track.track_id.value, "reason": track.reason.value} for track in deletion.preserved_tracks
         ],

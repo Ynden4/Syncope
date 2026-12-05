@@ -640,6 +640,7 @@ def summary_to_dict(
             "purges_done": summary.purges_done,
             "unlinks_done": summary.unlinks_done,
             "deleted_tracks": summary.deleted_tracks,
+            "merged_tracks": summary.merged_tracks,
             "preserved_tracks": summary.preserved_tracks,
             "plan_id": summary.plan_id,
             "warnings": [
@@ -828,6 +829,7 @@ def summary_from_dict(
             purges_done=data["purges_done"],
             unlinks_done=data["unlinks_done"],
             deleted_tracks=data["deleted_tracks"],
+            merged_tracks=data.get("merged_tracks", 0),
             preserved_tracks=data["preserved_tracks"],
             plan_id=data["plan_id"],
             warnings=tuple(

@@ -120,6 +120,7 @@ def make_deletion_plan(
     unlinks: tuple[FullSyncUnlink, ...] = (),
     purges: tuple[PlaylistGuard, ...] = (),
     delete_track_ids: tuple[TrackId, ...] = (),
+    merged_track_ids: tuple[TrackId, ...] = (),
     topology: SyncTopology = SyncTopology.MASTER_PC,
 ) -> FullSyncDeletionPlan:
     return FullSyncDeletionPlan(
@@ -128,6 +129,7 @@ def make_deletion_plan(
         unlinks=unlinks,
         playlist_purges=purges,
         catalog_delete_track_ids=delete_track_ids,
+        merged_track_ids=merged_track_ids,
         preserved_tracks=(),
         warnings=(),
         config_fingerprint="9" * 64,

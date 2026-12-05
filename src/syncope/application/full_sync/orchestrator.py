@@ -103,7 +103,7 @@ class FullSyncOrchestrator:
                     order,
                     tuple(completed),
                     error=FullSyncApplyError(
-                        f"full-sync phase {phase.value!r} failed: {type(exc).__name__}",
+                        f"full-sync phase {phase.value!r} failed: {type(exc).__name__}: {exc}",
                         code=f"full_sync_{phase.value}_failed",
                     ),
                 )

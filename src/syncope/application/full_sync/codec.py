@@ -42,6 +42,7 @@ _DELETION_TOP_KEYS = frozenset(
         "unlinks",
         "playlist_purges",
         "catalog_delete_track_ids",
+        "merged_track_ids",
         "preserved_tracks",
         "warnings",
         "config_fingerprint",
@@ -288,6 +289,7 @@ def deletion_payload(plan: FullSyncDeletionPlan) -> dict[str, Any]:
         ],
         "playlist_purges": [_guard_payload(guard) for guard in plan.playlist_purges],
         "catalog_delete_track_ids": [track_id.value for track_id in plan.catalog_delete_track_ids],
+        "merged_track_ids": [track_id.value for track_id in plan.merged_track_ids],
         "preserved_tracks": [
             {"track_id": track.track_id.value, "reason": track.reason.value} for track in plan.preserved_tracks
         ],
@@ -329,6 +331,10 @@ def _deletion_from_payload(value: Any) -> FullSyncDeletionPlan:
             _list(payload["catalog_delete_track_ids"], "deletion_plan.catalog_delete_track_ids")
         )
     )
+    merged_ids = tuple(
+        _track_id(item, f"deletion_plan.merged_track_ids[{index}]")
+        for index, item in enumerate(_list(payload["merged_track_ids"], "deletion_plan.merged_track_ids"))
+    )
     preserved = tuple(
         _preserved(item, f"deletion_plan.preserved_tracks[{index}]")
         for index, item in enumerate(_list(payload["preserved_tracks"], "deletion_plan.preserved_tracks"))
@@ -346,6 +352,7 @@ def _deletion_from_payload(value: Any) -> FullSyncDeletionPlan:
             catalog_delete_track_ids=delete_ids,
             preserved_tracks=preserved,
             warnings=warnings,
+            merged_track_ids=merged_ids,
             config_fingerprint=cast(str, _digest(payload["config_fingerprint"], "deletion_plan.config_fingerprint")),
         )
     except FullSyncPlanError:

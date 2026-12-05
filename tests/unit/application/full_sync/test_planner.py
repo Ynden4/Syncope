@@ -382,7 +382,11 @@ async def test_copy_target_owned_by_another_track_blocks_before_any_task() -> No
     target = DeviceLocation(FOLLOWER.device_id, "/storage/emulated/0/Music/A.flac")
     owners = {
         (PRIMARY.device_id.value, location_keys(source).path_key): _track("source", source),
-        (FOLLOWER.device_id.value, location_keys(target).path_key): _track("other", target),
+        (FOLLOWER.device_id.value, location_keys(target).path_key): _track(
+            "other",
+            target,
+            DeviceLocation(DeviceId("tablet"), "/sdcard/Music/other.mp3"),
+        ),
     }
     catalog = _FakeCatalogPlanner(
         catalog_plan,
@@ -426,3 +430,41 @@ def test_full_sync_accepts_partial_android_catalog_observations() -> None:
     catalog = replace(_plan(), observations_complete=False)
     plan = make_full_sync_plan(catalog_plan=catalog, plan_id=catalog.plan_id)
     assert plan.catalog_plan.observations_complete is False
+
+
+async def test_single_location_stale_target_owner_is_reconciled() -> None:
+    catalog_plan = make_catalog_plan(make_copy_action(), plan_id="c" * 32)
+    source = DeviceLocation(PRIMARY.device_id, r"C:\Music\A.flac")
+    target = DeviceLocation(FOLLOWER.device_id, "/storage/emulated/0/Music/A.flac")
+    owners = {
+        (PRIMARY.device_id.value, location_keys(source).path_key): _track("source", source),
+        (FOLLOWER.device_id.value, location_keys(target).path_key): _track("stale", target),
+    }
+    catalog = _FakeCatalogPlanner(catalog_plan, _snapshot(PRIMARY), _snapshot(FOLLOWER))
+    playlist = _FakePlaylistPlanner()
+    uow = FakeUoW(FakeCatalog(owners), FakePlaylists())
+    config = cast(
+        AppConfig,
+        SimpleNamespace(deletion=SimpleNamespace(playlists=DeletionPlaylistsConfig())),
+    )
+    planner = FullSyncPlanner(
+        cast(CatalogPlanningPort, catalog),
+        cast(PlaylistPlanningPort, playlist),
+        FullSyncDeletionPlanner(lambda: uow),
+        lambda: uow,
+        config,
+        PlaylistPairsConfig(schema_version=1),
+    )
+    plan = await planner.plan(
+        plan_id=catalog_plan.plan_id,
+        left=_entry(PRIMARY),
+        right=_entry(FOLLOWER),
+        slot=None,
+        pair_id=None,
+        playlist_pair_id=None,
+        scope_policy=ScopePolicy.DEVICE,
+        on_progress=lambda progress: None,
+        is_stopping=lambda: False,
+    )
+    assert [track.value for track in plan.deletion_plan.merged_track_ids] == ["stale"]
+    assert plan.deletion_plan.catalog_delete_track_ids == ()

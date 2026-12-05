@@ -154,6 +154,12 @@ class FullSyncPlaylistCleanupProtocol(Protocol):
         excluded_locations: tuple[tuple[str, str], ...] = (),
     ) -> frozenset[str]: ...
 
+    async def reassign_track_references(
+        self,
+        source_track_id: TrackId,
+        target_track_id: TrackId,
+    ) -> int: ...
+
 
 class TaskUnitOfWorkProtocol(Protocol):
     """One short transaction; external I/O never happens inside it."""

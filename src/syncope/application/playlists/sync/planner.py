@@ -795,6 +795,7 @@ class PlaylistSyncPlanner:
             issues,
             scopes,
             suppressed_path_keys,
+            projection,
         )
         right_copy = await self._read_side(
             right_entry,
@@ -804,6 +805,7 @@ class PlaylistSyncPlanner:
             issues,
             scopes,
             suppressed_path_keys,
+            projection,
         )
         if left_copy is None and right_copy is None:
             return (
@@ -1049,6 +1051,7 @@ class PlaylistSyncPlanner:
         issues: list[Issue],
         identity_scopes: Sequence[MatchingSideScope],
         suppressed_path_keys: frozenset[tuple[str, str]],
+        projection: CopyProjection,
     ) -> PlaylistCopy | None:
         try:
             return await self._reads.read_copy(
@@ -1058,6 +1061,7 @@ class PlaylistSyncPlanner:
                 budget=budget,
                 identity_scopes=identity_scopes,
                 suppressed_path_keys=suppressed_path_keys,
+                projected_copies=projection,
             )
         except PlaylistCopyMissingError:
             issues.append(_issue("playlist_missing", entry.device_id, None))

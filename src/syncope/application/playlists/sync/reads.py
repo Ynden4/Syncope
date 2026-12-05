@@ -28,7 +28,13 @@ from syncope.application.playlists.sync.discovery import (
     MAX_VERIFIED_READ_BYTES,
     DiscoveryLimitError,
 )
-from syncope.application.playlists.sync.models import AudioGuard, PlaylistSyncError, TrackOccurrence
+from syncope.application.playlists.sync.models import (
+    AudioGuard,
+    CopyProjection,
+    PlaylistSyncError,
+    ProjectedCopy,
+    TrackOccurrence,
+)
 from syncope.domain.devices.models import Device, DeviceId, RootRole, non_track_roots, roles_for_path, track_roots
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition
@@ -491,6 +497,7 @@ class PlaylistSyncReads:
         budget: PlaylistReadBudget | None = None,
         identity_scopes: Sequence[MatchingSideScope] | None = None,
         suppressed_path_keys: frozenset[tuple[str, str]] = frozenset(),
+        projected_copies: CopyProjection | None = None,
     ) -> PlaylistCopy:
         """Read one current playlist copy from its bytes and seal every fact."""
         device = entry.device
@@ -528,7 +535,10 @@ class PlaylistSyncReads:
         except DomainError as exc:
             raise PlaylistSyncReadError(f"playlist is not safely rewritable: {location.raw_path!r}") from exc
 
-        resolved: list[tuple[int, DeviceLocation, str | None]] = []
+        projected_by_key = (
+            {} if projected_copies is None else {copy.location_key: copy for copy in projected_copies.copies}
+        )
+        resolved: list[tuple[int, DeviceLocation, str | None, ProjectedCopy | None]] = []
         for line in lines:
             try:
                 resolved_location = resolve_playlist_entry(
@@ -541,22 +551,44 @@ class PlaylistSyncReads:
                     f"playlist line cannot be resolved: {line.location!r}",
                     line=line.line_number,
                 ) from exc
-            if (resolved_location.device_id.value, location_keys(resolved_location).path_key) in suppressed_path_keys:
+            key = (resolved_location.device_id.value, location_keys(resolved_location).path_key)
+            if key in suppressed_path_keys:
                 continue
-            resolved.append((line.line_number, resolved_location, line.extinf))
+            resolved.append((line.line_number, resolved_location, line.extinf, projected_by_key.get(key)))
 
-        keys = [(device.device_id, location_keys(item[1]).path_key) for item in resolved]
+        normal = [item for item in resolved if item[3] is None]
+        keys = [(device.device_id, location_keys(item[1]).path_key) for item in normal]
         async with self._uow_factory() as uow:
             await uow.begin_read()
             owners = await self._lookup_owners(uow, keys)
-        audio_locations = tuple(item[1] for item in resolved)
+        audio_locations = tuple(item[1] for item in normal)
         audio_evidence = await self._evidence.observe(transport, device, audio_locations)
         occurrences: list[TrackOccurrence] = []
         digests: list[str | None] = []
         facts: list[FileEvidence] = []
-        for index, (line_number, audio_location, extinf) in enumerate(resolved):
-            key = keys[index]
-            track = owners.get((key[0].value, key[1]))
+        normal_index = 0
+        for line_number, audio_location, extinf, projected in resolved:
+            if projected is not None:
+                occurrences.append(
+                    TrackOccurrence(
+                        location=audio_location,
+                        track_id=projected.track_id,
+                        line=line_number,
+                        extinf=extinf,
+                    )
+                )
+                digests.append(projected.expected_sha256)
+                facts.append(
+                    FileEvidence(
+                        location=audio_location,
+                        size=projected.expected_size,
+                        modified_at=projected.expected_modified_at,
+                        sha256=projected.expected_sha256,
+                    )
+                )
+                continue
+            normal_key = keys[normal_index]
+            track = owners.get((normal_key[0].value, normal_key[1]))
             if track is None:
                 raise PlaylistCopyUnresolvedError(
                     f"playlist line has no catalog owner: {audio_location.raw_path!r}",
@@ -567,7 +599,8 @@ class PlaylistSyncReads:
                     f"playlist line references a soft-deleted track: {audio_location.raw_path!r}",
                     line=line_number,
                 )
-            audio_fact = audio_evidence[index]
+            audio_fact = audio_evidence[normal_index]
+            normal_index += 1
             if audio_fact is None:
                 raise PlaylistCopyUnresolvedError(
                     f"playlist line has no live audio file: {audio_location.raw_path!r}",

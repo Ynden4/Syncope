@@ -76,11 +76,22 @@ def planned_actions(plan: FullSyncPlan) -> tuple[PlannedFullSyncAction, ...]:
             copy.target.device_id.value,
             copy.target.raw_path,
         )
+    delete_offset = 0
     for index, track_id in enumerate(plan.deletion_plan.catalog_delete_track_ids):
         add(
             FullSyncPhase.DATABASE_CLEANUP,
             FullSyncActionKind.CATALOG_DELETE,
             index,
+            None,
+            None,
+            track_id,
+        )
+        delete_offset = index + 1
+    for index, track_id in enumerate(plan.deletion_plan.merged_track_ids):
+        add(
+            FullSyncPhase.DATABASE_CLEANUP,
+            FullSyncActionKind.CATALOG_DELETE,
+            delete_offset + index,
             None,
             None,
             track_id,

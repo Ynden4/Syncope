@@ -135,6 +135,7 @@ class FullSyncPlanner:
             right_device.device_id,
             playlist_pair_id,
         )
+        stale_targets = await self._stale_target_tracks(catalog_plan, devices)
         candidates = await self._deletion.candidates(
             plan=catalog_plan,
             devices=devices,
@@ -144,8 +145,13 @@ class FullSyncPlanner:
             },
             selected=selected,
             scope_policy=scope_policy,
+            stale_target_tracks=stale_targets,
         )
-        projection = await self._projection(catalog_plan, devices)
+        projection = await self._projection(
+            catalog_plan,
+            devices,
+            stale_ids=frozenset(track.track_id.value for track in stale_targets),
+        )
         preparation = await self._playlist.prepare(
             left_device.device_id,
             right_device.device_id,
@@ -269,10 +275,50 @@ class FullSyncPlanner:
                 with contextlib.suppress(BaseException):
                     await lease.aclose()
 
+    async def _stale_target_tracks(
+        self,
+        catalog_plan: FrozenSyncPlan,
+        devices: Mapping[DeviceId, Device],
+    ) -> tuple[Track, ...]:
+        """Track owners whose only known location is an absent COPY target.
+
+        Catalog scans are additive and never delete rows for files that
+        disappeared. Such a stale row owns the COPY target path and would make
+        the final ingest conflict even though the catalog planner proved the
+        exact target absent. A single-location stale row is safe to remove as
+        part of the confirmed full-sync deletion plan; anything broader stays a
+        blocking conflict.
+        """
+        copies = [action for action in catalog_plan.actions if action.kind is SyncActionKind.COPY]
+        if not copies:
+            return ()
+        keys = [
+            (action.source.device_id, location_keys(action.source).path_key)
+            for action in copies
+            if action.source is not None
+        ]
+        keys.extend((action.target.device_id, location_keys(action.target).path_key) for action in copies)
+        async with self._uow_factory() as uow:
+            owners = await uow.catalog.lookup_locations(keys)
+        stale: dict[str, Track] = {}
+        for action in copies:
+            if action.source is None:
+                continue
+            source = owners.get((action.source.device_id.value, location_keys(action.source).path_key))
+            target = owners.get((action.target.device_id.value, location_keys(action.target).path_key))
+            if source is None or target is None or target.track_id == source.track_id:
+                continue
+            known = target.locations or frozenset()
+            if not target.is_deleted and len(known) == 1 and next(iter(known)) == action.target:
+                stale[target.track_id.value] = target
+        return tuple(stale[key] for key in sorted(stale))
+
     async def _projection(
         self,
         catalog_plan: FrozenSyncPlan,
         devices: Mapping[DeviceId, Device],
+        *,
+        stale_ids: frozenset[str] = frozenset(),
     ) -> CopyProjection:
         copies = [action for action in catalog_plan.actions if action.kind is SyncActionKind.COPY]
         if not copies:
@@ -297,9 +343,15 @@ class FullSyncPlanner:
                 continue
             target_key = location_keys(action.target).path_key
             target_owner = owners.get((action.target.device_id.value, target_key))
-            if target_owner is not None and target_owner.track_id != track.track_id:
+            if (
+                target_owner is not None
+                and target_owner.track_id != track.track_id
+                and target_owner.track_id.value not in stale_ids
+            ):
                 raise FullSyncPlanningError(
-                    "a COPY target path already belongs to another catalog track",
+                    "a COPY target path already belongs to another catalog track: "
+                    f"{action.target.raw_path!r} is owned by {target_owner.track_id.value!r}, "
+                    f"source track is {track.track_id.value!r}",
                     code="target_catalog_owner_conflict",
                 )
             assert action.expected_size is not None

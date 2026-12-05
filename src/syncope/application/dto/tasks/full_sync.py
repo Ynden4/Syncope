@@ -133,6 +133,7 @@ class FullSyncTaskSummary:
     purges_done: int = 0
     unlinks_done: int = 0
     deleted_tracks: int = 0
+    merged_tracks: int = 0
     preserved_tracks: int = 0
     plan_id: str | None = None
     warnings: tuple[FullSyncTaskWarning, ...] = ()
@@ -158,6 +159,7 @@ class FullSyncTaskSummary:
             self.purges_done,
             self.unlinks_done,
             self.deleted_tracks,
+            self.merged_tracks,
             self.preserved_tracks,
         )
         if any(type(value) is not int or value < 0 for value in values):

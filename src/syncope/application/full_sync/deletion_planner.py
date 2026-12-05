@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -43,7 +43,7 @@ from syncope.domain.sync.models import (
     SyncDeletePreview,
     SyncTopology,
 )
-from syncope.domain.tracks.models import Track
+from syncope.domain.tracks.models import Track, TrackId
 from syncope.exceptions import DomainError
 
 
@@ -190,9 +190,10 @@ class FullSyncDeletionPlanner:
         snapshots: Mapping[DeviceId, SnapshotResult],
         selected: SelectedPlaylistPairs,
         scope_policy: ScopePolicy,
+        stale_target_tracks: Sequence[Track] = (),
     ) -> DeletionCandidatePlan:
         previews = plan.delete_previews
-        if not previews:
+        if not previews and not stale_target_tracks:
             return DeletionCandidatePlan()
         left_id = plan.left_device_id
         right_id = plan.right_device_id
@@ -319,6 +320,8 @@ class FullSyncDeletionPlanner:
                     continue
             last_copy_tracks.append(track)
 
+        grouped_ids = {track.track_id.value for track, _ in groups.values()}
+        stale_ids = {track.track_id.value for track in stale_target_tracks} - grouped_ids
         delete_ids = tuple(track.track_id for track in last_copy_tracks)
         outside_refs: frozenset[str] = frozenset()
         inside_refs: frozenset[str] = frozenset()
@@ -363,6 +366,11 @@ class FullSyncDeletionPlanner:
                     message="no playlist pair is selected; managed playlist references remain",
                 )
             )
+        # Stale target owners keep their playlist references: the final
+        # transaction reassigns those references to the copied source TrackId
+        # before deleting the single-location stale row. This is a safe merge,
+        # not a destructive last-copy deletion.
+        merged_ids = tuple(TrackId(value) for value in sorted(stale_ids))
 
         warnings.sort(key=_warning_sort_key)
         unlinks.sort(key=lambda item: (_target_key(devices, item.target.location), item.track_id.value))
@@ -372,6 +380,7 @@ class FullSyncDeletionPlanner:
             catalog_delete_track_ids=purge_ids,
             preserved_tracks=tuple(preserved),
             warnings=tuple(warnings),
+            merged_track_ids=merged_ids,
             playlist_purge_track_ids=purge_ids,
             purge_path_keys=frozenset(purge_path_keys),
             suppressed_path_keys=frozenset(suppressed),
@@ -450,6 +459,7 @@ class FullSyncDeletionPlanner:
                 catalog_delete_track_ids=candidates.catalog_delete_track_ids,
                 preserved_tracks=candidates.preserved_tracks,
                 warnings=tuple(warnings),
+                merged_track_ids=candidates.merged_track_ids,
                 config_fingerprint=fingerprint,
             )
         except ValueError as exc:
