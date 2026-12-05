@@ -185,11 +185,18 @@ async def full_sha256(
 
 
 def _seconds(value: datetime) -> int:
+    """Truncate to whole seconds to match Android mtime precision."""
     return int(value.astimezone(UTC).timestamp())
 
 
 def path_sort_key(kind: DeviceKind, raw: str) -> str:
-    """Deterministic platform-aware ordering key for reported paths."""
+    """Deterministic platform-aware ordering key for reported paths.
+
+    Windows paths are normalized through `PureWindowsPath` and POSIX paths
+    through `PurePosixPath`; `path_key` lowercases only Windows, matching its
+    case-insensitive filesystem. The key stabilizes report and ledger order; it
+    is not an identity.
+    """
     if kind is DeviceKind.WINDOWS:
         return path_key(kind, str(PureWindowsPath(raw)))
     return path_key(kind, str(PurePosixPath(raw)))

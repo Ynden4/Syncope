@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
@@ -62,6 +63,8 @@ from syncope.application.tasks.ports import Clock, TaskIdFactory, TaskUnitOfWork
 from syncope.application.tasks.runner import TaskRunner
 from syncope.application.tasks.submission_sync import SyncTaskSubmissions
 from syncope.domain.devices.models import DeviceId
+
+logger = logging.getLogger(__name__)
 
 
 class TaskSubmissionService(SyncTaskSubmissions):
@@ -537,6 +540,12 @@ class TaskSubmissionService(SyncTaskSubmissions):
     def _start(self, task_id: TaskId, execution: TaskExecution, name: str) -> None:
         self._executions[task_id] = execution
         execution.task = asyncio.create_task(self._runner.run(execution), name=f"{name}-{task_id.value}")
+        logger.info(
+            "task submitted id=%s kind=%s device=%s",
+            task_id.value,
+            execution.record.kind.value,
+            execution.record.device_id.value,
+        )
 
     @staticmethod
     def _record(

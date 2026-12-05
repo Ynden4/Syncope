@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import logging
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -50,6 +51,8 @@ from syncope.domain.tracks.filters import TrackIdFilter, TrackQuery
 from syncope.domain.tracks.models import Track, TrackId
 
 _BLOCKING_WARNINGS = frozenset({"playlist_scope_incomplete", "unsupported_lines_preserved"})
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -364,6 +367,7 @@ class DeletionService:
         return target.expected is None
 
     async def _run(self, artifact: DeletionArtifact, *, allow_reconcile: bool) -> DeletionResult:
+        logger.info("deletion run started plan=%s steps=%d", artifact.plan_id, len(artifact.steps()))
         records_map = {record.step_index: record for record in await self._records(artifact.plan_id)}
         observations: dict[int, DeletionObservation] = {}
         required_devices = self._device_ids_for_steps(artifact)
@@ -418,7 +422,9 @@ class DeletionService:
                 if outcome.state is not DeletionStepState.DONE:
                     break
         final_records = await self._records(artifact.plan_id)
-        return self._result(artifact, final_records, observations)
+        summary = self._result(artifact, final_records, observations)
+        logger.info("deletion run finished plan=%s complete=%s", artifact.plan_id, summary["complete"])
+        return summary
 
     async def _execute_step(
         self,

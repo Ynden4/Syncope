@@ -61,6 +61,25 @@ def test_fake_scan_json_and_restart_history(config_path: Path, mode: str, code: 
             assert connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
 
 
+def test_cli_writes_runtime_and_task_lifecycle_log(tmp_path: Path) -> None:
+    log_file = tmp_path / "logs" / "syncope.log"
+    path = write_config(tmp_path / "runtime", log_file=log_file)
+    migrate(path.parent / "journal.sqlite3")
+    result = cli(path, "scan", "pc", "--json", fake="complete")
+    assert result.returncode == 0, result.stderr
+    task_id = json.loads(result.stdout)["task_id"]
+    text = log_file.read_text(encoding="utf-8")
+    expected = [
+        "runtime started",
+        f"task submitted id={task_id} kind=device_scan device=pc",
+        f"task started id={task_id} kind=device_scan",
+        f"task finished id={task_id} kind=device_scan state=succeeded",
+        "runtime closing",
+    ]
+    positions = [text.index(item) for item in expected]
+    assert positions == sorted(positions)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows filesystem adapter")
 @pytest.mark.parametrize("missing,code", [(False, 0), (True, 3)])
 def test_real_cli_windows_temporary_roots(tmp_path: Path, missing: bool, code: int) -> None:

@@ -26,7 +26,13 @@ def migrate(database: Path, revision: str = "head") -> Config:
     return config
 
 
-def write_config(directory: Path, *, enabled: bool = True, roots: tuple[Path, ...] | None = None) -> Path:
+def write_config(
+    directory: Path,
+    *,
+    enabled: bool = True,
+    roots: tuple[Path, ...] | None = None,
+    log_file: Path | None = None,
+) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     roots = roots or (directory / "Music",)
     kind = infer_device_kind(str(roots[0])).value
@@ -36,7 +42,7 @@ def write_config(directory: Path, *, enabled: bool = True, roots: tuple[Path, ..
     config = {
         "schema_version": 1,
         "database": {"url": "sqlite+aiosqlite:///journal.sqlite3"},
-        "logging": {"file": None, "console": False},
+        "logging": {"file": None if log_file is None else str(log_file), "console": False},
         "files": {"directory_pairs": "directory_pairs.yaml", "playlist_pairs": "absent-playlists.yaml"},
         "devices": {"master": "pc", "items": [device]},
     }

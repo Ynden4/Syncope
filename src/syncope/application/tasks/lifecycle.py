@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
@@ -18,6 +19,8 @@ from syncope.application.tasks.ports import (
     TaskUnitOfWorkProtocol,
 )
 from syncope.application.tasks.recovery import recover_unfinished
+
+logger = logging.getLogger(__name__)
 
 
 class TaskLifecycle:
@@ -55,6 +58,7 @@ class TaskLifecycle:
             ),
         )
         execution.record = started
+        logger.info("task started id=%s kind=%s", started.task_id.value, started.kind.value)
 
     async def finish(
         self,
@@ -81,6 +85,23 @@ class TaskLifecycle:
                 execution.journal_failure = exc
         if outcome is None:
             outcome = TaskOutcome(record=execution.record, result=None)
+        terminal = execution.record
+        if cancelled:
+            logger.info("task cancelled id=%s kind=%s", terminal.task_id.value, terminal.kind.value)
+        elif failure is not None:
+            logger.warning(
+                "task failed id=%s kind=%s code=%s",
+                terminal.task_id.value,
+                terminal.kind.value,
+                failure.code,
+            )
+        else:
+            logger.info(
+                "task finished id=%s kind=%s state=%s",
+                terminal.task_id.value,
+                terminal.kind.value,
+                terminal.state.value,
+            )
         self._release(execution.record.task_id)
         if not execution.done.done():
             execution.done.set_result(outcome)
@@ -89,6 +110,11 @@ class TaskLifecycle:
         """Finish a worker that was cancelled before its body ever ran."""
         if execution.done.done():
             return
+        logger.info(
+            "task finalized id=%s kind=%s cancelled_before_start=1",
+            execution.record.task_id.value,
+            execution.record.kind.value,
+        )
         try:
             outcome = await self.protected(self.finalize(execution, succeeded=False, result=None, failure=None))
         except TaskJournalError as exc:

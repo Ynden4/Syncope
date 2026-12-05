@@ -69,6 +69,11 @@ class FullSyncDeletionExecutor:
         is_stopping: Callable[[], bool] = lambda: False,
         finalize_database: Callable[[], Awaitable[int]] | None = None,
     ) -> DeletionExecutionReport:
+        """Rewrite playlists first, then unlink audio, then finalize the database.
+
+        Any non-`DONE` outcome stops the phase, and the database finalizer runs
+        only after every action succeeded.
+        """
         purges: list[GuardOutcome] = []
         unlinks: list[GuardOutcome] = []
         for index, guard in enumerate(plan.playlist_purges):

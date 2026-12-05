@@ -127,7 +127,6 @@ library:
 playlists:
   format: m3u8                   # default format for new playlists
   encoding: utf-8
-  auto_purge_on_delete: true     # Omni-Delete removes the track from playlists
   duplicates: off                # playlist sync duplicate mode: off | report | remove
   create_missing: false          # create absent copies of configured/unpaired playlists
 

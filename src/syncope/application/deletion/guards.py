@@ -84,10 +84,16 @@ class PlaylistInventory:
 
 
 def _seconds(value: datetime) -> int:
+    """Truncate to whole seconds to match Android mtime precision."""
     return int(value.timestamp())
 
 
 def _same_facts(left: FilePrecondition, right: FilePrecondition, device: Device) -> bool:
+    """Compare file facts with the precision each platform reports.
+
+    Windows timestamps are compared exactly; Android transports report whole
+    seconds, so exact comparison would reject unchanged files.
+    """
     if left.size != right.size:
         return False
     if device.kind is DeviceKind.WINDOWS:
@@ -397,6 +403,13 @@ class DeletionGuards:
 
 
 def _pre_dispatch_failure(exc: Exception) -> bool:
+    """Classify an untyped transport error as a safe pre-dispatch failure.
+
+    Transport errors are not typed. Known pre-dispatch tokens (preconditions,
+    missing targets, permission refusals) produce a safe `FAILED`; every other
+    error stays `UNCERTAIN` because a partial mutation may already have
+    happened and must not be retried blindly.
+    """
     text = f"{type(exc).__name__} {exc}".casefold()
     return any(
         token in text

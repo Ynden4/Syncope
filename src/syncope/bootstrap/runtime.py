@@ -10,6 +10,7 @@ they can observe a live task owned by another process.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -78,6 +79,8 @@ from syncope.domain.devices.ports import BaseDevice
 from syncope.infra.cache.workspace import PLAYLIST_RUN_PREFIX, cleanup_orphan_runs, ensure_outside_roots
 from syncope.infra.proc.ownership import FileExecutorOwnership, InProcessExecutorOwnership, lock_path_for_url
 from syncope.logging import LoggingRuntime, start_logging
+
+logger = logging.getLogger(__name__)
 
 
 class _EmptyRegistry(DeviceRegistryProtocol):
@@ -205,6 +208,7 @@ async def open_runtime(
     )
 
     logging_runtime: LoggingRuntime = await start_logging(logging_options(runtime_config, base_dir))
+    logger.info("runtime started config=%s", store.path)
     ownership: FileExecutorOwnership | InProcessExecutorOwnership | None = None
     database: Database | None = None
     manager: TaskManager | None = None
@@ -378,6 +382,7 @@ async def open_runtime(
             config=runtime_config,
         )
     finally:
+        logger.info("runtime closing")
         async with AsyncExitStack() as cleanup:
             cleanup.push_async_callback(logging_runtime.aclose)
             if database is not None:

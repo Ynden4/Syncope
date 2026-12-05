@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -222,6 +223,72 @@ async def test_deletion_failure_skips_database_cleanup() -> None:
     )
     assert report.error is not None
     assert events == ["catalog_copy", "playlist_write"]
+
+
+async def test_phase_lifecycle_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    logging.getLogger("syncope.application.full_sync.orchestrator").disabled = False
+    caplog.set_level(logging.INFO, logger="syncope")
+    orchestrator = FullSyncOrchestrator(_FakeDeletionExecutor())  # type: ignore[arg-type]
+    report = await orchestrator.run(
+        _full_plan(with_deletion=True),
+        run_catalog_copy=lambda: _record([], "catalog_copy"),
+        run_playlist_write=lambda: _record([], "playlist_write"),
+        run_database_cleanup=lambda: _record([], "database_cleanup"),
+    )
+    assert report.ok
+    messages = [item.getMessage() for item in caplog.records if item.name.startswith("syncope")]
+    assert messages == [
+        "full sync phase started phase=catalog_copy",
+        "full sync phase completed phase=catalog_copy",
+        "full sync phase started phase=playlist_write",
+        "full sync phase completed phase=playlist_write",
+        "full sync phase started phase=omni_delete",
+        "full sync phase completed phase=omni_delete",
+        "full sync phase started phase=database_cleanup",
+        "full sync phase completed phase=database_cleanup",
+        "full sync phase started phase=complete",
+        "full sync phase completed phase=complete",
+    ]
+
+
+async def test_stop_is_logged_before_omni_delete(caplog: pytest.LogCaptureFixture) -> None:
+    logging.getLogger("syncope.application.full_sync.orchestrator").disabled = False
+    caplog.set_level(logging.INFO, logger="syncope")
+    stopped = False
+
+    async def playlist() -> None:
+        nonlocal stopped
+        stopped = True
+
+    report = await FullSyncOrchestrator(_FakeDeletionExecutor()).run(  # type: ignore[arg-type]
+        _full_plan(with_deletion=True),
+        run_catalog_copy=lambda: _record([], "catalog_copy"),
+        run_playlist_write=playlist,
+        run_database_cleanup=lambda: _record([], "database_cleanup"),
+        is_stopping=lambda: stopped,
+    )
+    assert report.stopped
+    messages = [item.getMessage() for item in caplog.records if item.name.startswith("syncope")]
+    assert "full sync stopped before phase=omni_delete" in messages
+    assert "full sync phase started phase=omni_delete" not in messages
+
+
+async def test_failure_is_logged_and_skips_cleanup(caplog: pytest.LogCaptureFixture) -> None:
+    logging.getLogger("syncope.application.full_sync.orchestrator").disabled = False
+    caplog.set_level(logging.INFO, logger="syncope")
+    deletion = _FakeDeletionExecutor(
+        DeletionExecutionReport(unlinks=(GuardOutcome(DeletionStepState.FAILED, "deletion_stale_plan"),))
+    )
+    report = await FullSyncOrchestrator(deletion).run(  # type: ignore[arg-type]
+        _full_plan(with_deletion=True),
+        run_catalog_copy=lambda: _record([], "catalog_copy"),
+        run_playlist_write=lambda: _record([], "playlist_write"),
+        run_database_cleanup=lambda: _record([], "database_cleanup"),
+    )
+    assert report.error is not None
+    messages = [item.getMessage() for item in caplog.records if item.name.startswith("syncope")]
+    assert "full sync phase failed phase=omni_delete code=full_sync_delete_failed" in messages
+    assert "full sync phase started phase=database_cleanup" not in messages
 
 
 class _FakeGuards:

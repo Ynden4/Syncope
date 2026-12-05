@@ -31,6 +31,7 @@ class SyncDeleteExecutor:
         *,
         budget: HashingBudget,
     ) -> TaskError | None:
+        """Prove exact target facts and scoped absence before any DELETE dispatch."""
         if leader.device_id != delete.leader_device_id:
             return TaskError("sync_delete_absence_unproven", "delete leader does not match the sealed leader")
         if target_device.device_id != delete.target.location.device_id:
@@ -135,6 +136,11 @@ class SyncDeleteExecutor:
         return None
 
     async def dispatch(self, delete: SyncFileDelete, transport: BaseDevice) -> None:
+        """Dispatch one guarded DELETE.
+
+        Known pre-dispatch errors become `SyncDeleteFailedError`; unknown errors
+        become `SyncDeleteUncertainError` and are never retried automatically.
+        """
         expected = FilePrecondition(size=delete.target.size, modified_at=delete.target.modified_at)
         try:
             await transport.remove(delete.target.location, expected=expected)
@@ -188,6 +194,11 @@ def _timestamp_matches(actual: datetime, expected: datetime, device: Device) -> 
 
 
 def _pre_dispatch_failure(exc: Exception) -> bool:
+    """Mirror the deletion guard heuristic with the same conservative mapping.
+
+    Known pre-dispatch tokens map to `FAILED`; anything else stays `UNCERTAIN`
+    because a partial mutation may have happened.
+    """
     text = f"{type(exc).__name__} {exc}".casefold()
     return any(
         token in text

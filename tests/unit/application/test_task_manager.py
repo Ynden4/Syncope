@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 
 import pytest
@@ -137,6 +138,35 @@ async def test_connection_failure_is_typed_failed_task() -> None:
     assert outcome.record.error is not None and outcome.record.error.code == "transport_unavailable"
     assert "adb server is not running" in outcome.record.error.message
     assert outcome.result is None
+    await manager.shutdown()
+
+
+async def test_task_lifecycle_is_logged(caplog: pytest.LogCaptureFixture) -> None:
+    _, _, _, manager = setup(FakeDevice(result=ScanResult(entries=locations("pc", 1))))
+    logging.getLogger("syncope.application.tasks.submission").disabled = False
+    logging.getLogger("syncope.application.tasks.lifecycle").disabled = False
+    caplog.set_level(logging.INFO, logger="syncope")
+    record = await manager.submit_scan(DeviceId("pc"))
+    await manager.await_result(record.task_id)
+    messages = [item.getMessage() for item in caplog.records if item.name.startswith("syncope")]
+    task_id = record.task_id.value
+    assert f"task submitted id={task_id} kind=device_scan device=pc" in messages
+    assert f"task started id={task_id} kind=device_scan" in messages
+    assert f"task finished id={task_id} kind=device_scan state=succeeded" in messages
+    await manager.shutdown()
+
+
+async def test_task_failure_is_logged_with_code(caplog: pytest.LogCaptureFixture) -> None:
+    _, provider, _, manager = setup()
+    provider.acquire_error = RuntimeError("adb server is not running")
+    logging.getLogger("syncope.application.tasks.submission").disabled = False
+    logging.getLogger("syncope.application.tasks.lifecycle").disabled = False
+    caplog.set_level(logging.INFO, logger="syncope")
+    record = await manager.submit_scan(DeviceId("pc"))
+    await manager.await_result(record.task_id)
+    messages = [item.getMessage() for item in caplog.records if item.name.startswith("syncope")]
+    assert f"task failed id={record.task_id.value} kind=device_scan code=transport_unavailable" in messages
+    assert all("adb server is not running" not in message for message in messages)
     await manager.shutdown()
 
 

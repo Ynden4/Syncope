@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
@@ -19,6 +20,8 @@ from syncope.application.full_sync.models import (
 
 PhaseCallback = Callable[[], Awaitable[None]]
 DeletionCallback = Callable[[FullSyncActionKind, int, GuardOutcome], Awaitable[None]]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +59,12 @@ class FullSyncOrchestrator:
         finalize_database: Callable[[], Awaitable[int]] | None = None,
         is_stopping: Callable[[], bool] = lambda: False,
     ) -> FullSyncRunReport:
+        """Execute the fixed phase order as a fail-stop run.
+
+        A stop request returns before the next phase, so it never starts
+        OmniDelete. `_deletion` may be a factory and is called only when the
+        destructive phase is actually reached.
+        """
         order = (
             FullSyncPhase.CATALOG_COPY,
             FullSyncPhase.PLAYLIST_WRITE,
@@ -67,7 +76,9 @@ class FullSyncOrchestrator:
         deletion_report: DeletionExecutionReport | None = None
         for phase in order:
             if is_stopping():
+                logger.warning("full sync stopped before phase=%s", phase.value)
                 return FullSyncRunReport(order, tuple(completed), stopped=True)
+            logger.info("full sync phase started phase=%s", phase.value)
             try:
                 if phase is FullSyncPhase.CATALOG_COPY:
                     await run_catalog_copy()
@@ -82,23 +93,28 @@ class FullSyncOrchestrator:
                         finalize_database=finalize_database,
                     )
                     if not deletion_report.ok:
+                        error = FullSyncApplyError(
+                            "the OmniDelete phase did not finish",
+                            code="full_sync_delete_failed",
+                            partial=deletion_report.stopped,
+                        )
+                        logger.error("full sync phase failed phase=%s code=%s", phase.value, error.code)
                         return FullSyncRunReport(
                             order,
                             tuple(completed),
                             stopped=deletion_report.stopped,
-                            error=FullSyncApplyError(
-                                "the OmniDelete phase did not finish",
-                                code="full_sync_delete_failed",
-                                partial=deletion_report.stopped,
-                            ),
+                            error=error,
                             deleted_tracks=deletion_report.deleted_tracks,
                         )
                 elif phase is FullSyncPhase.DATABASE_CLEANUP:
                     await run_database_cleanup()
                 completed.append(phase)
+                logger.info("full sync phase completed phase=%s", phase.value)
             except FullSyncApplyError as exc:
+                logger.error("full sync phase failed phase=%s code=%s", phase.value, exc.code)
                 return FullSyncRunReport(order, tuple(completed), error=exc)
             except Exception as exc:
+                logger.exception("full sync phase crashed phase=%s", phase.value)
                 return FullSyncRunReport(
                     order,
                     tuple(completed),

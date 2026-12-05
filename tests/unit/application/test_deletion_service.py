@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from datetime import UTC, datetime
 
 import pytest
@@ -163,6 +164,24 @@ async def test_apply_runs_rewrite_unlink_then_catalog_atomically(database: Datab
     assert not await _track_exists(database)
     assert publisher.requests
     assert track.locations is not None
+
+
+async def test_apply_logs_run_start_and_completion(database: Database, caplog: pytest.LogCaptureFixture) -> None:
+    entry = _entry()
+    await _add_track(database, make_location("pc", r"C:\Music\Artist\song.mp3"), b"audio")
+    transport, _audio, _mix, _data = _transport(entry)
+    artifact = _artifact()
+    await _save(database, artifact)
+    service, _publisher, _provider = await _service(database, transport)
+    logging.getLogger("syncope.application.deletion.service").disabled = False
+    caplog.set_level(logging.INFO, logger="syncope")
+
+    result = await _apply(service, artifact)
+
+    assert result["complete"] is True
+    messages = [item.getMessage() for item in caplog.records if item.name.startswith("syncope")]
+    assert f"deletion run started plan={artifact.plan_id} steps={len(artifact.steps())}" in messages
+    assert f"deletion run finished plan={artifact.plan_id} complete=True" in messages
 
 
 async def test_apply_requires_confirmation_and_is_not_repeated(database: Database) -> None:

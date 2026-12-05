@@ -1,7 +1,22 @@
 [project]
 name = "syncope"
 version = "0.1.0"
+description = "Local asynchronous music catalog, matching and cross-platform synchronization service."
+readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ynden4" }]
+keywords = ["music", "catalog", "playlists", "adb", "synchronization"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.12",
+    "Typing :: Typed",
+]
 dependencies = [
     "aiogram>=3.31.0",
     "aiogram-dialog>=2.6.0",
@@ -19,6 +34,14 @@ dependencies = [
     "python-dotenv>=1.0",
     "async-adbutils==0.1.1",
 ]
+
+[project.scripts]
+syncope = "syncope.main:main"
+
+[project.urls]
+Homepage = "https://github.com/Ynden4/Syncope"
+Repository = "https://github.com/Ynden4/Syncope"
+Issues = "https://github.com/Ynden4/Syncope/issues"
 
 [dependency-groups]
 dev = [
