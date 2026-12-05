@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+from syncope.application.catalog_sync.codec import unpromoted_delete_previews
+from syncope.application.catalog_sync.ports import StoredSyncPlan, SyncStepRecord, SyncStepState
 from syncope.application.dto.tasks import SyncTaskProgress, SyncTaskSummary, TaskRecord, escape_control
-from syncope.application.sync.codec import unpromoted_delete_previews
-from syncope.application.sync.ports import StoredSyncPlan, SyncStepRecord, SyncStepState
 from syncope.domain.sync.models import FrozenSyncPlan
 
 

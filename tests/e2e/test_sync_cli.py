@@ -12,7 +12,7 @@ from pathlib import Path
 from factories.devices import make_android_device, make_root, make_windows_device
 from factories.paths import make_canonical, make_location
 from factories.task_runtime import cli, migrate, write_config
-from syncope.application.sync.codec import compute_plan_fingerprint, encode_plan
+from syncope.application.catalog_sync import compute_plan_fingerprint, encode_plan
 from syncope.domain.sync.models import (
     FileStructureMode,
     FrozenSyncPlan,
@@ -80,7 +80,7 @@ def _seed_plan(database: Path, plan: FrozenSyncPlan) -> None:
     with sqlite3.connect(database) as connection:
         connection.execute(
             "INSERT INTO task_journal (task_id, kind, device_id, state, version, payload_version, "
-            "created_at, updated_at, context) VALUES ('plan-task', 'sync_plan', 'pc', 'succeeded', 3, 1, "
+            "created_at, updated_at, context) VALUES ('plan-task', 'catalog_sync_plan', 'pc', 'succeeded', 3, 1, "
             "CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '{}')"
         )
         connection.execute(
@@ -97,15 +97,16 @@ def test_sync_help_and_invalid_plan_ids_create_no_tasks(tmp_path: Path) -> None:
     path = write_config(tmp_path / "runtime")
     migrate(path.parent / "journal.sqlite3")
 
-    assert cli(path, "sync", "plan", "--help").returncode == 0
-    apply_help = cli(path, "sync", "apply", "--help")
+    assert cli(path, "catalog", "sync", "plan", "--help").returncode == 0
+    apply_help = cli(path, "catalog", "sync", "apply", "--help")
     assert apply_help.returncode == 0 and "--plan-id" in apply_help.stdout
-    assert cli(path, "sync", "inspect", "--help").returncode == 0
+    assert cli(path, "catalog", "sync", "inspect", "--help").returncode == 0
+    assert cli(path, "sync", "plan", "--help").returncode == 2
 
-    invalid = cli(path, "sync", "apply", "--plan-id", "not-a-plan", "--json")
+    invalid = cli(path, "catalog", "sync", "apply", "--plan-id", "not-a-plan", "--json")
     assert invalid.returncode == 2, invalid.stderr
     assert json.loads(invalid.stdout)["error"]["type"] == "InvalidRequestError"
-    unknown = cli(path, "sync", "inspect", "--plan-id", "0" * 32, "--json")
+    unknown = cli(path, "catalog", "sync", "inspect", "--plan-id", "0" * 32, "--json")
     assert unknown.returncode == 2, unknown.stderr
     with sqlite3.connect(path.parent / "journal.sqlite3") as connection:
         assert connection.execute("SELECT COUNT(*) FROM task_journal").fetchone() == (0,)
@@ -114,7 +115,7 @@ def test_sync_help_and_invalid_plan_ids_create_no_tasks(tmp_path: Path) -> None:
 def test_sync_plan_unknown_device_creates_no_task(tmp_path: Path) -> None:
     path = write_config(tmp_path / "runtime")
     migrate(path.parent / "journal.sqlite3")
-    result = cli(path, "sync", "plan", "--left-device", "pc", "--right-device", "missing", "--json")
+    result = cli(path, "catalog", "sync", "plan", "--left-device", "pc", "--right-device", "missing", "--json")
     assert result.returncode == 2, result.stderr
     assert "unknown device" in result.stderr
     with sqlite3.connect(path.parent / "journal.sqlite3") as connection:
@@ -128,7 +129,7 @@ def test_sync_inspect_reads_the_stored_plan_without_devices(tmp_path: Path) -> N
     plan = _plan()
     _seed_plan(database, plan)
 
-    result = cli(path, "sync", "inspect", plan.plan_id, "--json")
+    result = cli(path, "catalog", "sync", "inspect", plan.plan_id, "--json")
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     assert payload == {
@@ -140,7 +141,7 @@ def test_sync_inspect_reads_the_stored_plan_without_devices(tmp_path: Path) -> N
 def test_sync_apply_unknown_plan_is_invalid_and_creates_no_task(tmp_path: Path) -> None:
     path = write_config(tmp_path / "runtime")
     migrate(path.parent / "journal.sqlite3")
-    result = cli(path, "sync", "apply", "--plan-id", "e" * 32, "--json")
+    result = cli(path, "catalog", "sync", "apply", "--plan-id", "e" * 32, "--json")
     assert result.returncode == 2, result.stderr
     assert "unknown or unusable sync plan" in result.stderr
     with sqlite3.connect(path.parent / "journal.sqlite3") as connection:

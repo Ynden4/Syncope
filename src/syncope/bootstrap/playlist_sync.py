@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, cast
 
 from syncope.application.devices.ports import (
@@ -24,7 +25,7 @@ from syncope.application.playlists.sync.writer import (
     PublisherFactory,
 )
 from syncope.config.models import AppConfig
-from syncope.config.pairs import DirectoryPairsConfig
+from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig
 from syncope.config.pairs_store import PlaylistPairStore
 from syncope.domain.devices.models import Device, DeviceKind
 from syncope.domain.devices.ports import BaseDevice
@@ -43,7 +44,18 @@ def publisher_factory(device: Device, transport: BaseDevice) -> PlaylistReplaceP
     return transport.playlist_publisher()
 
 
-async def build_playlist_sync_service(
+@dataclass(frozen=True, slots=True)
+class PlaylistSyncStack:
+    """Reads, planner, facade and pair config shared with full sync."""
+
+    service: PlaylistSyncService
+    planner: PlaylistSyncPlanner
+    reads: PlaylistSyncReads
+    pairs: PlaylistPairsConfig
+    publisher_factory: PublisherFactory
+
+
+async def build_playlist_sync_stack(
     *,
     uow_factory: PlaylistSyncUnitOfWorkFactory,
     registry: DeviceRegistryProtocol,
@@ -55,7 +67,7 @@ async def build_playlist_sync_service(
     matching: MatchingService,
     directory_pairs: DirectoryPairsConfig,
     playlist_publisher_factory: PublisherFactory | None = None,
-) -> PlaylistSyncService:
+) -> PlaylistSyncStack:
     """Assemble reads, discovery, planning, execution and the application facade."""
     pair_config = await pair_store.load_or_empty()
     sync_reads = PlaylistSyncReads(
@@ -79,9 +91,12 @@ async def build_playlist_sync_service(
     async def persist_link(link: CreatedPairLink) -> None:
         await pair_store.persist_created_ref(link.expected, link.desired)
 
+    selected_publisher_factory = (
+        playlist_publisher_factory if playlist_publisher_factory is not None else publisher_factory
+    )
     writer = PlaylistSyncWriter(
         sync_reads,
-        playlist_publisher_factory if playlist_publisher_factory is not None else publisher_factory,
+        selected_publisher_factory,
         link_persister=persist_link,
     )
     executor = PlaylistSyncExecutor(
@@ -90,7 +105,46 @@ async def build_playlist_sync_service(
         writer,
         pairs_store=pair_store,
     )
-    return PlaylistSyncService(discovery, planner, executor, provider)
+    return PlaylistSyncStack(
+        service=PlaylistSyncService(discovery, planner, executor, provider),
+        planner=planner,
+        reads=sync_reads,
+        pairs=pair_config,
+        publisher_factory=selected_publisher_factory,
+    )
 
 
-__all__ = ["build_playlist_sync_service", "publisher_factory"]
+async def build_playlist_sync_service(
+    *,
+    uow_factory: PlaylistSyncUnitOfWorkFactory,
+    registry: DeviceRegistryProtocol,
+    provider: DeviceTransportProviderProtocol,
+    playlist_reader_factory: PlaylistReaderFactory,
+    playlist_policy: PlaylistScanPolicy,
+    pair_store: PlaylistPairStore,
+    config: AppConfig,
+    matching: MatchingService,
+    directory_pairs: DirectoryPairsConfig,
+    playlist_publisher_factory: PublisherFactory | None = None,
+) -> PlaylistSyncService:
+    stack = await build_playlist_sync_stack(
+        uow_factory=uow_factory,
+        registry=registry,
+        provider=provider,
+        playlist_reader_factory=playlist_reader_factory,
+        playlist_policy=playlist_policy,
+        pair_store=pair_store,
+        config=config,
+        matching=matching,
+        directory_pairs=directory_pairs,
+        playlist_publisher_factory=playlist_publisher_factory,
+    )
+    return stack.service
+
+
+__all__ = [
+    "PlaylistSyncStack",
+    "build_playlist_sync_service",
+    "build_playlist_sync_stack",
+    "publisher_factory",
+]

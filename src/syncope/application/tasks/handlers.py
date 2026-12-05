@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from syncope.application.dto.catalog import CatalogScanOutcome
+from syncope.application.dto.full_sync import FullSyncRunOutcome
 from syncope.application.dto.playlists import PlaylistScanOutcome
 from syncope.application.dto.sync import SyncApplyOutcome, SyncPlanOutcome
 from syncope.application.dto.tasks import (
@@ -59,6 +60,26 @@ class ResultHandlers:
         now: datetime,
     ) -> TaskOutcome:
         journal = uow.tasks
+        if succeeded and isinstance(result, FullSyncRunOutcome):
+            updated = replace(current.succeed(now, result.summary), progress=result.progress)
+            await journal.transition(
+                updated,
+                expected_state=current.state,
+                expected_version=current.version,
+                event=TaskEventDraft(
+                    event_type=TaskEventType.SUCCEEDED,
+                    timestamp=now,
+                    payload={
+                        "plan_id": result.plan_id,
+                        "actions_total": result.summary.actions_total,
+                        "completed": result.summary.completed,
+                        "partial": result.summary.partial,
+                        "deleted_tracks": result.summary.deleted_tracks,
+                        "complete": result.summary.complete,
+                    },
+                ),
+            )
+            return TaskOutcome(record=updated, result=result)
         if isinstance(result, PlaylistSyncPlanOutcome):
             duration = (now - (current.started_at or current.created_at)).total_seconds()
             plan = result.plan

@@ -20,6 +20,7 @@ from uuid import uuid4
 from syncope.application.devices.ports import DeviceRegistryProtocol, DeviceTransportProviderProtocol
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.errors import DeviceDisabledError, InvalidRequestError
+from syncope.application.evidence import HashingBudget, full_sha256
 from syncope.application.matching.ports import MatchingSideScope, MatchSide
 from syncope.application.matching.service import MatchingService
 from syncope.application.playlists.sync.discovery import (
@@ -35,6 +36,7 @@ from syncope.application.playlists.sync.merge import (
 )
 from syncope.application.playlists.sync.models import (
     AudioGuard,
+    CopyProjection,
     CreatedPairLink,
     DuplicateMode,
     DuplicateOccurrence,
@@ -65,7 +67,6 @@ from syncope.application.playlists.sync.reads import (
     TranslationContext,
     identity_scope,
 )
-from syncope.application.sync.evidence import HashingBudget, full_sha256
 from syncope.config.defaults import MASTER_BIDIRECTIONAL
 from syncope.config.models import AppConfig
 from syncope.config.pairs import (
@@ -512,8 +513,23 @@ class PlaylistSyncPlanner:
 
     # -------------------------------------------------------------------- plan
 
-    async def plan(self, preparation: PlaylistSyncPreparation) -> FrozenPlaylistPlan:
-        """Read both sides, merge, dedupe, render and seal the plan."""
+    async def plan(
+        self,
+        preparation: PlaylistSyncPreparation,
+        *,
+        projection: CopyProjection | None = None,
+        suppressed_path_keys: frozenset[tuple[str, str]] = frozenset(),
+        schema_version: int = 2,
+    ) -> FrozenPlaylistPlan:
+        """Read both sides, merge, dedupe, render and seal the plan.
+
+        `projection` maps catalog COPY tracks onto destinations that do not
+        exist yet; `suppressed_path_keys` removes cleanup lines that reference
+        files planned for deletion before catalog/audio resolution.
+        """
+        if schema_version not in (2, 3):
+            raise InvalidRequestError("playlist sync schema version must be 2 or 3")
+        projection = projection if projection is not None else CopyProjection()
         left_lease = await self._provider.acquire(preparation.left_entry)
         try:
             right_lease = await self._provider.acquire(preparation.right_entry)
@@ -558,6 +574,8 @@ class PlaylistSyncPlanner:
                     contexts,
                     budget,
                     hashing,
+                    projection,
+                    suppressed_path_keys,
                 )
                 pairs.append(pair_plan)
                 writes.extend(pair_writes)
@@ -578,6 +596,8 @@ class PlaylistSyncPlanner:
             config_fingerprint=preparation.config_fingerprint,
             pairs=tuple(pairs),
             writes=tuple(writes),
+            schema_version=3 if schema_version == 3 else 2,
+            algorithm_version=3 if schema_version == 3 else 2,
         )
 
     async def _synthetic_pairs(
@@ -725,6 +745,8 @@ class PlaylistSyncPlanner:
         contexts: Mapping[tuple[str, str], TranslationContext],
         budget: PlaylistReadBudget,
         hashing: HashingBudget,
+        projection: CopyProjection,
+        suppressed_path_keys: frozenset[tuple[str, str]],
     ) -> tuple[FrozenPairPlan, tuple[PlaylistWrite, ...]]:
         left_entry = preparation.left_entry
         right_entry = preparation.right_entry
@@ -765,8 +787,24 @@ class PlaylistSyncPlanner:
             identity_scope(left_entry.device, MatchSide.LOCAL),
             identity_scope(right_entry.device, MatchSide.REMOTE),
         )
-        left_copy = await self._read_side(left_entry, left_transport, left_location, budget, issues, scopes)
-        right_copy = await self._read_side(right_entry, right_transport, right_location, budget, issues, scopes)
+        left_copy = await self._read_side(
+            left_entry,
+            left_transport,
+            left_location,
+            budget,
+            issues,
+            scopes,
+            suppressed_path_keys,
+        )
+        right_copy = await self._read_side(
+            right_entry,
+            right_transport,
+            right_location,
+            budget,
+            issues,
+            scopes,
+            suppressed_path_keys,
+        )
         if left_copy is None and right_copy is None:
             return (
                 FrozenPairPlan(
@@ -807,6 +845,7 @@ class PlaylistSyncPlanner:
                 contexts,
                 issues,
                 hashing,
+                projection,
             )
         if frozen.source_config is not None and len(frozen.source_config.refs) < 2:
             issues.append(_issue("target_collision", right_entry.device_id, None))
@@ -835,12 +874,14 @@ class PlaylistSyncPlanner:
                     left_copy,
                     right_copy,
                     contexts,
+                    projection,
                 )
             else:
                 translated_left, translated_right = await self._peer_sequences(
                     left_copy,
                     right_copy,
                     contexts,
+                    projection,
                 )
         except (PlaylistTranslationError, MergeTranslationError) as exc:
             issues.append(
@@ -874,17 +915,21 @@ class PlaylistSyncPlanner:
                 occurrence.location
             )
         facts_by_key: dict[tuple[str, str], FileEvidence] = {}
+        projected_keys = {copy.location_key for copy in projection.copies}
         for device, transport in ((left_entry.device, left_transport), (right_entry.device, right_transport)):
             wanted = tuple(
                 location for (device_id, _), location in all_locations.items() if device_id == device.device_id.value
             )
             observed = await self._reads.observe_audio(device, transport, wanted)
             for location, fact in zip(wanted, observed, strict=True):
+                key = (device.device_id.value, location_keys(location).path_key)
                 if fact is None:
+                    if key in projected_keys:
+                        continue
                     issues.append(_issue("track_missing", device.device_id, None))
                     blocked = True
                     continue
-                facts_by_key[(device.device_id.value, location_keys(location).path_key)] = fact
+                facts_by_key[key] = fact
         if blocked:
             return (
                 FrozenPairPlan(
@@ -971,8 +1016,8 @@ class PlaylistSyncPlanner:
             audio_guards=tuple(
                 sorted(
                     (
-                        *self._audio_guards(final_left, facts_by_key),
-                        *self._audio_guards(final_right, facts_by_key),
+                        *self._audio_guards(final_left, facts_by_key, projection),
+                        *self._audio_guards(final_right, facts_by_key, projection),
                     ),
                     key=lambda guard: (
                         guard.fact.location.device_id.value,
@@ -1003,6 +1048,7 @@ class PlaylistSyncPlanner:
         budget: PlaylistReadBudget,
         issues: list[Issue],
         identity_scopes: Sequence[MatchingSideScope],
+        suppressed_path_keys: frozenset[tuple[str, str]],
     ) -> PlaylistCopy | None:
         try:
             return await self._reads.read_copy(
@@ -1011,6 +1057,7 @@ class PlaylistSyncPlanner:
                 location,
                 budget=budget,
                 identity_scopes=identity_scopes,
+                suppressed_path_keys=suppressed_path_keys,
             )
         except PlaylistCopyMissingError:
             issues.append(_issue("playlist_missing", entry.device_id, None))
@@ -1034,6 +1081,7 @@ class PlaylistSyncPlanner:
         contexts: Mapping[tuple[str, str], TranslationContext],
         issues: list[Issue],
         hashing: HashingBudget,
+        projection: CopyProjection,
     ) -> tuple[FrozenPairPlan, tuple[PlaylistWrite, ...]]:
         """Build a create action from the sole valid copy and a confirmed absent target."""
         if left_copy is not None:
@@ -1099,34 +1147,46 @@ class PlaylistSyncPlanner:
         try:
             for index, occurrence in enumerate(source_copy.occurrences):
                 translated.append(
-                    await self._reads.translate_occurrence(
+                    await _translate_or_project(
+                        self._reads,
                         occurrence,
                         context,
                         source_digest=source_copy.catalog_digests[index],
+                        projection=projection,
+                        destination_device_id=destination_device.device_id,
                     )
                 )
         except PlaylistTranslationError as exc:
             issues.append(_issue(getattr(exc, "code", "track_ambiguous"), None, None))
             return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
 
+        projected = tuple(translated)
         all_locations: dict[tuple[str, str], DeviceLocation] = {}
-        for occurrence in translated:
+        for occurrence in projected:
             all_locations[(occurrence.location.device_id.value, location_keys(occurrence.location).path_key)] = (
                 occurrence.location
             )
         wanted = tuple(all_locations.values())
+        occurrence_by_key = {
+            (occurrence.location.device_id.value, location_keys(occurrence.location).path_key): occurrence
+            for occurrence in projected
+        }
         observed = await self._reads.observe_audio(
             destination_device, right_transport if source_is_left else left_transport, wanted
         )
         facts_by_key: dict[tuple[str, str], FileEvidence] = {}
         for location, fact in zip(wanted, observed, strict=True):
             if fact is None:
+                key = (destination_device.device_id.value, location_keys(location).path_key)
+                occurrence = occurrence_by_key[key]
+                if projection.for_track(occurrence.track_id, destination_device.device_id) is not None:
+                    continue
                 issues.append(_issue("track_missing", destination_device.device_id, None))
                 return _created_pair_plan(frozen, source_copy, source_is_left, issues), ()
             facts_by_key[(destination_device.device_id.value, location_keys(location).path_key)] = fact
 
         result, blocked = await self._dedupe_side(
-            tuple(translated),
+            tuple(projected),
             destination_duplicates,
             destination_device,
             right_transport if source_is_left else left_transport,
@@ -1209,7 +1269,7 @@ class PlaylistSyncPlanner:
             duplicates=tuple(
                 replace(duplicate, device_id=destination_device.device_id) for duplicate in result.duplicates
             ),
-            audio_guards=tuple(self._audio_guards(result.occurrences, facts_by_key)),
+            audio_guards=tuple(self._audio_guards(result.occurrences, facts_by_key, projection)),
         )
         return pair_plan, (write,)
 
@@ -1221,6 +1281,7 @@ class PlaylistSyncPlanner:
         left_copy: PlaylistCopy,
         right_copy: PlaylistCopy,
         contexts: Mapping[tuple[str, str], TranslationContext],
+        projection: CopyProjection,
     ) -> tuple[tuple[TrackOccurrence, ...], tuple[TrackOccurrence, ...]]:
         assert frozen.leader_device_id is not None
         leader_is_left = frozen.leader_device_id == left_entry.device_id
@@ -1232,10 +1293,13 @@ class PlaylistSyncPlanner:
         translated: list[TrackOccurrence] = []
         for index, occurrence in enumerate(source_copy.occurrences):
             translated.append(
-                await self._reads.translate_occurrence(
+                await _translate_or_project(
+                    self._reads,
                     occurrence,
                     context,
                     source_digest=source_copy.catalog_digests[index],
+                    projection=projection,
+                    destination_device_id=destination_entry.device_id,
                 )
             )
         follower = tuple(translated)
@@ -1246,22 +1310,29 @@ class PlaylistSyncPlanner:
         left_copy: PlaylistCopy,
         right_copy: PlaylistCopy,
         contexts: Mapping[tuple[str, str], TranslationContext],
+        projection: CopyProjection,
     ) -> tuple[tuple[TrackOccurrence, ...], tuple[TrackOccurrence, ...]]:
         left_context = contexts[(left_copy.device.device_id.value, right_copy.device.device_id.value)]
         right_context = contexts[(right_copy.device.device_id.value, left_copy.device.device_id.value)]
         left_to_right: dict[int, TrackOccurrence] = {}
         right_to_left: dict[int, TrackOccurrence] = {}
         for index, occurrence in enumerate(left_copy.occurrences):
-            left_to_right[occurrence.line] = await self._reads.translate_occurrence(
+            left_to_right[occurrence.line] = await _translate_or_project(
+                self._reads,
                 occurrence,
                 left_context,
                 source_digest=left_copy.catalog_digests[index],
+                projection=projection,
+                destination_device_id=right_copy.device.device_id,
             )
         for index, occurrence in enumerate(right_copy.occurrences):
-            right_to_left[occurrence.line] = await self._reads.translate_occurrence(
+            right_to_left[occurrence.line] = await _translate_or_project(
+                self._reads,
                 occurrence,
                 right_context,
                 source_digest=right_copy.catalog_digests[index],
+                projection=projection,
+                destination_device_id=left_copy.device.device_id,
             )
 
         left_identity = [occurrence.track_id.value for occurrence in left_copy.occurrences]
@@ -1359,15 +1430,59 @@ class PlaylistSyncPlanner:
     def _audio_guards(
         sequence: Sequence[TrackOccurrence],
         facts_by_key: Mapping[tuple[str, str], FileEvidence],
+        projection: CopyProjection,
     ) -> tuple[AudioGuard, ...]:
         guards: dict[tuple[str, str], AudioGuard] = {}
         for occurrence in sequence:
             key = (occurrence.location.device_id.value, location_keys(occurrence.location).path_key)
             fact = facts_by_key.get(key)
-            if fact is None:
+            if fact is not None:
+                guards[key] = AudioGuard(fact=fact, track_id=occurrence.track_id)
                 continue
-            guards[key] = AudioGuard(fact=fact, track_id=occurrence.track_id)
+            projected = projection.for_track(occurrence.track_id, occurrence.location.device_id)
+            if projected is None:
+                continue
+            guards[key] = AudioGuard(
+                fact=FileEvidence(
+                    location=projected.target,
+                    size=projected.expected_size,
+                    modified_at=projected.expected_modified_at,
+                    sha256=projected.expected_sha256,
+                ),
+                track_id=occurrence.track_id,
+                projected=True,
+            )
         return tuple(guards[key] for key in sorted(guards))
+
+
+async def _translate_or_project(
+    reads: PlaylistSyncReads,
+    occurrence: TrackOccurrence,
+    context: TranslationContext,
+    *,
+    source_digest: str | None,
+    projection: CopyProjection,
+    destination_device_id: DeviceId,
+) -> TrackOccurrence:
+    """Use the sealed COPY target before any live destination lookup.
+
+    A future COPY has no destination file or catalog owner yet, so the normal
+    exact/matching translation cannot succeed; the sealed target is the only
+    legitimate destination.
+    """
+    projected = projection.for_track(occurrence.track_id, destination_device_id)
+    if projected is not None:
+        return TrackOccurrence(
+            location=projected.target,
+            track_id=occurrence.track_id,
+            line=occurrence.line,
+            extinf=occurrence.extinf,
+        )
+    return await reads.translate_occurrence(
+        occurrence,
+        context,
+        source_digest=source_digest,
+    )
 
 
 def _issue(

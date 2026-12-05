@@ -218,3 +218,35 @@ async def test_legacy_location_without_facts_has_no_observation(database: Databa
     loaded = await find(database, legacy.track_id)
     assert loaded.locations == frozenset({loc})
     assert loaded.observations == ()
+
+
+async def test_ingest_locations_attaches_and_updates_same_owner(database: Database) -> None:
+    source = make_track()
+    target = location(r"C:\Music\target.mp3", device="phone")
+    async with database.unit_of_work() as uow:
+        await uow.tracks.add_tracks([source])
+        first = await uow.catalog.ingest_locations(source.track_id, (observation(target, size=100),))
+        second = await uow.catalog.ingest_locations(source.track_id, (observation(target, size=200),))
+        await uow.commit()
+    assert first == 1
+    assert second == 0
+    async with database.unit_of_work() as uow:
+        owners = await uow.catalog.lookup_locations(
+            [(target.device_id, location_keys_from_raw(target.raw_path).path_key)]
+        )
+    assert owners
+    assert next(iter(owners.values())).track_id == source.track_id
+
+
+async def test_ingest_locations_rejects_a_different_owner(database: Database) -> None:
+    first = make_track(raw=r"C:\Music\first.mp3")
+    second = make_track(raw=r"C:\Music\second.mp3")
+    target = location(r"C:\Music\target.mp3", device="phone")
+    async with database.unit_of_work() as uow:
+        await uow.tracks.add_tracks([first, second])
+        await uow.catalog.ingest_locations(first.track_id, (observation(target),))
+        await uow.commit()
+    async with database.unit_of_work() as uow:
+        with pytest.raises(DuplicateLocationError):
+            await uow.catalog.ingest_locations(second.track_id, (observation(target),))
+        await uow.rollback()

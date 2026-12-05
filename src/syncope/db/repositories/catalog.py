@@ -17,12 +17,18 @@ from sqlalchemy.orm import selectinload
 
 from syncope.application.matching.ports import MatchingSideScope
 from syncope.db._paths import location_keys
+from syncope.db.errors import DuplicateLocationError, TrackNotFoundError
 from syncope.db.mappers.tracks import observation_values, track_scalar_values, track_to_domain, track_to_row
 from syncope.db.models.tracks import TrackLocationRow, TrackRow
 from syncope.db.repositories._integrity import raise_mapped
 from syncope.db.repositories._matching_scope import matching_location_predicate
 from syncope.domain.devices.models import DeviceId
-from syncope.domain.tracks.models import HASH_ALGORITHM_VERSION, Track
+from syncope.domain.tracks.models import (
+    HASH_ALGORITHM_VERSION,
+    Track,
+    TrackId,
+    TrackLocationObservation,
+)
 
 _DIGEST_CHUNK = 500
 
@@ -123,6 +129,68 @@ class SqlCatalogRepository:
             if len(track_ids) == 1:
                 unique.add(digest)
         return frozenset(unique)
+
+    async def ingest_locations(
+        self,
+        track_id: TrackId,
+        observations: Sequence[TrackLocationObservation],
+    ) -> int:
+        """Attach exact target observations to one existing catalog track.
+
+        A location already owned by another track is refused. Re-ingesting the
+        same owner updates the persisted facts idempotently. Returns the number
+        of newly inserted location rows.
+        """
+        if type(track_id) is not TrackId:
+            raise DuplicateLocationError("a full-sync target ingest requires a TrackId")
+        try:
+            exists = (
+                await self._session.execute(
+                    select(TrackRow.track_id).where(TrackRow.track_id == track_id.value).limit(1)
+                )
+            ).scalar_one_or_none()
+            if exists is None:
+                raise TrackNotFoundError(f"track not found: {track_id.value}")
+            inserted = 0
+            for observation in observations:
+                if type(observation) is not TrackLocationObservation:
+                    raise DuplicateLocationError("ingest observations must be TrackLocationObservation values")
+                keys = location_keys(observation.location)
+                row = (
+                    await self._session.execute(
+                        select(TrackLocationRow)
+                        .where(
+                            TrackLocationRow.device_id == observation.location.device_id.value,
+                            TrackLocationRow.path_key == keys.path_key,
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    row = TrackLocationRow(
+                        track_id=track_id.value,
+                        device_id=observation.location.device_id.value,
+                        path_key=keys.path_key,
+                        raw_path=observation.location.raw_path,
+                        platform=keys.platform,
+                        path_key_raw=keys.path_key_raw,
+                        path_key_folded=keys.path_key_folded,
+                    )
+                    for name, value in observation_values(observation).items():
+                        setattr(row, name, value)
+                    self._session.add(row)
+                    inserted += 1
+                    continue
+                if row.track_id != track_id.value:
+                    raise DuplicateLocationError(
+                        f"location {observation.location.device_id.value}:{keys.path_key} belongs to another track"
+                    )
+                for name, value in observation_values(observation).items():
+                    setattr(row, name, value)
+            await self._session.flush()
+            return inserted
+        except SQLAlchemyError as exc:
+            raise_mapped(exc, operation="ingest full-sync locations")
 
     async def apply_batch(self, created: Sequence[Track], updated: Sequence[Track]) -> None:
         """Insert new tracks and update existing metadata/observations in place."""

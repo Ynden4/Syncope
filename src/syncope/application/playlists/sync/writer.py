@@ -17,7 +17,9 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from syncope.application.dto.devices import DeviceEntry
+from syncope.application.evidence import HashingBudget
 from syncope.application.playlists.sync.models import (
+    AudioGuard,
     CreatedPairLink,
     FrozenPlaylistPlan,
     MissingPlaylistTarget,
@@ -29,7 +31,6 @@ from syncope.application.playlists.sync.models import (
     PlaylistWriteKind,
 )
 from syncope.application.playlists.sync.reads import PlaylistSyncReads, PlaylistTargetState
-from syncope.application.sync.evidence import HashingBudget
 from syncope.domain.devices.models import Device, DeviceId
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition
@@ -84,6 +85,7 @@ type PublisherFactory = Callable[[Device, BaseDevice], PlaylistReplacePublisherP
 type StartCallback = Callable[[int, PlaylistWrite, bytes | None], Awaitable[None]]
 type FinishCallback = Callable[[int, ApplyStepOutcome], Awaitable[None]]
 type LinkPersister = Callable[[CreatedPairLink], Awaitable[None]]
+type ProjectedGuardVerifier = Callable[[AudioGuard], Awaitable[bool]]
 
 
 class PlaylistSyncWriter:
@@ -95,10 +97,12 @@ class PlaylistSyncWriter:
         publisher_factory: PublisherFactory,
         *,
         link_persister: LinkPersister | None = None,
+        projected_guard_verifier: ProjectedGuardVerifier | None = None,
     ) -> None:
         self._reads = reads
         self._publisher_factory = publisher_factory
         self._link_persister = link_persister
+        self._projected_guard_verifier = projected_guard_verifier
 
     async def apply(
         self,
@@ -158,8 +162,7 @@ class PlaylistSyncWriter:
             if pair.pair_id not in writable_pairs:
                 continue
             for guard in pair.audio_guards:
-                _device_entry, device, transport = self._device(devices, guard.fact.location.device_id)
-                if not await self._reads.verify_audio_guard(guard, device, transport, hashing=budget):
+                if not await self._verify_audio_guard(guard, devices, budget):
                     return await self._fail_all(writes, "playlist_plan_stale", on_finish)
         for write in writes:
             if write.kind is PlaylistWriteKind.CREATE:
@@ -245,10 +248,22 @@ class PlaylistSyncWriter:
                 if pair.pair_id not in done_pairs:
                     continue
                 for guard in pair.audio_guards:
-                    _device_entry, device, transport = self._device(devices, guard.fact.location.device_id)
-                    if not await self._reads.verify_audio_guard(guard, device, transport, hashing=budget):
+                    if not await self._verify_audio_guard(guard, devices, budget):
                         raise PlaylistPlanStaleError(f"playlist audio postcheck failed for {pair.pair_id!r}")
         return tuple(outcome for outcome in outcomes if outcome is not None)
+
+    async def _verify_audio_guard(
+        self,
+        guard: AudioGuard,
+        devices: Mapping[DeviceId, tuple[DeviceEntry, BaseDevice]],
+        budget: HashingBudget,
+    ) -> bool:
+        if guard.projected:
+            if self._projected_guard_verifier is None:
+                return False
+            return await self._projected_guard_verifier(guard)
+        _device_entry, device, transport = self._device(devices, guard.fact.location.device_id)
+        return await self._reads.verify_audio_guard(guard, device, transport, hashing=budget)
 
     async def _verify_published(
         self,
@@ -483,5 +498,6 @@ __all__ = [
     "PlaylistCreatePublisherProtocol",
     "PlaylistReplacePublisherProtocol",
     "PlaylistSyncWriter",
+    "ProjectedGuardVerifier",
     "PublisherFactory",
 ]

@@ -49,6 +49,9 @@ SYNC_PAYLOAD_VERSION = 1
 PLAYLIST_SYNC_PAYLOAD_VERSION = 1
 """Version of the playlist discovery/planning/apply payloads."""
 
+FULL_SYNC_PAYLOAD_VERSION = 1
+"""Version of the full-sync context/progress/summary payloads."""
+
 MAX_DIAGNOSTICS = 100
 MAX_MESSAGE_LENGTH = 300
 MAX_ERROR_MESSAGE_LENGTH = 500
@@ -110,11 +113,22 @@ class TaskKind(StrEnum):
     CATALOG_SCAN = "catalog_scan"
     PLAYLIST_SCAN = "playlist_scan"
     MATCHING = "matching"
-    SYNC_PLAN = "sync_plan"
-    SYNC_APPLY = "sync_apply"
+    CATALOG_SYNC_PLAN = "catalog_sync_plan"
+    CATALOG_SYNC_APPLY = "catalog_sync_apply"
     PLAYLIST_DISCOVER = "playlist_discover"
     PLAYLIST_SYNC_PLAN = "playlist_sync_plan"
     PLAYLIST_SYNC_APPLY = "playlist_sync_apply"
+    FULL_SYNC = "full_sync"
+
+    @classmethod
+    def from_stored(cls, value: str) -> TaskKind:
+        """Decode a persisted kind, including legacy pre-rename sync names."""
+        legacy = {
+            "sync_plan": cls.CATALOG_SYNC_PLAN,
+            "sync_apply": cls.CATALOG_SYNC_APPLY,
+        }
+        mapped = legacy.get(value)
+        return mapped if mapped is not None else cls(value)
 
     @property
     def payload_version(self) -> int:
@@ -125,10 +139,12 @@ class TaskKind(StrEnum):
             return PLAYLIST_PAYLOAD_VERSION
         if self is TaskKind.MATCHING:
             return MATCHING_PAYLOAD_VERSION
-        if self in (TaskKind.SYNC_PLAN, TaskKind.SYNC_APPLY):
+        if self in (TaskKind.CATALOG_SYNC_PLAN, TaskKind.CATALOG_SYNC_APPLY):
             return SYNC_PAYLOAD_VERSION
         if self in (TaskKind.PLAYLIST_DISCOVER, TaskKind.PLAYLIST_SYNC_PLAN, TaskKind.PLAYLIST_SYNC_APPLY):
             return PLAYLIST_SYNC_PAYLOAD_VERSION
+        if self is TaskKind.FULL_SYNC:
+            return FULL_SYNC_PAYLOAD_VERSION
         return PAYLOAD_VERSION
 
 
@@ -334,6 +350,7 @@ class TaskPage:
 
 __all__ = [
     "CATALOG_PAYLOAD_VERSION",
+    "FULL_SYNC_PAYLOAD_VERSION",
     "MATCHING_PAYLOAD_VERSION",
     "MAX_CATALOG_BATCH",
     "MAX_DIAGNOSTICS",

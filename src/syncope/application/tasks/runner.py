@@ -6,20 +6,22 @@ import asyncio
 import logging
 
 from syncope.application.catalog.ports import CatalogExecutorProtocol
+from syncope.application.catalog_sync.ports import SyncTaskExecutorProtocol
 from syncope.application.devices.ports import DeviceTransportProviderProtocol, TransportLeaseProtocol
 from syncope.application.dto.tasks import (
+    FullSyncTaskContext,
     SyncTaskContext,
     TaskError,
     TaskKind,
     bounded_text,
 )
 from syncope.application.errors import ExecutorStateError
+from syncope.application.full_sync.ports import FullSyncTaskExecutorProtocol
 from syncope.application.matching.ports import MatchingExecutorProtocol
 from syncope.application.playlists.ports import PlaylistExecutorProtocol
 from syncope.application.playlists.sync.ports import (
     PlaylistSyncTaskExecutorProtocol,
 )
-from syncope.application.sync.ports import SyncTaskExecutorProtocol
 from syncope.application.tasks.diagnostics import (
     catalog_error,
     journal_error,
@@ -53,6 +55,7 @@ class TaskRunner:
         matching: MatchingExecutorProtocol | None,
         sync: SyncTaskExecutorProtocol | None,
         playlist_sync: PlaylistSyncTaskExecutorProtocol | None,
+        full_sync: FullSyncTaskExecutorProtocol | None,
         progress: ProgressReporter,
         lifecycle: TaskLifecycle,
     ) -> None:
@@ -63,6 +66,7 @@ class TaskRunner:
         self._matching = matching
         self._sync = sync
         self._playlist_sync = playlist_sync
+        self._full_sync = full_sync
         self._progress = progress
         self._lifecycle = lifecycle
 
@@ -75,11 +79,12 @@ class TaskRunner:
         catalog_task = execution.record.kind is TaskKind.CATALOG_SCAN
         playlist_task = execution.record.kind is TaskKind.PLAYLIST_SCAN
         matching_task = execution.record.kind is TaskKind.MATCHING
-        sync_plan_task = execution.record.kind is TaskKind.SYNC_PLAN
-        sync_apply_task = execution.record.kind is TaskKind.SYNC_APPLY
+        sync_plan_task = execution.record.kind is TaskKind.CATALOG_SYNC_PLAN
+        sync_apply_task = execution.record.kind is TaskKind.CATALOG_SYNC_APPLY
         playlist_discover_task = execution.record.kind is TaskKind.PLAYLIST_DISCOVER
         playlist_plan_task = execution.record.kind is TaskKind.PLAYLIST_SYNC_PLAN
         playlist_apply_task = execution.record.kind is TaskKind.PLAYLIST_SYNC_APPLY
+        full_sync_task = execution.record.kind is TaskKind.FULL_SYNC
         managed_task = catalog_task or playlist_task
         try:
             if self._limiter is not None:
@@ -94,7 +99,25 @@ class TaskRunner:
                     else None
                 )
                 try:
-                    if playlist_discover_task:
+                    if full_sync_task:
+                        if self._full_sync is None:
+                            raise ExecutorStateError("full sync is unavailable in this runtime")
+                        context = execution.record.context
+                        if not isinstance(context, FullSyncTaskContext):
+                            raise ExecutorStateError("full sync requires a full-sync context")
+                        full_sync_outcome = await self._full_sync.execute(
+                            execution.record.task_id,
+                            context,
+                            on_progress=self._progress.full_sync_callback(execution),
+                            is_stopping=lambda: execution.finalizing,
+                        )
+                        result = full_sync_outcome
+                        if full_sync_outcome.error is not None:
+                            failure = full_sync_outcome.error
+                        else:
+                            succeeded = True
+                        execution.finalizing = True
+                    elif playlist_discover_task:
                         if self._playlist_sync is None or execution.playlist_sync_entries is None:
                             raise ExecutorStateError("playlist discovery is unavailable in this runtime")
                         left_entry, right_entry = execution.playlist_sync_entries
@@ -266,6 +289,11 @@ class TaskRunner:
                 failure = matching_error(exc)
             elif playlist_discover_task or playlist_plan_task or playlist_apply_task:
                 failure = TaskError(code="playlist_plan_invalid", message=bounded_text(str(exc), 500))
+            elif full_sync_task:
+                failure = TaskError(
+                    code="full_sync_failed",
+                    message=bounded_text(str(exc) or type(exc).__name__, 500),
+                )
             elif sync_plan_task or sync_apply_task:
                 failure = sync_error(exc)
             else:

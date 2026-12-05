@@ -184,12 +184,20 @@ class SqlPlaylistSyncRepository:
 
     async def get(self, plan_id: str) -> StoredPlaylistSyncPlan | None:
         """Decode a usable plan; corrupt artifacts and non-successful planning refuse."""
+        return await self._load(plan_id, require_succeeded=True)
+
+    async def get_for_apply(self, plan_id: str) -> StoredPlaylistSyncPlan | None:
+        """Load a subplan claimed by a full-sync task whose planning is not terminal yet."""
+        return await self._load(plan_id, require_succeeded=False)
+
+    async def _load(self, plan_id: str, *, require_succeeded: bool) -> StoredPlaylistSyncPlan | None:
         row = await self._session.get(PlaylistSyncPlanRow, plan_id)
         if row is None:
             return None
-        plan_task = await self._session.get(TaskJournalRow, row.plan_task_id)
-        if plan_task is None or plan_task.state != TaskState.SUCCEEDED.value:
-            return None
+        if require_succeeded:
+            plan_task = await self._session.get(TaskJournalRow, row.plan_task_id)
+            if plan_task is None or plan_task.state != TaskState.SUCCEEDED.value:
+                return None
         if _digest(row.artifact.encode("utf-8")) != row.artifact_sha256:
             raise PlaylistPlanInvalidError(f"stored playlist sync plan digest does not match: {plan_id}")
         try:
@@ -212,10 +220,39 @@ class SqlPlaylistSyncRepository:
 
     async def claim(self, plan_id: str, apply_task_id: TaskId, action_count: int | None = None) -> bool:
         """Conditionally bind one apply task and ensure initial pending steps."""
+        return await self._claim(
+            plan_id,
+            apply_task_id,
+            action_count,
+            require_succeeded=True,
+        )
+
+    async def claim_for_full_sync(
+        self,
+        plan_id: str,
+        apply_task_id: TaskId,
+        action_count: int | None = None,
+    ) -> bool:
+        """Claim a subplan for the full-sync task that is still planning/running."""
+        return await self._claim(
+            plan_id,
+            apply_task_id,
+            action_count,
+            require_succeeded=False,
+        )
+
+    async def _claim(
+        self,
+        plan_id: str,
+        apply_task_id: TaskId,
+        action_count: int | None,
+        *,
+        require_succeeded: bool,
+    ) -> bool:
         row = await self._session.get(PlaylistSyncPlanRow, plan_id)
         if row is None or row.apply_task_id is not None:
             return False
-        stored = await self.get(plan_id)
+        stored = await self._load(plan_id, require_succeeded=require_succeeded)
         if stored is None:
             return False
         expected_actions = len(stored.plan.writes) if action_count is None else action_count

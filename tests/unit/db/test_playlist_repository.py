@@ -13,6 +13,7 @@ from syncope.db.errors import (
     PlaylistLocationConflictError,
     PlaylistNotFoundError,
 )
+from syncope.domain.paths.models import location_keys_from_raw
 from syncope.domain.playlists.filters import (
     FormatPlaylistFilter,
     NamePlaylistFilter,
@@ -376,3 +377,34 @@ async def test_find_returns_detached_objects(database: Database) -> None:
 
     assert found.tracks.tracks[0].tags.artist == "Artist"
     assert found.tracks.tracks[0].locations == track.locations
+
+
+async def test_references_outside_selected_playlist_copies(database: Database) -> None:
+    track = make_track(filename="one.mp3", track_id=TrackId("one"))
+    selected = make_playlist(
+        filename="selected.m3u8",
+        tracks=TrackList([track]),
+        location=make_location("pc", r"C:\Music\Lists\selected.m3u8"),
+    )
+    outside = make_playlist(
+        filename="outside.m3u8",
+        tracks=TrackList([track]),
+        location=make_location("phone", "/storage/emulated/0/Music/Lists/outside.m3u8"),
+    )
+    await add_tracks(database, track)
+    await add_playlists(database, selected, outside)
+    selected_key = (
+        selected.location.device_id.value,
+        location_keys_from_raw(selected.location.raw_path).path_key,
+    )
+    async with database.unit_of_work() as unit:
+        outside_ids = await unit.playlists.track_ids_referenced_outside(
+            (track.track_id,),
+            excluded_locations=(selected_key,),
+        )
+        inside_ids = await unit.playlists.track_ids_referenced_in(
+            (track.track_id,),
+            locations=(selected_key,),
+        )
+    assert outside_ids == frozenset({track.track_id.value})
+    assert inside_ids == frozenset({track.track_id.value})

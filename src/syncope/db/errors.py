@@ -55,6 +55,10 @@ class MissingTrackReferenceError(DataIntegrityError):
     """Raised when a playlist references a track that is not catalogued."""
 
 
+class FullSyncRunError(DataIntegrityError):
+    """Raised when a full-sync run ledger write is invalid or stale."""
+
+
 class UnsupportedTrackFilterError(DatabaseError):
     """Raised when a track filter cannot be translated by this adapter."""
 

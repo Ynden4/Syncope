@@ -41,8 +41,9 @@ class TaskJournalRow(Base):
             name="state_valid",
         ),
         CheckConstraint(
-            "kind IN ('device_scan', 'catalog_scan', 'playlist_scan', 'matching', 'sync_plan', 'sync_apply', "
-            "'playlist_discover', 'playlist_sync_plan', 'playlist_sync_apply')",
+            "kind IN ('device_scan', 'catalog_scan', 'playlist_scan', 'matching', "
+            "'catalog_sync_plan', 'catalog_sync_apply', "
+            "'playlist_discover', 'playlist_sync_plan', 'playlist_sync_apply', 'full_sync')",
             name="kind_valid",
         ),
         CheckConstraint("version >= 1", name="version_positive"),

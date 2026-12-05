@@ -21,6 +21,12 @@ from syncope.application.errors import (
     SyncPlanConsumedError,
     TaskJournalError,
 )
+from syncope.application.full_sync.errors import (
+    FullSyncApplyError,
+    FullSyncPlanInvalidError,
+    FullSyncPlanningError,
+    FullSyncPlanStaleError,
+)
 from syncope.application.playlists.sync.discovery import DiscoveryLimitError
 from syncope.application.playlists.sync.models import (
     PlaylistSyncPlanConsumedError,
@@ -39,6 +45,14 @@ def _exit_code(exc: BaseException) -> int:
     if isinstance(exc, (SyncPlanConsumedError, PlaylistSyncPlanConsumedError, PlaylistSyncPlanNotFoundError)):
         return render.EXIT_INVALID
     if isinstance(exc, DiscoveryLimitError):
+        return render.EXIT_PARTIAL
+    if isinstance(exc, FullSyncApplyError):
+        return render.EXIT_PARTIAL if exc.partial else render.EXIT_FAILURE
+    if isinstance(exc, (FullSyncPlanStaleError, FullSyncPlanInvalidError)):
+        return render.EXIT_PARTIAL
+    if isinstance(exc, FullSyncPlanningError):
+        if exc.code in ("playlist_pair_invalid", "sync_delete_confirmation_required"):
+            return render.EXIT_INVALID
         return render.EXIT_PARTIAL
     if isinstance(
         exc,

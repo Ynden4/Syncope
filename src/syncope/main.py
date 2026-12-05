@@ -32,6 +32,7 @@ from syncope.ui.cli.commands.deletion import (
     _delete_track_device,
 )
 from syncope.ui.cli.commands.devices import _devices_list, _devices_show
+from syncope.ui.cli.commands.full_sync import _full_sync_run
 from syncope.ui.cli.commands.matching import _matching_run
 from syncope.ui.cli.commands.playlist_sync import (
     _playlists_discover,
@@ -77,9 +78,10 @@ _HANDLERS = {
     ("delete", "db-track"): _delete_db_track,
     ("delete", "db-playlist"): _delete_db_playlist,
     ("matching", "run"): _matching_run,
-    ("sync", "plan"): _sync_plan,
-    ("sync", "apply"): _sync_apply,
-    ("sync", "inspect"): _sync_inspect,
+    ("sync", "run"): _full_sync_run,
+    ("catalog-sync", "plan"): _sync_plan,
+    ("catalog-sync", "apply"): _sync_apply,
+    ("catalog-sync", "inspect"): _sync_inspect,
     ("tasks", "list"): _tasks_list,
     ("tasks", "show"): _tasks_show,
     ("tasks", "journal"): _tasks_journal,
@@ -104,6 +106,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "playlists" and getattr(args, "subcommand", None) == "sync":
         handler = _HANDLERS[("playlists-sync", args.action)]
+    elif args.command == "catalog" and getattr(args, "subcommand", None) == "sync":
+        handler = _HANDLERS[("catalog-sync", args.action)]
+    elif args.command == "sync":
+        handler = _HANDLERS[("sync", args.action)]
     else:
         handler = _HANDLERS[(args.command, getattr(args, "subcommand", None))]
     try:

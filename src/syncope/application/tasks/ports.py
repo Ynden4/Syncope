@@ -7,12 +7,14 @@ for the sake of the pre-existing track/playlist unit of work.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Protocol, Self
 
+from syncope.application.catalog_sync.ports import SyncPlanRepositoryProtocol
 from syncope.application.dto.tasks import (
     CatalogTaskProgress,
+    FullSyncTaskProgress,
     MatchingTaskProgress,
     PlaylistSyncTaskProgress,
     PlaylistTaskProgress,
@@ -27,10 +29,11 @@ from syncope.application.dto.tasks import (
     TaskRecord,
     TaskState,
 )
+from syncope.application.full_sync.ports import FullSyncRepositoryProtocol
 from syncope.application.playlists.sync.models import PlaylistSyncRepositoryProtocol
 from syncope.application.playlists.sync.ports import PlaylistDiscoveryRepositoryProtocol
-from syncope.application.sync.ports import SyncPlanRepositoryProtocol
 from syncope.domain.devices.models import DeviceId
+from syncope.domain.tracks.models import Track, TrackId, TrackLocationObservation
 
 
 class TaskJournalProtocol(Protocol):
@@ -81,6 +84,7 @@ class TaskJournalProtocol(Protocol):
             | MatchingTaskProgress
             | SyncTaskProgress
             | PlaylistSyncTaskProgress
+            | FullSyncTaskProgress
         ),
         now: datetime,
     ) -> bool:
@@ -119,6 +123,38 @@ class TaskJournalProtocol(Protocol):
         ...
 
 
+class FullSyncCatalogCleanupProtocol(Protocol):
+    """Catalog reads and writes needed by the final full-sync transaction."""
+
+    async def lookup_locations(
+        self,
+        keys: list[tuple[DeviceId, str]],
+    ) -> Mapping[tuple[str, str], Track]: ...
+
+    async def ingest_locations(
+        self,
+        track_id: TrackId,
+        observations: tuple[TrackLocationObservation, ...],
+    ) -> int: ...
+
+
+class FullSyncDeletionCleanupProtocol(Protocol):
+    """Track deletion needed by the final full-sync transaction."""
+
+    async def hard_delete_tracks(self, track_ids: tuple[TrackId, ...]) -> int: ...
+
+
+class FullSyncPlaylistCleanupProtocol(Protocol):
+    """Playlist reference recheck needed before the final commit."""
+
+    async def track_ids_referenced_outside(
+        self,
+        track_ids: tuple[TrackId, ...],
+        *,
+        excluded_locations: tuple[tuple[str, str], ...] = (),
+    ) -> frozenset[str]: ...
+
+
 class TaskUnitOfWorkProtocol(Protocol):
     """One short transaction; external I/O never happens inside it."""
 
@@ -126,6 +162,10 @@ class TaskUnitOfWorkProtocol(Protocol):
     sync: SyncPlanRepositoryProtocol
     playlist_sync: PlaylistSyncRepositoryProtocol
     playlist_discovery: PlaylistDiscoveryRepositoryProtocol
+    full_sync: FullSyncRepositoryProtocol
+    catalog: FullSyncCatalogCleanupProtocol
+    deletion: FullSyncDeletionCleanupProtocol
+    playlists: FullSyncPlaylistCleanupProtocol
 
     async def __aenter__(self) -> Self: ...
 

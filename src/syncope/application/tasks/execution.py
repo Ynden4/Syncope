@@ -6,12 +6,15 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
+from syncope.application.catalog_sync.ports import StoredSyncPlan
 from syncope.application.dto.catalog import CatalogScanOutcome
 from syncope.application.dto.devices import DeviceEntry
+from syncope.application.dto.full_sync import FullSyncRunOutcome
 from syncope.application.dto.playlists import PlaylistScanOutcome
 from syncope.application.dto.sync import SyncApplyOutcome, SyncPlanOutcome
 from syncope.application.dto.tasks import (
     CatalogTaskProgress,
+    FullSyncTaskProgress,
     MatchingTaskProgress,
     PlaylistSyncTaskProgress,
     PlaylistTaskProgress,
@@ -29,7 +32,6 @@ from syncope.application.playlists.sync.ports import (
     PlaylistSyncInspectOutcome,
     PlaylistSyncPlanOutcome,
 )
-from syncope.application.sync.ports import StoredSyncPlan
 from syncope.domain.devices.scan import ScanResult
 
 type ProgressPresenter = Callable[
@@ -48,6 +50,7 @@ type TaskResult = (
     | PlaylistDiscoveryOutcome
     | PlaylistSyncApplyOutcome
     | PlaylistSyncInspectOutcome
+    | FullSyncRunOutcome
     | None
 )
 type TaskLatestProgress = (
@@ -57,6 +60,7 @@ type TaskLatestProgress = (
     | MatchingTaskProgress
     | SyncTaskProgress
     | PlaylistSyncTaskProgress
+    | FullSyncTaskProgress
 )
 
 

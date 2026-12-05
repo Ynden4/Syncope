@@ -53,6 +53,8 @@ async def verify_schema(database: Database) -> None:
             "playlist_sync_duplicates",
             "playlist_sync_issues",
             "playlist_scan_reports",
+            "full_sync_runs",
+            "full_sync_actions",
         }
         if not required <= tables:
             raise SchemaMismatchError(

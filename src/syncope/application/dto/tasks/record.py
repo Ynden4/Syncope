@@ -23,6 +23,11 @@ from syncope.application.dto.tasks.catalog import (
     CatalogTaskProgress,
     CatalogTaskSummary,
 )
+from syncope.application.dto.tasks.full_sync import (
+    FullSyncTaskContext,
+    FullSyncTaskProgress,
+    FullSyncTaskSummary,
+)
 from syncope.application.dto.tasks.matching import (
     MatchingTaskContext,
     MatchingTaskProgress,
@@ -61,6 +66,7 @@ class TaskRecord:
         | MatchingTaskContext
         | SyncTaskContext
         | PlaylistSyncTaskContext
+        | FullSyncTaskContext
     )
     started_at: datetime | None = None
     finished_at: datetime | None = None
@@ -71,6 +77,7 @@ class TaskRecord:
         | MatchingTaskProgress
         | SyncTaskProgress
         | PlaylistSyncTaskProgress
+        | FullSyncTaskProgress
         | None
     ) = None
     summary: (
@@ -80,6 +87,7 @@ class TaskRecord:
         | MatchingTaskSummary
         | SyncTaskSummary
         | PlaylistSyncTaskSummary
+        | FullSyncTaskSummary
         | None
     ) = None
     error: TaskError | None = None
@@ -126,14 +134,21 @@ class TaskRecord:
                     raise InvalidTaskDataError("playlist planning tasks require save=false and no plan id")
             elif self.context.save or self.context.plan_id is None:
                 raise InvalidTaskDataError("playlist apply tasks require save=false and a plan id")
-        elif self.kind in (TaskKind.SYNC_PLAN, TaskKind.SYNC_APPLY):
+        elif self.kind is TaskKind.FULL_SYNC:
+            if not isinstance(self.context, FullSyncTaskContext):
+                raise InvalidTaskDataError("full-sync tasks require a full-sync context")
+            if self.progress is not None and not isinstance(self.progress, FullSyncTaskProgress):
+                raise InvalidTaskDataError("full-sync tasks require full-sync progress")
+            if self.summary is not None and not isinstance(self.summary, FullSyncTaskSummary):
+                raise InvalidTaskDataError("full-sync tasks require a full-sync summary")
+        elif self.kind in (TaskKind.CATALOG_SYNC_PLAN, TaskKind.CATALOG_SYNC_APPLY):
             if not isinstance(self.context, SyncTaskContext):
                 raise InvalidTaskDataError("sync tasks require a sync context")
             if self.progress is not None and not isinstance(self.progress, SyncTaskProgress):
                 raise InvalidTaskDataError("sync tasks require sync progress")
             if self.summary is not None and not isinstance(self.summary, SyncTaskSummary):
                 raise InvalidTaskDataError("sync tasks require sync summary")
-            if self.kind is TaskKind.SYNC_APPLY and (
+            if self.kind is TaskKind.CATALOG_SYNC_APPLY and (
                 self.context.source_fingerprint is None or self.context.target_fingerprint is None
             ):
                 raise InvalidTaskDataError("sync apply tasks require both sealed side fingerprints")
@@ -174,6 +189,7 @@ class TaskRecord:
             | MatchingTaskSummary
             | SyncTaskSummary
             | PlaylistSyncTaskSummary
+            | FullSyncTaskSummary
         ),
     ) -> TaskRecord:
         """`running -> succeeded` with the final summary."""

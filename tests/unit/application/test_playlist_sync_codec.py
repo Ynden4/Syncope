@@ -280,3 +280,28 @@ def test_discovery_report_rejects_noncanonical_and_tampered_payloads() -> None:
     noncanonical = json.dumps(payload, ensure_ascii=False, sort_keys=False, indent=2)
     with pytest.raises(DiscoveryReportInvalidError):
         decode_discovery_report(noncanonical)
+
+
+def test_schema3_round_trip_keeps_write_fields_and_projected_guards() -> None:
+    plan = full_plan()
+    pair = replace(
+        plan.pairs[0],
+        audio_guards=(
+            AudioGuard(
+                fact=fact("phone", "/storage/emulated/0/Music/A.flac"),
+                track_id=TrackId("track-a"),
+                projected=True,
+            ),
+        ),
+    )
+    plan = replace(
+        plan,
+        pairs=(pair,),
+        schema_version=3,
+        algorithm_version=3,
+    )
+    artifact = encode_plan(plan)
+    decoded = decode_plan(artifact)
+    assert decoded == plan
+    assert decoded.writes[0].kind is plan.writes[0].kind
+    assert decoded.pairs[0].audio_guards[0].projected is True

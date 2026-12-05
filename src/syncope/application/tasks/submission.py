@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 from syncope.application.catalog.ports import CatalogExecutorProtocol
+from syncope.application.catalog_sync.ports import SyncTaskExecutorProtocol
 from syncope.application.devices.ports import (
     DeviceRegistryProtocol,
     DeviceTransportProviderProtocol,
@@ -17,6 +19,8 @@ from syncope.application.dto.tasks import (
     PLAYLIST_PAYLOAD_VERSION,
     CatalogTaskContext,
     CatalogTaskProgress,
+    FullSyncTaskContext,
+    FullSyncTaskProgress,
     MatchingTaskContext,
     MatchingTaskProgress,
     PlaylistSyncTaskContext,
@@ -36,14 +40,15 @@ from syncope.application.errors import (
     DeviceDisabledError,
     DeviceNotRunnableError,
     ExecutorStateError,
+    InvalidTaskDataError,
     TaskJournalError,
 )
+from syncope.application.full_sync.models import FullSyncPlan
 from syncope.application.matching.ports import MatchingExecutorProtocol
 from syncope.application.playlists.ports import PlaylistExecutorProtocol
 from syncope.application.playlists.sync.ports import (
     PlaylistSyncTaskExecutorProtocol,
 )
-from syncope.application.sync.ports import SyncTaskExecutorProtocol
 from syncope.application.tasks.contexts import (
     catalog_context,
     playlist_context,
@@ -107,7 +112,12 @@ class TaskSubmissionService(SyncTaskSubmissions):
         async with self._submission_lock:
             self._closing = True
 
-    def validate_scan(self, device_id: DeviceId) -> DeviceEntry:
+    def validate_scan(
+        self,
+        device_id: DeviceId,
+        *,
+        allowed_reservation: TaskId | None = None,
+    ) -> DeviceEntry:
         """Reject invalid requests before any task is created."""
         if self._closing:
             raise ExecutorStateError("the task manager is shutting down")
@@ -121,7 +131,8 @@ class TaskSubmissionService(SyncTaskSubmissions):
         reason = self._transports.unavailable_reason(entry)
         if reason is not None:
             raise DeviceNotRunnableError(f"device {device_id.value!r} cannot be scanned: {reason}")
-        if device_id in self._reservations:
+        reserved_by = self._reservations.get(device_id)
+        if reserved_by is not None and reserved_by != allowed_reservation:
             raise DeviceBusyError(f"device {device_id.value!r} is reserved by another task")
         for execution in self._executions.values():
             if (
@@ -377,6 +388,133 @@ class TaskSubmissionService(SyncTaskSubmissions):
         self._start(task_id, execution, "syncope-matching")
         return record
 
+    async def preplan_full_sync(
+        self,
+        plan_id: str,
+        left_device_id: DeviceId,
+        right_device_id: DeviceId,
+        build: Callable[[DeviceEntry, DeviceEntry], Awaitable[FullSyncPlan]],
+    ) -> FullSyncPlan:
+        """Reserve both devices and build the sealed plan without a task row."""
+        async with self._submission_lock:
+            if self._closing:
+                raise ExecutorStateError("the task manager is shutting down")
+            left = self.validate_scan(left_device_id)
+            right = self.validate_scan(right_device_id)
+            task_id = TaskId(plan_id)
+            self._reserve((left_device_id, right_device_id), task_id)
+            try:
+                return await build(left, right)
+            except BaseException:
+                self.release(task_id)
+                raise
+
+    async def submit_full_sync(
+        self,
+        plan: FullSyncPlan,
+        left_device_id: DeviceId,
+        right_device_id: DeviceId,
+        *,
+        on_progress: ProgressPresenter | None = None,
+    ) -> TaskRecord:
+        """Persist a preplanned full sync and start its worker atomically."""
+        async with self._submission_lock:
+            return await self._submit_full_sync(
+                plan,
+                left_device_id,
+                right_device_id,
+                on_progress=on_progress,
+            )
+
+    async def _submit_full_sync(
+        self,
+        plan: FullSyncPlan,
+        left_device_id: DeviceId,
+        right_device_id: DeviceId,
+        *,
+        on_progress: ProgressPresenter | None,
+    ) -> TaskRecord:
+        from syncope.application.full_sync.ledger import planned_actions
+
+        if type(plan) is not FullSyncPlan:
+            raise InvalidTaskDataError("full sync submission requires a sealed FullSyncPlan")
+        if plan.left_device_id != left_device_id or plan.right_device_id != right_device_id:
+            raise InvalidTaskDataError("the sealed plan devices do not match the request")
+        if self._closing:
+            raise ExecutorStateError("the task manager is shutting down")
+        task_id = TaskId(plan.plan_id)
+        left = self.validate_scan(left_device_id, allowed_reservation=task_id)
+        self.validate_scan(right_device_id, allowed_reservation=task_id)
+        now = self._clock()
+        self._reserve((left_device_id, right_device_id), task_id)
+        context = FullSyncTaskContext(
+            left_device_id=left_device_id,
+            right_device_id=right_device_id,
+            plan_id=plan.plan_id,
+            catalog_plan_id=plan.catalog_plan.plan_id,
+            playlist_plan_id=plan.playlist_plan.plan_id,
+            topology=plan.topology.value,
+            scope_policy=plan.scope_policy.value,
+            slot=plan.catalog_plan.scope.slot,
+            pair_id=plan.catalog_plan.scope.pair_id,
+            playlist_pair_id=plan.playlist_plan.requested_pair_id,
+        )
+        record = self._record(
+            left,
+            task_id,
+            TaskKind.FULL_SYNC,
+            now,
+            context,
+            device_id=left_device_id,
+        )
+        try:
+            async with self._uow_factory() as uow:
+                await uow.tasks.create(
+                    record,
+                    TaskEventDraft(
+                        event_type=TaskEventType.CREATED,
+                        timestamp=now,
+                        payload={
+                            "device_id": left_device_id.value,
+                            "right_device_id": right_device_id.value,
+                            "kind": TaskKind.FULL_SYNC.value,
+                            "plan_id": plan.plan_id,
+                            "topology": plan.topology.value,
+                        },
+                    ),
+                )
+                await uow.sync.save(task_id, plan.catalog_plan)
+                await uow.playlist_sync.save(task_id, plan.playlist_plan)
+                if not await uow.sync.claim_for_full_sync(
+                    plan.catalog_plan.plan_id,
+                    task_id,
+                    plan.catalog_plan.ledger_action_count,
+                ):
+                    raise TaskJournalError("the sealed catalog subplan cannot be claimed")
+                if not await uow.playlist_sync.claim_for_full_sync(
+                    plan.playlist_plan.plan_id,
+                    task_id,
+                    len(plan.playlist_plan.writes),
+                ):
+                    raise TaskJournalError("the sealed playlist subplan cannot be claimed")
+                await uow.full_sync.create(task_id, plan)
+                await uow.commit()
+        except asyncio.CancelledError:
+            self.release(task_id)
+            raise
+        except Exception as exc:
+            self.release(task_id)
+            raise TaskJournalError(f"cannot create the full-sync journal entry ({type(exc).__name__}: {exc})") from exc
+        execution = TaskExecution(
+            entry=left,
+            record=record,
+            done=asyncio.get_running_loop().create_future(),
+            latest=FullSyncTaskProgress(actions_total=len(planned_actions(plan))),
+            presenter=on_progress,
+        )
+        self._start(task_id, execution, "syncope-full-sync")
+        return record
+
     def release(self, task_id: TaskId) -> None:
         """Release every reservation owned by a terminal task."""
         for device_id, owner in list(self._reservations.items()):
@@ -413,6 +551,7 @@ class TaskSubmissionService(SyncTaskSubmissions):
             | MatchingTaskContext
             | SyncTaskContext
             | PlaylistSyncTaskContext
+            | FullSyncTaskContext
         ),
         *,
         device_id: DeviceId | None = None,

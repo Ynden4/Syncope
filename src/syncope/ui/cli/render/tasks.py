@@ -9,6 +9,8 @@ from syncope.application.dto.serialization import event_to_dict, record_to_dict
 from syncope.application.dto.tasks import (
     CatalogTaskProgress,
     CatalogTaskSummary,
+    FullSyncTaskProgress,
+    FullSyncTaskSummary,
     MatchingTaskProgress,
     MatchingTaskSummary,
     PlaylistSyncTaskProgress,
@@ -56,6 +58,12 @@ def format_task_line(record: TaskRecord) -> str:
             f"pairs={summary.pairs_done}/{summary.pairs_total} writes={summary.writes_done}/{summary.writes_total} "
             f"blocked_pairs={summary.blocked_pairs} duplicates={summary.duplicates_reported}"
         )
+    elif isinstance(summary, FullSyncTaskSummary):
+        counters = (
+            f"actions={summary.completed}/{summary.actions_total} failed={summary.failed} "
+            f"uncertain={summary.uncertain} partial={str(summary.partial).lower()} "
+            f"deleted={summary.deleted_tracks}"
+        )
     else:
         counters = (
             "-" if summary is None else f"files={summary.files} dirs={summary.directories} issues={summary.issues}"
@@ -99,6 +107,12 @@ def format_task(record: TaskRecord) -> str:
                 f"progress: actions={record.progress.actions_total} completed={record.progress.completed} "
                 f"failed={record.progress.failed} uncertain={record.progress.uncertain} "
                 f"conflicts={record.progress.conflicts}"
+            )
+        elif isinstance(record.progress, FullSyncTaskProgress):
+            lines.append(
+                f"progress: actions={record.progress.completed}/{record.progress.actions_total} "
+                f"failed={record.progress.failed} uncertain={record.progress.uncertain} "
+                f"purges={record.progress.purges_done} unlinks={record.progress.unlinks_done}"
             )
         else:
             lines.append("progress: " + format_progress(record.task_id.value, record.progress).split("] ", 1)[-1])

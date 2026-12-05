@@ -1,0 +1,68 @@
+"""Subprocess acceptance for `sync run` and the full-sync ledger."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from factories.task_runtime import cli, migrate
+
+
+def _write_two_local_devices(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    pc_root = directory / "pc"
+    phone_root = directory / "phone"
+    pc_root.mkdir(exist_ok=True)
+    phone_root.mkdir(exist_ok=True)
+    config = {
+        "schema_version": 1,
+        "database": {"url": "sqlite+aiosqlite:///journal.sqlite3"},
+        "logging": {"file": None, "console": False},
+        "files": {"directory_pairs": "directory_pairs.yaml", "playlist_pairs": "playlist_pairs.yaml"},
+        "devices": {
+            "master": "pc",
+            "items": [
+                {"id": "pc", "kind": "windows", "name": "PC"},
+                {"id": "phone", "kind": "windows", "name": "Phone"},
+            ],
+        },
+    }
+    (directory / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
+    pairs = {
+        "schema_version": 1,
+        "targets": {"pc": str(pc_root), "phone": str(phone_root)},
+        "pairs": [
+            {
+                "id": "root",
+                "slot": "music",
+                "paths": {"pc": str(pc_root), "phone": str(phone_root)},
+            }
+        ],
+    }
+    (directory / "directory_pairs.yaml").write_text(json.dumps(pairs), encoding="utf-8")
+    (directory / "playlist_pairs.yaml").write_text(json.dumps({"schema_version": 1, "pairs": []}), encoding="utf-8")
+    return directory / "config.yaml"
+
+
+def test_sync_help_and_invalid_request_create_no_tasks(tmp_path: Path) -> None:
+    path = _write_two_local_devices(tmp_path / "runtime")
+    migrate(path.parent / "journal.sqlite3")
+    assert cli(path, "sync", "run", "--help").returncode == 0
+    invalid = cli(path, "sync", "run", "--left-device", "pc", "--right-device", "missing", "--json")
+    assert invalid.returncode == 2, invalid.stderr
+    assert "unknown device" in invalid.stderr
+    with sqlite3.connect(path.parent / "journal.sqlite3") as connection:
+        assert connection.execute("SELECT COUNT(*) FROM task_journal").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM full_sync_runs").fetchone() == (0,)
+
+
+def test_old_sync_plan_command_is_rejected(tmp_path: Path) -> None:
+    path = _write_two_local_devices(tmp_path / "runtime")
+    migrate(path.parent / "journal.sqlite3")
+    result = cli(path, "sync", "plan", "--left-device", "pc", "--right-device", "phone")
+    assert result.returncode == 2
+    assert "invalid choice" in result.stderr
+    with sqlite3.connect(path.parent / "journal.sqlite3") as connection:
+        assert connection.execute("SELECT COUNT(*) FROM full_sync_runs").fetchone() == (0,)
+        assert connection.execute("SELECT COUNT(*) FROM task_journal").fetchone() == (0,)

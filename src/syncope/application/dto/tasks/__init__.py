@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from syncope.application.dto.tasks.base import (
     CATALOG_PAYLOAD_VERSION,
+    FULL_SYNC_PAYLOAD_VERSION,
     MATCHING_PAYLOAD_VERSION,
     MAX_CATALOG_BATCH,
     MAX_DIAGNOSTICS,
@@ -41,6 +42,12 @@ from syncope.application.dto.tasks.catalog import (
     CatalogTaskProgress,
     CatalogTaskSummary,
 )
+from syncope.application.dto.tasks.full_sync import (
+    FullSyncTaskContext,
+    FullSyncTaskProgress,
+    FullSyncTaskSummary,
+    FullSyncTaskWarning,
+)
 from syncope.application.dto.tasks.matching import (
     MatchingTaskContext,
     MatchingTaskProgress,
@@ -66,6 +73,7 @@ from syncope.application.dto.tasks.sync import SyncTaskContext, SyncTaskProgress
 
 __all__ = [
     "CATALOG_PAYLOAD_VERSION",
+    "FULL_SYNC_PAYLOAD_VERSION",
     "MATCHING_PAYLOAD_VERSION",
     "MAX_CATALOG_BATCH",
     "MAX_DIAGNOSTICS",
@@ -79,6 +87,10 @@ __all__ = [
     "CatalogTaskContext",
     "CatalogTaskProgress",
     "CatalogTaskSummary",
+    "FullSyncTaskContext",
+    "FullSyncTaskProgress",
+    "FullSyncTaskSummary",
+    "FullSyncTaskWarning",
     "MatchingTaskContext",
     "MatchingTaskProgress",
     "MatchingTaskSummary",

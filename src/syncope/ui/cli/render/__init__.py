@@ -21,6 +21,11 @@ from syncope.ui.cli.render.deletion import (
     format_deletion_result,
 )
 from syncope.ui.cli.render.devices import devices_json, format_device_card, format_device_line
+from syncope.ui.cli.render.full_sync import (
+    format_full_sync_plan,
+    format_full_sync_result,
+    full_sync_plan_json,
+)
 from syncope.ui.cli.render.matching import (
     format_matching_progress,
     format_matching_report,
@@ -56,6 +61,8 @@ __all__ = [
     "format_device_card",
     "format_device_line",
     "format_event",
+    "format_full_sync_plan",
+    "format_full_sync_result",
     "format_matching_progress",
     "format_matching_report",
     "format_playlist",
@@ -72,6 +79,7 @@ __all__ = [
     "format_task_line",
     "format_track",
     "format_track_line",
+    "full_sync_plan_json",
     "matching_report_json",
     "scan_exit_code",
     "task_json",

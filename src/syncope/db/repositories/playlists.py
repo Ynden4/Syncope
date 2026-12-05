@@ -192,6 +192,66 @@ class SqlPlaylistRepository:
         )
         return PlaylistDetails(header=header, entries=views)
 
+    async def track_ids_referenced_outside(
+        self,
+        track_ids: Sequence[TrackId],
+        *,
+        excluded_locations: Sequence[tuple[str, str]] = (),
+    ) -> frozenset[str]:
+        """Track ids with entries in any playlist except the selected copies.
+
+        `excluded_locations` holds `(device_id, path_key)` of the selected
+        playlist pair. A reference in any other managed playlist preserves the
+        track row in a full-sync deletion plan.
+        """
+        identities = [track_id.value for track_id in track_ids]
+        if not identities:
+            return frozenset()
+        excluded = sorted(set(excluded_locations))
+        found: set[str] = set()
+        for chunk in chunks(identities):
+            statement = (
+                select(PlaylistEntryRow.track_id)
+                .join(PlaylistRow, PlaylistEntryRow.playlist_id == PlaylistRow.id)
+                .where(PlaylistEntryRow.track_id.in_(list(chunk)))
+            )
+            if excluded:
+                statement = statement.where(tuple_(PlaylistRow.device_id, PlaylistRow.location_key).not_in(excluded))
+            try:
+                result = await self._session.execute(statement)
+            except SQLAlchemyError as exc:
+                raise_mapped(exc, operation="find playlist references")
+            found.update(result.scalars().all())
+        return frozenset(found)
+
+    async def track_ids_referenced_in(
+        self,
+        track_ids: Sequence[TrackId],
+        *,
+        locations: Sequence[tuple[str, str]],
+    ) -> frozenset[str]:
+        """Track ids referenced by exactly the selected managed playlist copies."""
+        identities = [track_id.value for track_id in track_ids]
+        selected = sorted(set(locations))
+        if not identities or not selected:
+            return frozenset()
+        found: set[str] = set()
+        for chunk in chunks(identities):
+            statement = (
+                select(PlaylistEntryRow.track_id)
+                .join(PlaylistRow, PlaylistEntryRow.playlist_id == PlaylistRow.id)
+                .where(
+                    PlaylistEntryRow.track_id.in_(list(chunk)),
+                    tuple_(PlaylistRow.device_id, PlaylistRow.location_key).in_(selected),
+                )
+            )
+            try:
+                result = await self._session.execute(statement)
+            except SQLAlchemyError as exc:
+                raise_mapped(exc, operation="find playlist references")
+            found.update(result.scalars().all())
+        return frozenset(found)
+
     async def add_playlists(self, playlists: Sequence[Playlist]) -> None:
         items = tuple(playlists)
         if not items:

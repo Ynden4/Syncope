@@ -177,16 +177,87 @@ class DuplicateOccurrence:
 
 @dataclass(frozen=True, slots=True)
 class AudioGuard:
-    """Exact facts of an audio file referenced by a planned playlist."""
+    """Exact facts of an audio file referenced by a planned playlist.
+
+    A projected guard refers to a target location that a catalog COPY of the
+    same run will create. It is sealed from the COPY preconditions, has no
+    catalog owner yet, and is verified against the durable copy journal.
+    """
 
     fact: FileEvidence
     track_id: TrackId
+    projected: bool = False
 
     def __post_init__(self) -> None:
         if type(self.fact) is not FileEvidence:
             raise InvalidPlaylistSyncPlanError("an audio guard requires exact file evidence")
         if type(self.track_id) is not TrackId:
             raise InvalidPlaylistSyncPlanError("an audio guard requires a catalog track id")
+        if type(self.projected) is not bool:
+            raise InvalidPlaylistSyncPlanError("an audio guard projection flag must be a boolean")
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectedCopy:
+    """One catalog COPY that a playlist plan may reference before it runs."""
+
+    track_id: TrackId
+    target: DeviceLocation
+    expected_size: int
+    expected_modified_at: datetime
+    expected_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.track_id) is not TrackId:
+            raise InvalidPlaylistSyncPlanError("a projected copy requires a catalog track id")
+        if type(self.target) is not DeviceLocation:
+            raise InvalidPlaylistSyncPlanError("a projected copy requires a target location")
+        if type(self.expected_size) is not int or self.expected_size < 0:
+            raise InvalidPlaylistSyncPlanError("a projected copy requires non-negative size")
+        if not isinstance(self.expected_modified_at, datetime) or self.expected_modified_at.utcoffset() is None:
+            raise InvalidPlaylistSyncPlanError("a projected copy requires a timezone-aware timestamp")
+        object.__setattr__(self, "expected_modified_at", self.expected_modified_at.astimezone(UTC))
+        if self.expected_sha256 is not None and (
+            not isinstance(self.expected_sha256, str) or _HEX64.fullmatch(self.expected_sha256) is None
+        ):
+            raise InvalidPlaylistSyncPlanError("a projected copy digest must be lowercase SHA-256 or None")
+
+    @property
+    def location_key(self) -> tuple[str, str]:
+        return self.target.device_id.value, location_keys(self.target).path_key
+
+
+@dataclass(frozen=True, slots=True)
+class CopyProjection:
+    """Future COPY targets keyed by catalog track and destination device."""
+
+    copies: tuple[ProjectedCopy, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "copies", tuple(self.copies))
+        keys: set[tuple[str, str]] = set()
+        track_devices: set[tuple[str, str]] = set()
+        for copy in self.copies:
+            if type(copy) is not ProjectedCopy:
+                raise InvalidPlaylistSyncPlanError("a copy projection contains a non-projected copy")
+            if copy.location_key in keys:
+                raise InvalidPlaylistSyncPlanError("a copy projection target must be unique")
+            keys.add(copy.location_key)
+            identity = (copy.track_id.value, copy.target.device_id.value)
+            if identity in track_devices:
+                raise InvalidPlaylistSyncPlanError("a track can have at most one projected copy per device")
+            track_devices.add(identity)
+
+    def for_track(self, track_id: TrackId, device_id: DeviceId) -> ProjectedCopy | None:
+        """The future copy of one track onto one destination device."""
+        return next(
+            (copy for copy in self.copies if copy.track_id == track_id and copy.target.device_id == device_id),
+            None,
+        )
+
+    @property
+    def empty(self) -> bool:
+        return not self.copies
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,8 +498,8 @@ class FrozenPlaylistPlan:
     config_fingerprint: str
     pairs: tuple[FrozenPairPlan, ...] = ()
     writes: tuple[PlaylistWrite, ...] = ()
-    schema_version: Literal[1, 2] = 2
-    algorithm_version: Literal[1, 2] = 2
+    schema_version: Literal[1, 2, 3] = 2
+    algorithm_version: Literal[1, 2, 3] = 2
 
     def __post_init__(self) -> None:
         if not isinstance(self.plan_id, str) or _PLAN_ID.fullmatch(self.plan_id) is None:
@@ -451,7 +522,7 @@ class FrozenPlaylistPlan:
         ):
             raise InvalidPlaylistSyncPlanError("requested pair id must be a non-empty string or None")
         _require_digest(self.config_fingerprint, "config fingerprint")
-        if (self.schema_version, self.algorithm_version) not in ((1, 1), (2, 2)):
+        if (self.schema_version, self.algorithm_version) not in ((1, 1), (2, 2), (3, 3)):
             raise InvalidPlaylistSyncPlanError("unsupported plan version")
         object.__setattr__(self, "pairs", tuple(self.pairs))
         object.__setattr__(self, "writes", tuple(self.writes))
@@ -476,6 +547,8 @@ class FrozenPlaylistPlan:
                 self.right_device_id,
             ):
                 raise InvalidPlaylistSyncPlanError("pair leader is not one of the plan devices")
+            if self.schema_version < 3 and any(guard.projected for guard in pair.audio_guards):
+                raise InvalidPlaylistSyncPlanError("only schema v3 plans may contain projected audio guards")
 
         if self.requested_pair_id is not None and self.requested_pair_id not in pair_by_id:
             raise InvalidPlaylistSyncPlanError("requested pair is absent from the plan")
@@ -568,6 +641,7 @@ __all__ = [
     "ISSUE_CODES",
     "MAX_PLAN_PAIRS",
     "AudioGuard",
+    "CopyProjection",
     "CreatedPairLink",
     "DuplicateEvidence",
     "DuplicateMode",
@@ -587,6 +661,7 @@ __all__ = [
     "PlaylistSyncError",
     "PlaylistWrite",
     "PlaylistWriteKind",
+    "ProjectedCopy",
     "TrackOccurrence",
 ]
 
@@ -672,9 +747,18 @@ class PlaylistSyncRepositoryProtocol(Protocol):
 
     async def get(self, plan_id: str) -> StoredPlaylistSyncPlan | None: ...
 
+    async def get_for_apply(self, plan_id: str) -> StoredPlaylistSyncPlan | None: ...
+
     async def get_by_apply_task(self, apply_task_id: TaskId) -> StoredPlaylistSyncPlan | None: ...
 
     async def claim(self, plan_id: str, apply_task_id: TaskId, action_count: int | None = None) -> bool: ...
+
+    async def claim_for_full_sync(
+        self,
+        plan_id: str,
+        apply_task_id: TaskId,
+        action_count: int | None = None,
+    ) -> bool: ...
 
     async def start(
         self,

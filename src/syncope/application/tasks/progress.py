@@ -9,6 +9,7 @@ from typing import Any, Protocol, cast
 
 from syncope.application.dto.tasks import (
     CatalogTaskProgress,
+    FullSyncTaskProgress,
     MatchingTaskProgress,
     PlaylistSyncTaskProgress,
     PlaylistTaskProgress,
@@ -99,6 +100,15 @@ class ProgressReporter:
         def on_progress(progress: PlaylistSyncTaskProgress) -> None:
             current = execution.latest
             execution.latest = current.merged(progress) if isinstance(current, PlaylistSyncTaskProgress) else progress
+            execution.journal_wakeup.set()
+            execution.presenter_wakeup.set()
+
+        return on_progress
+
+    def full_sync_callback(self, execution: TaskExecution) -> Callable[[FullSyncTaskProgress], None]:
+        def on_progress(progress: FullSyncTaskProgress) -> None:
+            current = execution.latest
+            execution.latest = current.merged(progress) if isinstance(current, FullSyncTaskProgress) else progress
             execution.journal_wakeup.set()
             execution.presenter_wakeup.set()
 

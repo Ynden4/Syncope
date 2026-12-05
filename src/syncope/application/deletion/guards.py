@@ -28,6 +28,7 @@ from syncope.domain.devices.models import (
     Device,
     DeviceId,
     DeviceKind,
+    DeviceRoot,
     RootRole,
     owning_root,
     path_key,
@@ -48,9 +49,9 @@ from syncope.domain.sync.models import FileEvidence
 from syncope.exceptions import DomainError
 
 if TYPE_CHECKING:
+    from syncope.application.evidence import HashingBudget, TransportEvidenceReader
     from syncope.application.playlists.ports import PlaylistReaderFactory
     from syncope.application.playlists.sync.writer import PublisherFactory
-    from syncope.application.sync.evidence import HashingBudget, TransportEvidenceReader
 
 
 class DeletionPublisherProtocol(Protocol):
@@ -110,11 +111,11 @@ class DeletionGuards:
         self._reader_factory = reader_factory
         self._publisher_factory = publisher_factory
         if hashing is None:
-            from syncope.application.sync.evidence import HashingBudget
+            from syncope.application.evidence import HashingBudget
 
             hashing = HashingBudget()
         if evidence is None:
-            from syncope.application.sync.evidence import TransportEvidenceReader
+            from syncope.application.evidence import TransportEvidenceReader
 
             evidence = TransportEvidenceReader()
         self._hashing = hashing
@@ -147,10 +148,11 @@ class DeletionGuards:
         device_id: DeviceId,
         *,
         allow_offline: bool = False,
+        roots: tuple[DeviceRoot, ...] | None = None,
     ) -> PlaylistInventory:
-        """Full live M3U8 inventory of one device's playlist roots."""
+        """Live M3U8 inventory of all playlist roots or a selected pair's roots."""
         _entry, device, transport = self._entry_device(device_id)
-        roots = playlist_roots(device)
+        roots = roots if roots is not None else playlist_roots(device)
         if not roots:
             return PlaylistInventory()
         if device.kind is DeviceKind.ANDROID:
@@ -364,7 +366,7 @@ class DeletionGuards:
         ):
             return GuardOutcome(DeletionStepState.FAILED, "deletion_stale_plan", "divergent")
         if target.sha256 is not None:
-            from syncope.application.sync.evidence import full_sha256
+            from syncope.application.evidence import full_sha256
 
             try:
                 digest = await full_sha256(

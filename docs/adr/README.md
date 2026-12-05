@@ -38,6 +38,7 @@ The records are derived from [`../базовая концепция.txt`](../%D0
 | [0030](0030-sync-create-only.md) | Frozen sync scope, sealed plans and create-only apply | Accepted (implements 0010, 0024; amends 0026; clarifies 0020, 0028) |
 | [0031](0031-playlist-sync.md) | Playlist synchronization: bytes-first order, sealed plans, guarded replacement | Accepted (implements 0007, 0029; amends 0030; clarifies 0020, 0022) |
 | [0032](0032-explicit-deletion.md) | Explicit deletion: OmniDelete, device-only/DB-only and versioned sync DELETE | Accepted (amends 0011, 0020, 0030; defines the deletion composition boundary) |
+| [0033](0033-full-sync.md) | Full sync composition: one preplanned catalog/playlist/delete run | Accepted (supersedes the full-sync boundary of 0032; composes 0010, 0011, 0020, 0026, 0030, 0031) |
 Record format — the classic ADR: **Status / Context / Decision / Consequences**.
 
 Accepted decisions are not final verification reports. ADR-0026 distinguishes

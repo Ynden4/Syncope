@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from syncope.db.errors import DatabaseTransactionError, UnitOfWorkStateError
 from syncope.db.repositories.catalog import SqlCatalogRepository
 from syncope.db.repositories.deletion import SqlDeletionRepository
+from syncope.db.repositories.full_sync import SqlFullSyncRepository
 from syncope.db.repositories.matching import SqlMatchingReadRepository
 from syncope.db.repositories.playlist_discovery import SqlPlaylistDiscoveryRepository
 from syncope.db.repositories.playlist_sync import SqlPlaylistSyncRepository
@@ -24,11 +25,11 @@ from syncope.domain.tracks.protocols import TrackRepositoryProtocol
 
 if TYPE_CHECKING:
     from syncope.application.catalog.ports import CatalogRepositoryProtocol
+    from syncope.application.catalog_sync.ports import SyncPlanRepositoryProtocol
     from syncope.application.matching.ports import MatchingReadRepositoryProtocol
     from syncope.application.playlists.ports import PlaylistReadRepositoryProtocol
     from syncope.application.playlists.sync.models import PlaylistSyncRepositoryProtocol
     from syncope.application.playlists.sync.ports import PlaylistDiscoveryRepositoryProtocol
-    from syncope.application.sync.ports import SyncPlanRepositoryProtocol
     from syncope.application.tasks.ports import TaskJournalProtocol
 
 
@@ -45,6 +46,7 @@ class SqlUnitOfWork:
     playlist_sync: PlaylistSyncRepositoryProtocol
     playlist_discovery: PlaylistDiscoveryRepositoryProtocol
     catalog: CatalogRepositoryProtocol
+    full_sync: SqlFullSyncRepository
 
     def __init__(
         self,
@@ -81,6 +83,7 @@ class SqlUnitOfWork:
             self.playlist_sync = SqlPlaylistSyncRepository(session)
             self.playlist_discovery = SqlPlaylistDiscoveryRepository(session)
             self.catalog = SqlCatalogRepository(session)
+            self.full_sync = SqlFullSyncRepository(session)
         except BaseException:
             self._session = None
             with contextlib.suppress(BaseException):

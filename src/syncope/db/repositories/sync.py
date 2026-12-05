@@ -13,19 +13,19 @@ import hashlib
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from syncope.application.catalog_sync.codec import InvalidSyncPlanError, decode_plan, encode_plan
+from syncope.application.catalog_sync.ports import (
+    StoredSyncPlan,
+    SyncRecoveryObservation,
+    SyncStepRecord,
+    SyncStepState,
+)
 from syncope.application.dto.tasks import TaskId, TaskState
 from syncope.application.errors import (
     InvalidTaskDataError,
     SyncPlanNotFoundError,
     SyncPlanStorageError,
     SyncStepTransitionError,
-)
-from syncope.application.sync.codec import InvalidSyncPlanError, decode_plan, encode_plan
-from syncope.application.sync.ports import (
-    StoredSyncPlan,
-    SyncRecoveryObservation,
-    SyncStepRecord,
-    SyncStepState,
 )
 from syncope.db.models.tasks import SyncPlanRow, SyncStepRow, TaskJournalRow
 from syncope.domain.sync.models import FrozenSyncPlan
@@ -70,12 +70,20 @@ class SqlSyncPlanRepository:
 
     async def get(self, plan_id: str) -> StoredSyncPlan | None:
         """Decode a usable plan; corrupt artifacts and non-successful planning refuse."""
+        return await self._load(plan_id, require_succeeded=True)
+
+    async def get_for_apply(self, plan_id: str) -> StoredSyncPlan | None:
+        """Load a subplan claimed by a full-sync task whose planning is not terminal yet."""
+        return await self._load(plan_id, require_succeeded=False)
+
+    async def _load(self, plan_id: str, *, require_succeeded: bool) -> StoredSyncPlan | None:
         row = await self._session.get(SyncPlanRow, plan_id)
         if row is None:
             return None
-        plan_task = await self._session.get(TaskJournalRow, row.plan_task_id)
-        if plan_task is None or plan_task.state != TaskState.SUCCEEDED.value:
-            return None
+        if require_succeeded:
+            plan_task = await self._session.get(TaskJournalRow, row.plan_task_id)
+            if plan_task is None or plan_task.state != TaskState.SUCCEEDED.value:
+                return None
         artifact = row.artifact
         if _digest(artifact.encode("utf-8")) != row.artifact_sha256:
             raise SyncPlanStorageError(f"stored sync plan digest does not match: {plan_id}")
@@ -93,12 +101,31 @@ class SqlSyncPlanRepository:
 
     async def claim(self, plan_id: str, apply_task_id: TaskId, action_count: int) -> bool:
         """Conditionally bind one apply task and ensure initial pending steps."""
+        return await self._claim(plan_id, apply_task_id, action_count, require_succeeded=True)
+
+    async def claim_for_full_sync(
+        self,
+        plan_id: str,
+        apply_task_id: TaskId,
+        action_count: int,
+    ) -> bool:
+        """Claim a subplan for the full-sync task that is still planning/running."""
+        return await self._claim(plan_id, apply_task_id, action_count, require_succeeded=False)
+
+    async def _claim(
+        self,
+        plan_id: str,
+        apply_task_id: TaskId,
+        action_count: int,
+        *,
+        require_succeeded: bool,
+    ) -> bool:
         row = await self._session.get(SyncPlanRow, plan_id)
         if row is None:
             return False
         if row.apply_task_id is not None:
             return False
-        stored = await self.get(plan_id)
+        stored = await self._load(plan_id, require_succeeded=require_succeeded)
         if stored is None:
             return False
         if stored.plan.ledger_action_count != action_count:

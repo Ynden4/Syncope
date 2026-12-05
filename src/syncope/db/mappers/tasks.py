@@ -70,7 +70,7 @@ def to_row(record: TaskRecord) -> TaskJournalRow:
 
 def to_record(row: TaskJournalRow) -> TaskRecord:
     """Rebuild a record; unknown kind/version pairs are rejected by the codecs."""
-    kind = TaskKind(row.kind)
+    kind = TaskKind.from_stored(row.kind)
     return TaskRecord(
         task_id=TaskId(row.task_id),
         kind=kind,

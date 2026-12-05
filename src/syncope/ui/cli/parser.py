@@ -71,6 +71,30 @@ def build_parser() -> argparse.ArgumentParser:
     catalog_delete_db.add_argument("track_id")
     catalog_delete_db.add_argument("--confirm", action="store_true")
     catalog_delete_db.add_argument("--json", action="store_true")
+    catalog_sync = catalog_commands.add_parser("sync", help="build, apply and inspect sealed catalog sync plans")
+    catalog_sync_commands = catalog_sync.add_subparsers(dest="action", required=True)
+    catalog_sync_plan = catalog_sync_commands.add_parser("plan", help="observe two devices and store a dry plan")
+    catalog_sync_plan.add_argument("--left-device", required=True, help="first device id")
+    catalog_sync_plan.add_argument("--right-device", required=True, help="second device id")
+    scope = catalog_sync_plan.add_mutually_exclusive_group()
+    scope.add_argument("--slot", help="restrict the plan to one library slot")
+    scope.add_argument("--pair", help="restrict the plan to one directory pair id")
+    catalog_sync_plan.add_argument("--include-deletes", action="store_true", help="opt in to schema-v2 DELETE actions")
+    catalog_sync_plan.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+    catalog_sync_apply = catalog_sync_commands.add_parser("apply", help="apply the COPY actions of one stored plan")
+    catalog_sync_apply.add_argument("plan_id", nargs="?", help="sealed plan id (32 lowercase hex)")
+    catalog_sync_apply.add_argument("--plan-id", dest="plan_id_option", help="sealed plan id (32 lowercase hex)")
+    catalog_sync_apply.add_argument(
+        "--confirm-deletes", action="store_true", help="allow applying promoted DELETE actions"
+    )
+    catalog_sync_apply.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+    catalog_sync_inspect = catalog_sync_commands.add_parser("inspect", help="read one stored plan and its step ledger")
+    catalog_sync_inspect.add_argument("plan_id", nargs="?", help="sealed plan id (32 lowercase hex)")
+    catalog_sync_inspect.add_argument("--plan-id", dest="plan_id_option", help="sealed plan id (32 lowercase hex)")
+    catalog_sync_inspect.add_argument(
+        "--observe", action="store_true", help="observe uncertain delete and copy targets under the executor lock"
+    )
+    catalog_sync_inspect.add_argument("--json", action="store_true", help="write one JSON document to stdout")
 
     playlists = subcommands.add_parser("playlists", help="playlist import and queries")
     playlist_commands = playlists.add_subparsers(dest="subcommand", required=True)
@@ -119,6 +143,23 @@ def build_parser() -> argparse.ArgumentParser:
     playlist_sync_inspect.add_argument("--backup-dir", help="export stored originals to this directory")
     playlist_sync_inspect.add_argument("--json", action="store_true")
 
+    full_sync = subcommands.add_parser("sync", help="one-shot catalog, playlist and deletion full sync")
+    full_sync_commands = full_sync.add_subparsers(dest="action", required=True)
+    full_sync_run = full_sync_commands.add_parser("run", help="plan, preview and execute one full sync")
+    full_sync_run.add_argument("--left-device", required=True)
+    full_sync_run.add_argument("--right-device", required=True)
+    full_sync_scope = full_sync_run.add_mutually_exclusive_group()
+    full_sync_scope.add_argument("--slot", help="restrict the catalog scope to one library slot")
+    full_sync_scope.add_argument("--pair", help="restrict the catalog scope to one directory pair id")
+    full_sync_run.add_argument("--playlist-pair", help="bind one playlist pair by id")
+    full_sync_run.add_argument("--scope-policy", choices=["device", "catalog_scope"])
+    full_sync_run.add_argument(
+        "--confirm-deletes",
+        action="store_true",
+        help="allow a plan that unlinks files or deletes catalog rows",
+    )
+    full_sync_run.add_argument("--json", action="store_true", help="write one JSON document to stdout")
+
     matching = subcommands.add_parser("matching", help="match catalogued tracks between two devices")
     matching_commands = matching.add_subparsers(dest="subcommand", required=True)
     matching_run = matching_commands.add_parser("run", help="run one durable matching task")
@@ -126,29 +167,6 @@ def build_parser() -> argparse.ArgumentParser:
     matching_run.add_argument("--remote-device", required=True, help="remote device id")
     matching_run.add_argument("--pair", help="restrict both sides to one directory pair")
     matching_run.add_argument("--json", action="store_true", help="write one JSON document to stdout")
-
-    sync = subcommands.add_parser("sync", help="build, apply and inspect sealed synchronization plans")
-    sync_commands = sync.add_subparsers(dest="subcommand", required=True)
-    sync_plan = sync_commands.add_parser("plan", help="observe two devices and store a dry plan")
-    sync_plan.add_argument("--left-device", required=True, help="first device id")
-    sync_plan.add_argument("--right-device", required=True, help="second device id")
-    scope = sync_plan.add_mutually_exclusive_group()
-    scope.add_argument("--slot", help="restrict the plan to one library slot")
-    scope.add_argument("--pair", help="restrict the plan to one directory pair id")
-    sync_plan.add_argument("--include-deletes", action="store_true", help="opt in to schema-v2 DELETE actions")
-    sync_plan.add_argument("--json", action="store_true", help="write one JSON document to stdout")
-    sync_apply = sync_commands.add_parser("apply", help="apply the COPY actions of one stored plan")
-    sync_apply.add_argument("plan_id", nargs="?", help="sealed plan id (32 lowercase hex)")
-    sync_apply.add_argument("--plan-id", dest="plan_id_option", help="sealed plan id (32 lowercase hex)")
-    sync_apply.add_argument("--confirm-deletes", action="store_true", help="allow applying promoted DELETE actions")
-    sync_apply.add_argument("--json", action="store_true", help="write one JSON document to stdout")
-    sync_inspect = sync_commands.add_parser("inspect", help="read one stored plan and its step ledger")
-    sync_inspect.add_argument("plan_id", nargs="?", help="sealed plan id (32 lowercase hex)")
-    sync_inspect.add_argument("--plan-id", dest="plan_id_option", help="sealed plan id (32 lowercase hex)")
-    sync_inspect.add_argument(
-        "--observe", action="store_true", help="observe uncertain delete and copy targets under the executor lock"
-    )
-    sync_inspect.add_argument("--json", action="store_true", help="write one JSON document to stdout")
 
     deletion = subcommands.add_parser("delete", help="explicit hard deletion and sealed deletion plans")
     delete_commands = deletion.add_subparsers(dest="subcommand", required=True)

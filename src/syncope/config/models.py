@@ -421,6 +421,19 @@ class DeletionConfig(ConfigModel):
     playlists: DeletionPlaylistsConfig = Field(default_factory=DeletionPlaylistsConfig)
 
 
+class ScopePolicy(StrEnum):
+    """Reach of a full-sync deletion decision across known catalog locations."""
+
+    DEVICE = "device"
+    CATALOG_SCOPE = "catalog_scope"
+
+
+class FullSyncConfig(ConfigModel):
+    """Optional full-sync policy; the default keeps deletions pair-scoped."""
+
+    scope_policy: ScopePolicy = ScopePolicy.DEVICE
+
+
 class AppConfig(ConfigModel):
     """Root schema of `config/config.yaml`."""
 
@@ -439,6 +452,7 @@ class AppConfig(ConfigModel):
     library: LibraryConfig = Field(default_factory=LibraryConfig)
     playlists: PlaylistsConfig = Field(default_factory=PlaylistsConfig)
     deletion: DeletionConfig = Field(default_factory=DeletionConfig)
+    full_sync: FullSyncConfig = Field(default_factory=FullSyncConfig)
 
     @model_validator(mode="after")
     def _check_partial_android_metadata(self) -> Self:
@@ -470,6 +484,7 @@ __all__ = [
     "FilenameRuleConfig",
     "FilesConfig",
     "FullHashRuleConfig",
+    "FullSyncConfig",
     "HashingConfig",
     "I18nConfig",
     "LibraryConfig",
@@ -481,6 +496,7 @@ __all__ = [
     "PathsConfig",
     "PlaylistsConfig",
     "SchemaVersion",
+    "ScopePolicy",
     "TagsRuleConfig",
     "TelegramConfig",
     "WindowsDeviceConfig",

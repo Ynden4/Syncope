@@ -84,6 +84,7 @@ _LOCATION_KEYS = {"device_id", "path"}
 _ISSUE_KEYS = {"code", "device_id", "line", "blocking"}
 _DUPLICATE_KEYS = {"device_id", "kept_position", "duplicate_position", "evidence", "removed"}
 _GUARD_KEYS = {"fact", "track_id"}
+_GUARD_KEYS_V3 = _GUARD_KEYS | {"projected"}
 _WRITE_KEYS_V1 = {
     "pair_id",
     "target",
@@ -240,11 +241,12 @@ def _duplicate(value: object, context: str) -> DuplicateOccurrence:
     )
 
 
-def _guard(value: object, context: str) -> AudioGuard:
-    payload = _object(value, _GUARD_KEYS, context)
+def _guard(value: object, context: str, *, schema_version: int) -> AudioGuard:
+    payload = _object(value, _GUARD_KEYS_V3 if schema_version >= 3 else _GUARD_KEYS, context)
     return AudioGuard(
         fact=_fact(payload["fact"], f"{context}.fact"),
         track_id=TrackId(_string(payload["track_id"], f"{context}.track_id")),
+        projected=_boolean(payload["projected"], f"{context}.projected") if schema_version >= 3 else False,
     )
 
 
@@ -252,6 +254,8 @@ def _pair(
     value: object,
     context: str,
     issue_codes: frozenset[str] = ISSUE_CODES,
+    *,
+    schema_version: int = 2,
 ) -> FrozenPairPlan:
     payload = _object(value, _PAIR_KEYS, context)
     leader = payload["leader_device_id"]
@@ -264,7 +268,7 @@ def _pair(
         left_duplicates=cast(DuplicateMode, _string(payload["left_duplicates"], f"{context}.left_duplicates")),
         right_duplicates=cast(DuplicateMode, _string(payload["right_duplicates"], f"{context}.right_duplicates")),
         audio_guards=tuple(
-            _guard(item, f"{context}.audio_guards[{index}]")
+            _guard(item, f"{context}.audio_guards[{index}]", schema_version=schema_version)
             for index, item in enumerate(_array(payload["audio_guards"], f"{context}.audio_guards"))
         ),
         issues=tuple(
@@ -444,11 +448,14 @@ def _duplicate_payload(duplicate: DuplicateOccurrence) -> dict[str, object]:
     }
 
 
-def _guard_payload(guard: AudioGuard) -> dict[str, object]:
-    return {"fact": _fact_payload(guard.fact), "track_id": guard.track_id.value}
+def _guard_payload(guard: AudioGuard, schema_version: int) -> dict[str, object]:
+    payload: dict[str, object] = {"fact": _fact_payload(guard.fact), "track_id": guard.track_id.value}
+    if schema_version >= 3:
+        payload["projected"] = guard.projected
+    return payload
 
 
-def _pair_payload(pair: FrozenPairPlan) -> dict[str, object]:
+def _pair_payload(pair: FrozenPairPlan, schema_version: int) -> dict[str, object]:
     return {
         "pair_id": pair.pair_id,
         "mode": pair.mode,
@@ -457,7 +464,7 @@ def _pair_payload(pair: FrozenPairPlan) -> dict[str, object]:
         "right": None if pair.right is None else _fact_payload(pair.right),
         "left_duplicates": pair.left_duplicates,
         "right_duplicates": pair.right_duplicates,
-        "audio_guards": [_guard_payload(guard) for guard in sorted(pair.audio_guards, key=_guard_key)],
+        "audio_guards": [_guard_payload(guard, schema_version) for guard in sorted(pair.audio_guards, key=_guard_key)],
         "issues": [_issue_payload(issue) for issue in sorted(pair.issues, key=_issue_key)],
         "duplicates": [_duplicate_payload(duplicate) for duplicate in sorted(pair.duplicates, key=_duplicate_key)],
     }
@@ -504,7 +511,7 @@ def _write_payload(write: PlaylistWrite, schema_version: int) -> dict[str, objec
         "merge_removed": write.merge_removed,
         "duplicates_removed": write.duplicates_removed,
     }
-    if schema_version == 2:
+    if schema_version >= 2:
         payload["kind"] = write.kind.value
         payload["link"] = None if write.link is None else _link_payload(write.link)
     return payload
@@ -523,7 +530,7 @@ def encode_plan(plan: FrozenPlaylistPlan) -> str:
         "right_device_id": plan.right_device_id.value,
         "requested_pair_id": plan.requested_pair_id,
         "config_fingerprint": plan.config_fingerprint,
-        "pairs": [_pair_payload(pair) for pair in _pairs(plan)],
+        "pairs": [_pair_payload(pair, plan.schema_version) for pair in _pairs(plan)],
         "writes": [_write_payload(write, plan.schema_version) for write in _writes(plan)],
     }
     artifact = json.dumps(
@@ -593,15 +600,15 @@ def decode_plan(
     writes_value = _array(payload["writes"], "plan.writes")
     schema_version = _integer(payload["schema_version"], "plan.schema_version")
     algorithm_version = _integer(payload["algorithm_version"], "plan.algorithm_version")
-    if (schema_version, algorithm_version) not in ((1, 1), (2, 2)):
+    if (schema_version, algorithm_version) not in ((1, 1), (2, 2), (3, 3)):
         _fail("plan version is unsupported")
     fingerprint = _digest(payload["config_fingerprint"], "plan.config_fingerprint")
     if fingerprint is None:
         _fail("plan.config_fingerprint is required")
     try:
         plan = FrozenPlaylistPlan(
-            schema_version=cast(Literal[1, 2], schema_version),
-            algorithm_version=cast(Literal[1, 2], algorithm_version),
+            schema_version=cast(Literal[1, 2, 3], schema_version),
+            algorithm_version=cast(Literal[1, 2, 3], algorithm_version),
             plan_id=plan_id,
             created_at=_timestamp(payload["created_at"], "plan.created_at"),
             left_device_id=DeviceId(_string(payload["left_device_id"], "plan.left_device_id")),
@@ -615,6 +622,7 @@ def decode_plan(
                     item,
                     f"plan.pairs[{index}]",
                     _V1_ISSUE_CODES if schema_version == 1 else ISSUE_CODES,
+                    schema_version=schema_version,
                 )
                 for index, item in enumerate(pairs_value)
             ),

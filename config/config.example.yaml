@@ -138,3 +138,6 @@ deletion:
   playlists:
     purge: true                  # false: M3U8 are not rewritten, entries are still removed
     unsupported: block           # block | preserve
+
+full_sync:
+  scope_policy: device          # device | catalog_scope

@@ -14,10 +14,8 @@ from sqlalchemy import text
 from factories.application import FakeProvider, FakeRegistry, make_entry
 from factories.paths import make_canonical, make_location
 from factories.task_runtime import migrate
+from syncope.application.catalog_sync import SyncExecutor, SyncStepState, compute_plan_fingerprint
 from syncope.application.dto.tasks import TaskId
-from syncope.application.sync.codec import compute_plan_fingerprint
-from syncope.application.sync.executor import SyncExecutor
-from syncope.application.sync.ports import SyncStepState
 from syncope.db import Database
 from syncope.domain.devices.models import DeviceKind, DeviceRoot
 from syncope.domain.paths.models import DeviceLocation
@@ -135,7 +133,7 @@ async def test_windows_to_android_copy_is_created_and_verified(tmp_path: Path) -
     )
     plan = replace(plan, plan_fingerprint=compute_plan_fingerprint(plan))
     async with database.engine.begin() as connection:
-        for task_id, kind in (("plan-task", "sync_plan"), ("apply-task", "sync_apply")):
+        for task_id, kind in (("plan-task", "catalog_sync_plan"), ("apply-task", "catalog_sync_apply")):
             await connection.execute(
                 text(
                     "INSERT INTO task_journal (task_id, kind, device_id, state, version, payload_version, "

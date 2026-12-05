@@ -2,6 +2,7 @@
 
 from syncope.db.models.base import Base
 from syncope.db.models.deletion import DeletionPlanRow, DeletionStepRow
+from syncope.db.models.full_sync import FullSyncActionRow, FullSyncRunRow
 from syncope.db.models.playlist_discovery import PlaylistScanReportRow
 from syncope.db.models.playlist_sync import (
     PlaylistSyncAudioGuardRow,
@@ -18,6 +19,8 @@ __all__ = [
     "Base",
     "DeletionPlanRow",
     "DeletionStepRow",
+    "FullSyncActionRow",
+    "FullSyncRunRow",
     "PlaylistEntryRow",
     "PlaylistRow",
     "PlaylistScanReportRow",

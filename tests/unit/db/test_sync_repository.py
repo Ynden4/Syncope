@@ -11,10 +11,9 @@ from sqlalchemy import text
 
 from factories.devices import make_android_device, make_root, make_windows_device
 from factories.paths import make_canonical, make_location
+from syncope.application.catalog_sync import SyncRecoveryObservation, SyncStepState, compute_plan_fingerprint
 from syncope.application.dto.tasks import TaskId
 from syncope.application.errors import InvalidTaskDataError, SyncPlanStorageError, SyncStepTransitionError
-from syncope.application.sync.codec import compute_plan_fingerprint
-from syncope.application.sync.ports import SyncRecoveryObservation, SyncStepState
 from syncope.db.database import Database
 from syncope.domain.sync.models import (
     FileEvidence,
@@ -92,7 +91,7 @@ async def _task(database: Database, task_id: str, *, kind: str, state: str = "su
 
 async def test_save_get_and_no_hidden_commit(database: Database) -> None:
     plan = _plan()
-    await _task(database, "plan-task", kind="sync_plan")
+    await _task(database, "plan-task", kind="catalog_sync_plan")
     async with database.unit_of_work() as uow:
         await uow.sync.save(TaskId("plan-task"), plan)
         # no commit
@@ -113,7 +112,7 @@ async def test_save_get_and_no_hidden_commit(database: Database) -> None:
 
 async def test_plan_is_unusable_until_planning_task_succeeds(database: Database) -> None:
     plan = _plan()
-    await _task(database, "plan-task", kind="sync_plan", state="running")
+    await _task(database, "plan-task", kind="catalog_sync_plan", state="running")
     async with database.unit_of_work() as uow:
         await uow.sync.save(TaskId("plan-task"), plan)
         await uow.commit()
@@ -123,8 +122,8 @@ async def test_plan_is_unusable_until_planning_task_succeeds(database: Database)
 
 async def test_claim_is_conditional_and_initializes_pending_steps(database: Database) -> None:
     plan = _plan()
-    await _task(database, "plan-task", kind="sync_plan")
-    await _task(database, "apply-task", kind="sync_apply", state="pending")
+    await _task(database, "plan-task", kind="catalog_sync_plan")
+    await _task(database, "apply-task", kind="catalog_sync_apply", state="pending")
     async with database.unit_of_work() as uow:
         await uow.sync.save(TaskId("plan-task"), plan)
         await uow.commit()
@@ -143,8 +142,8 @@ async def test_claim_is_conditional_and_initializes_pending_steps(database: Data
 
 async def test_step_cas_and_observation(database: Database) -> None:
     plan = _plan()
-    await _task(database, "plan-task", kind="sync_plan")
-    await _task(database, "apply-task", kind="sync_apply", state="pending")
+    await _task(database, "plan-task", kind="catalog_sync_plan")
+    await _task(database, "apply-task", kind="catalog_sync_apply", state="pending")
     async with database.unit_of_work() as uow:
         await uow.sync.save(TaskId("plan-task"), plan)
         await uow.commit()
@@ -166,7 +165,7 @@ async def test_step_cas_and_observation(database: Database) -> None:
 
 async def test_corrupt_artifact_is_refused(database: Database) -> None:
     plan = _plan()
-    await _task(database, "plan-task", kind="sync_plan")
+    await _task(database, "plan-task", kind="catalog_sync_plan")
     async with database.unit_of_work() as uow:
         await uow.sync.save(TaskId("plan-task"), plan)
         await uow.commit()
@@ -201,8 +200,8 @@ def _v2_plan() -> FrozenSyncPlan:
 
 
 async def test_v2_ledger_uses_copy_plus_delete_count(database: Database) -> None:
-    await _task(database, "plan-task", kind="sync_plan")
-    await _task(database, "apply-task", kind="sync_apply")
+    await _task(database, "plan-task", kind="catalog_sync_plan")
+    await _task(database, "apply-task", kind="catalog_sync_apply")
     plan = _v2_plan()
     async with database.unit_of_work() as uow:
         await uow.sync.save(TaskId("plan-task"), plan)

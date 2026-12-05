@@ -17,11 +17,13 @@ import contextlib
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
 from syncope.application.catalog.ports import CatalogExecutorProtocol
+from syncope.application.catalog_sync.ports import SyncTaskExecutorProtocol
 from syncope.application.devices.ports import (
     DeviceRegistryProtocol,
     DeviceTransportProviderProtocol,
@@ -38,6 +40,7 @@ from syncope.application.dto.tasks import (
     TaskState,
 )
 from syncope.application.errors import ExecutorStateError, TaskJournalError
+from syncope.application.full_sync.ports import FullSyncTaskExecutorProtocol
 from syncope.application.matching.ports import MatchingExecutorProtocol
 from syncope.application.playlists.ports import PlaylistExecutorProtocol
 from syncope.application.playlists.sync.models import (
@@ -48,7 +51,6 @@ from syncope.application.playlists.sync.ports import (
     PlaylistSyncInspectOutcome,
     PlaylistSyncTaskExecutorProtocol,
 )
-from syncope.application.sync.ports import SyncTaskExecutorProtocol
 from syncope.application.tasks.execution import (
     PlaylistSyncPresenter,
     ProgressPresenter,
@@ -78,6 +80,7 @@ class TaskManager:
         matching: MatchingExecutorProtocol | None = None,
         sync: SyncTaskExecutorProtocol | None = None,
         playlist_sync: PlaylistSyncTaskExecutorProtocol | None = None,
+        full_sync: FullSyncTaskExecutorProtocol | None = None,
         clock: Clock = lambda: datetime.now(UTC),
         id_factory: TaskIdFactory | None = None,
         monotonic: Callable[[], float] = time.monotonic,
@@ -117,6 +120,7 @@ class TaskManager:
             matching=matching,
             sync=sync,
             playlist_sync=playlist_sync,
+            full_sync=full_sync,
             progress=progress,
             lifecycle=self._lifecycle,
         )
@@ -256,6 +260,51 @@ class TaskManager:
         """Claim a sealed plan and create one pending apply task atomically."""
         return await self._submissions.submit_sync_apply(
             plan_id, confirm_deletes=confirm_deletes, on_progress=on_progress
+        )
+
+    async def preplan_full_sync(
+        self,
+        plan_id: str,
+        left: DeviceId,
+        right: DeviceId,
+        build: Callable[[DeviceEntry, DeviceEntry], Awaitable[object]],
+    ) -> object:
+        """Reserve both devices and build a sealed full-sync plan without a task."""
+        from syncope.application.full_sync.models import FullSyncPlan
+
+        plan = await self._submissions.preplan_full_sync(
+            plan_id,
+            left,
+            right,
+            lambda left_entry, right_entry: cast(
+                Awaitable[FullSyncPlan],
+                build(left_entry, right_entry),
+            ),
+        )
+        return plan
+
+    def release_full_sync_preplan(self, plan_id: str) -> None:
+        """Release the reservation of an unconfirmed preplan."""
+        self._release(TaskId(plan_id))
+
+    async def submit_full_sync(
+        self,
+        plan: object,
+        left: DeviceId,
+        right: DeviceId,
+        *,
+        on_progress: ProgressPresenter | None = None,
+    ) -> TaskRecord:
+        """Persist a preplanned full sync and start its worker."""
+        from syncope.application.full_sync.models import FullSyncPlan
+
+        if not isinstance(plan, FullSyncPlan):
+            raise ExecutorStateError("full sync submission requires a sealed plan")
+        return await self._submissions.submit_full_sync(
+            plan,
+            left,
+            right,
+            on_progress=on_progress,
         )
 
     async def submit_playlist_discover(

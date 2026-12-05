@@ -16,8 +16,14 @@ from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import cast
 
-from syncope.application.catalog.ports import CatalogFileReaderProtocol, CatalogReaderFactory
+from syncope.application.catalog.ports import (
+    CatalogFileReaderProtocol,
+    CatalogReaderFactory,
+    CatalogUnitOfWorkFactory,
+)
 from syncope.application.catalog.service import CatalogService
+from syncope.application.catalog_sync.executor import SyncExecutor
+from syncope.application.catalog_sync.task_executor import SyncTaskExecutor
 from syncope.application.deletion.planner import DeletionPlanner
 from syncope.application.deletion.service import DeletionService
 from syncope.application.devices.ports import (
@@ -28,6 +34,10 @@ from syncope.application.devices.ports import (
 from syncope.application.devices.service import DeviceCatalogService
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.errors import DeviceNotRunnableError, ExecutorBusyError, UnknownDeviceError
+from syncope.application.full_sync.deletion_planner import FullSyncDeletionPlanner
+from syncope.application.full_sync.planner import FullSyncPlanner
+from syncope.application.full_sync.ports import FullSyncUoWFactoryProtocol
+from syncope.application.full_sync.service import FullSyncTaskService
 from syncope.application.matching.service import MatchingService
 from syncope.application.playlists.ports import (
     PlaylistFileReaderProtocol,
@@ -38,13 +48,14 @@ from syncope.application.playlists.service import PlaylistService
 from syncope.application.playlists.sync.reads import PlaylistSyncUnitOfWorkFactory
 from syncope.application.playlists.sync.service import PlaylistSyncService
 from syncope.application.playlists.sync.writer import PublisherFactory
-from syncope.application.sync.task_executor import SyncTaskExecutor
 from syncope.application.tasks.manager import TaskManager
-from syncope.bootstrap.playlist_sync import build_playlist_sync_service
+from syncope.application.tasks.ports import TaskUnitOfWorkFactory
+from syncope.bootstrap.playlist_sync import build_playlist_sync_stack
 from syncope.bootstrap.playlist_sync import publisher_factory as default_playlist_publisher_factory
 from syncope.bootstrap.registry import YamlDeviceRegistry
 from syncope.bootstrap.transports import ConfigTransportProvider
 from syncope.config import (
+    AppConfig,
     ConfigStore,
     DatabaseOptions,
     DirectoryPairsConfig,
@@ -100,10 +111,13 @@ class CliRuntime:
     matching: MatchingService
     sync: SyncTaskExecutor | None
     playlist_sync: PlaylistSyncService | None
+    full_sync_planner: FullSyncPlanner | None
+    full_sync: FullSyncTaskService | None
     deletion: DeletionService | None
     database: Database
     base_dir: Path
     config_path: Path
+    config: AppConfig
 
 
 @asynccontextmanager
@@ -112,6 +126,7 @@ async def open_runtime(
     execute: bool = False,
     with_devices: bool = True,
     with_playlist_sync: bool = False,
+    with_full_sync: bool = False,
     with_deletion: bool = False,
     config_path: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -210,7 +225,12 @@ async def open_runtime(
         else:
             registry = _EmptyRegistry()
             provider = transports if transports is not None else _NoTransports()
-        music_catalog = CatalogService(database.unit_of_work, reader_factory, catalog_options)
+        uow_factory = cast(TaskUnitOfWorkFactory, database.unit_of_work)
+        music_catalog = CatalogService(
+            cast(CatalogUnitOfWorkFactory, database.unit_of_work),
+            reader_factory,
+            catalog_options,
+        )
         playlists = PlaylistService(
             cast(PlaylistUnitOfWorkFactory, database.unit_of_work),
             selected_playlist_reader_factory,
@@ -225,7 +245,7 @@ async def open_runtime(
                 registry,
                 provider,
                 pairs,
-                database.unit_of_work,
+                uow_factory,
                 topology=topology,
                 structure_mode=runtime_config.file_structure.mode,
                 leader_device_id=leader,
@@ -235,9 +255,11 @@ async def open_runtime(
                 max_cache_bytes=catalog_options.hashing.max_cache_bytes,
             )
         playlist_sync: PlaylistSyncService | None = None
-        if pairs is not None and with_playlist_sync:
+        full_sync_planner: FullSyncPlanner | None = None
+        full_sync_service: FullSyncTaskService | None = None
+        if pairs is not None and (with_playlist_sync or with_full_sync):
             pair_store = PlaylistPairStore(store.config_files().playlist_pairs, base_dir=base_dir)
-            playlist_sync = await build_playlist_sync_service(
+            playlist_stack = await build_playlist_sync_stack(
                 uow_factory=cast(PlaylistSyncUnitOfWorkFactory, database.unit_of_work),
                 registry=registry,
                 provider=provider,
@@ -249,8 +271,44 @@ async def open_runtime(
                 directory_pairs=pairs,
                 playlist_publisher_factory=playlist_publisher_factory,
             )
+            playlist_sync = playlist_stack.service
+            if with_full_sync and sync is not None:
+                full_sync_uow = cast(FullSyncUoWFactoryProtocol, database.unit_of_work)
+                full_sync_deletion_planner = FullSyncDeletionPlanner(full_sync_uow)
+                full_sync_planner = FullSyncPlanner(
+                    sync,
+                    playlist_stack.planner,
+                    full_sync_deletion_planner,
+                    full_sync_uow,
+                    runtime_config,
+                    playlist_stack.pairs,
+                    provider=provider,
+                    reader_factory=selected_playlist_reader_factory,
+                    publisher_factory=playlist_stack.publisher_factory,
+                )
+                full_sync_service = FullSyncTaskService(
+                    registry,
+                    provider,
+                    uow_factory,
+                    sync,
+                    SyncExecutor(
+                        registry,
+                        provider,
+                        uow_factory,
+                        temp_root=runtime_paths_config.tmp,
+                        max_cache_bytes=catalog_options.hashing.max_cache_bytes,
+                    ),
+                    playlist_sync,
+                    playlist_stack.reads,
+                    selected_playlist_reader_factory,
+                    playlist_stack.publisher_factory,
+                    playlist_pairs=playlist_stack.pairs,
+                    deletion_policy=runtime_config.deletion.playlists,
+                )
+        if with_full_sync and full_sync_service is None:
+            raise ConfigValidationError("full sync requires configured directory pairs")
         manager = TaskManager(
-            database.unit_of_work,
+            uow_factory,
             registry,
             provider,
             catalog=music_catalog,
@@ -258,6 +316,7 @@ async def open_runtime(
             matching=matching,
             sync=sync,
             playlist_sync=playlist_sync,
+            full_sync=full_sync_service,
         )
         deletion_service: DeletionService | None = None
         if with_deletion:
@@ -301,7 +360,7 @@ async def open_runtime(
             except BaseException:
                 ownership.release()
                 raise
-        device_catalog = DeviceCatalogService(registry, provider, database.unit_of_work)
+        device_catalog = DeviceCatalogService(registry, provider, uow_factory)
         yield CliRuntime(
             manager=manager,
             device_catalog=device_catalog,
@@ -310,10 +369,13 @@ async def open_runtime(
             matching=matching,
             sync=sync,
             playlist_sync=playlist_sync,
+            full_sync_planner=full_sync_planner,
+            full_sync=full_sync_service,
             deletion=deletion_service,
             database=database,
             base_dir=base_dir,
             config_path=store.path,
+            config=runtime_config,
         )
     finally:
         async with AsyncExitStack() as cleanup:

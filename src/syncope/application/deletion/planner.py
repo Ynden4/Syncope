@@ -60,9 +60,9 @@ from syncope.domain.tracks.models import HASH_ALGORITHM_VERSION, Track, TrackId,
 from syncope.exceptions import DomainError
 
 if TYPE_CHECKING:
+    from syncope.application.evidence import HashingBudget
     from syncope.application.playlists.ports import PlaylistReaderFactory
     from syncope.application.playlists.sync.writer import PublisherFactory
-    from syncope.application.sync.evidence import HashingBudget
 
 _EMPTY_FINGERPRINT = hashlib.sha256(b"{}").hexdigest()
 
@@ -134,7 +134,7 @@ class DeletionPlanner:
         self._publisher_factory = publisher_factory
         self._audio_extensions = audio_extensions
         if hashing is None:
-            from syncope.application.sync.evidence import HashingBudget
+            from syncope.application.evidence import HashingBudget
 
             hashing = HashingBudget()
         self._hashing = hashing
@@ -573,7 +573,7 @@ class DeletionPlanner:
                 raise DeletionStalePlanError(f"file facts changed since catalog observation: {location.raw_path!r}")
             digest = _full_digest(observation)
             if digest is not None:
-                from syncope.application.sync.evidence import full_sha256
+                from syncope.application.evidence import full_sha256
 
                 try:
                     actual = await full_sha256(

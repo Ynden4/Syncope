@@ -8,6 +8,11 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from syncope.application.catalog_sync.ports import (
+    StoredSyncPlan,
+    SyncDeletePreparationProtocol,
+    SyncTaskExecutorProtocol,
+)
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.tasks import (
     PLAYLIST_SYNC_PAYLOAD_VERSION,
@@ -35,11 +40,6 @@ from syncope.application.playlists.sync.models import (
 from syncope.application.playlists.sync.ports import (
     PlaylistSyncInspectOutcome,
     PlaylistSyncTaskExecutorProtocol,
-)
-from syncope.application.sync.ports import (
-    StoredSyncPlan,
-    SyncDeletePreparationProtocol,
-    SyncTaskExecutorProtocol,
 )
 from syncope.application.tasks.contexts import (
     playlist_discovery_context,
@@ -161,7 +161,7 @@ class SyncTaskSubmissions:
             record = self._record(
                 left_entry,
                 task_id,
-                TaskKind.SYNC_PLAN,
+                TaskKind.CATALOG_SYNC_PLAN,
                 now,
                 context,
                 payload_version=SYNC_PAYLOAD_VERSION,
@@ -175,7 +175,7 @@ class SyncTaskSubmissions:
                         payload={
                             "device_id": left.value,
                             "right_device_id": right.value,
-                            "kind": TaskKind.SYNC_PLAN.value,
+                            "kind": TaskKind.CATALOG_SYNC_PLAN.value,
                             "plan_id": plan_id,
                         },
                     ),
@@ -240,7 +240,7 @@ class SyncTaskSubmissions:
         record = self._record(
             left_entry,
             task_id,
-            TaskKind.SYNC_APPLY,
+            TaskKind.CATALOG_SYNC_APPLY,
             now,
             context,
             device_id=plan.left_device_id,
@@ -256,7 +256,7 @@ class SyncTaskSubmissions:
                         payload={
                             "device_id": plan.left_device_id.value,
                             "right_device_id": plan.right_device_id.value,
-                            "kind": TaskKind.SYNC_APPLY.value,
+                            "kind": TaskKind.CATALOG_SYNC_APPLY.value,
                             "plan_id": plan.plan_id,
                         },
                     ),

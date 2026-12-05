@@ -7,6 +7,7 @@ stored as user payloads.
 
 from __future__ import annotations
 
+from syncope.application.catalog_sync.codec import unpromoted_delete_previews
 from syncope.application.dto.catalog import CatalogScanOutcome
 from syncope.application.dto.playlists import PlaylistScanOutcome
 from syncope.application.dto.sync import SyncApplyOutcome, SyncPlanOutcome
@@ -27,7 +28,6 @@ from syncope.application.dto.tasks import (
 )
 from syncope.application.matching.errors import MatchingLimitExceededError
 from syncope.application.matching.ports import MatchingOutcome
-from syncope.application.sync.codec import unpromoted_delete_previews
 from syncope.domain.devices.scan import ScanResult
 from syncope.domain.sync.models import FrozenSyncPlan
 

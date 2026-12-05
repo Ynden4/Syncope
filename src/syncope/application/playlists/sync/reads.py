@@ -19,6 +19,7 @@ from typing import Protocol, Self
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.playlists import PlaylistCursor, PlaylistDetails, PlaylistHeader, PlaylistPage
 from syncope.application.dto.tasks import TaskId
+from syncope.application.evidence import HashingBudget, TransportEvidenceReader, full_sha256
 from syncope.application.matching.ports import MatchingOutcome, MatchingSideScope, MatchSide
 from syncope.application.matching.service import MatchingService
 from syncope.application.playlists.ports import PlaylistReaderFactory
@@ -28,7 +29,6 @@ from syncope.application.playlists.sync.discovery import (
     DiscoveryLimitError,
 )
 from syncope.application.playlists.sync.models import AudioGuard, PlaylistSyncError, TrackOccurrence
-from syncope.application.sync.evidence import HashingBudget, TransportEvidenceReader, full_sha256
 from syncope.domain.devices.models import Device, DeviceId, RootRole, non_track_roots, roles_for_path, track_roots
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition
@@ -490,6 +490,7 @@ class PlaylistSyncReads:
         *,
         budget: PlaylistReadBudget | None = None,
         identity_scopes: Sequence[MatchingSideScope] | None = None,
+        suppressed_path_keys: frozenset[tuple[str, str]] = frozenset(),
     ) -> PlaylistCopy:
         """Read one current playlist copy from its bytes and seal every fact."""
         device = entry.device
@@ -540,6 +541,8 @@ class PlaylistSyncReads:
                     f"playlist line cannot be resolved: {line.location!r}",
                     line=line.line_number,
                 ) from exc
+            if (resolved_location.device_id.value, location_keys(resolved_location).path_key) in suppressed_path_keys:
+                continue
             resolved.append((line.line_number, resolved_location, line.extinf))
 
         keys = [(device.device_id, location_keys(item[1]).path_key) for item in resolved]

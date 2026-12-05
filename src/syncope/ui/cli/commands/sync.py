@@ -8,11 +8,11 @@ import json
 import sys
 from collections.abc import Awaitable, Callable
 
+from syncope.application.catalog_sync.codec import encode_plan, unpromoted_delete_previews
+from syncope.application.catalog_sync.ports import StoredSyncPlan
 from syncope.application.dto.sync import SyncPlanOutcome
 from syncope.application.dto.tasks import SyncTaskProgress, SyncTaskSummary, TaskState, escape_control
 from syncope.application.errors import InvalidRequestError
-from syncope.application.sync.codec import encode_plan, unpromoted_delete_previews
-from syncope.application.sync.ports import StoredSyncPlan
 from syncope.domain.devices.models import DeviceId
 from syncope.ui.cli import render
 from syncope.ui.cli.commands.common import PRESENTER_INTERVAL, _plan_id_argument, open_runtime
