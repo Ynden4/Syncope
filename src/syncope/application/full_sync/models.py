@@ -53,6 +53,7 @@ WARNING_SEVERITIES: dict[str, WarningSeverity] = {
     "outside_scope_copy_preserved": WarningSeverity.PARTIAL,
     "outside_playlist_refs_preserved": WarningSeverity.PARTIAL,
     "playlist_references_left": WarningSeverity.PARTIAL,
+    "playlist_pair_skipped": WarningSeverity.INFO,
     "bidirectional_preview_preserved": WarningSeverity.INFO,
 }
 

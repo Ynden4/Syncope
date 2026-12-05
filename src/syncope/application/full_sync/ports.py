@@ -198,6 +198,8 @@ class PlaylistPlanningPort(Protocol):
         left_device_id: DeviceId,
         right_device_id: DeviceId,
         pair_id: str | None,
+        *,
+        pair_ids: Sequence[str] | None = None,
     ) -> PlaylistSyncPreparation: ...
 
     async def plan(

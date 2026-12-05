@@ -39,7 +39,7 @@ class _SyncExecutor:
 
 
 class _PlaylistService:
-    async def prepare(self, left, right, pair_id):
+    async def prepare(self, left, right, pair_id, *, pair_ids=None):
         del left, right, pair_id
         raise AssertionError("live scope validation is overridden")
 

@@ -55,7 +55,7 @@ class FakePlaylistSyncService:
             report=DiscoveryReport(proposals=(), saved_count=1 if save else 0, complete=True)
         )
 
-    async def prepare(self, left, right, pair_id):
+    async def prepare(self, left, right, pair_id, *, pair_ids=None):
         return cast(PlaylistSyncPreparation, object())
 
     async def validate_apply(self, plan) -> None:

@@ -296,7 +296,7 @@ class _FakePlaylistPlanner:
         self.schema_versions: list[int] = []
         self.projections: list[object] = []
 
-    async def prepare(self, left_device_id, right_device_id, pair_id):
+    async def prepare(self, left_device_id, right_device_id, pair_id, *, pair_ids=None):
         del pair_id
         return PlaylistSyncPreparation(
             left_entry=_entry(PRIMARY),
@@ -468,3 +468,36 @@ async def test_single_location_stale_target_owner_is_reconciled() -> None:
     )
     assert [track.value for track in plan.deletion_plan.merged_track_ids] == ["stale"]
     assert plan.deletion_plan.catalog_delete_track_ids == ()
+
+
+def test_auto_playlist_pair_outside_managed_roots_is_skipped() -> None:
+    from syncope.application.full_sync.deletion_planner import select_playlist_pairs
+
+    pairs = PlaylistPairsConfig.model_validate(
+        {
+            "schema_version": 1,
+            "pairs": [
+                {
+                    "id": "outside",
+                    "name": "Outside",
+                    "source": "manual",
+                    "matched_by": "manual",
+                    "refs": {
+                        "pc": {"path": r"C:\Other\Mix.m3u8", "name": "Mix"},
+                        "phone": {"path": "/storage/emulated/0/Music/Playlists/Mix.m3u8", "name": "Mix"},
+                    },
+                }
+            ],
+        }
+    )
+    selected = select_playlist_pairs(
+        pairs,
+        {PRIMARY.device_id: PRIMARY, FOLLOWER.device_id: FOLLOWER},
+        PRIMARY.device_id,
+        FOLLOWER.device_id,
+        None,
+    )
+    assert selected.pairs == ()
+    assert selected.locations == ()
+    assert len(selected.skipped) == 1
+    assert selected.skipped[0][0] == "outside"

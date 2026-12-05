@@ -386,14 +386,8 @@ class FullSyncTaskService:
         )
         if live.config_fingerprint != plan.catalog_plan.config_fingerprint:
             raise FullSyncApplyError("catalog sync configuration changed", code="full_sync_stale_plan")
-        preparation = await self._playlist_service.prepare(
-            left,
-            right,
-            plan.playlist_plan.requested_pair_id,
-        )
-        if preparation.config_fingerprint != plan.playlist_plan.config_fingerprint:
-            raise FullSyncApplyError("playlist sync configuration changed", code="full_sync_stale_plan")
-        if self._playlist_pairs is not None and self._deletion_policy is not None:
+        selected = None
+        if self._playlist_pairs is not None:
             if left.device is None or right.device is None:
                 raise FullSyncApplyError(
                     "devices have no validated descriptors",
@@ -406,6 +400,19 @@ class FullSyncTaskService:
                 right.device_id,
                 plan.playlist_plan.requested_pair_id,
             )
+        preparation = await self._playlist_service.prepare(
+            left,
+            right,
+            plan.playlist_plan.requested_pair_id,
+            pair_ids=(
+                None
+                if selected is None or plan.playlist_plan.requested_pair_id is not None
+                else tuple(pair.id for pair in selected.pairs)
+            ),
+        )
+        if preparation.config_fingerprint != plan.playlist_plan.config_fingerprint:
+            raise FullSyncApplyError("playlist sync configuration changed", code="full_sync_stale_plan")
+        if selected is not None and self._deletion_policy is not None:
             expected = deletion_config_fingerprint(
                 plan=plan.catalog_plan,
                 selected=selected,

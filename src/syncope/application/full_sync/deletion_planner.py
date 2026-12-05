@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from syncope.application.deletion.guards import DeletionGuards
 from syncope.application.deletion.m3u8 import purge_m3u8
 from syncope.application.deletion.models import DeletionTarget, PlaylistGuard
+from syncope.application.errors import SyncEvidenceError
 from syncope.application.full_sync.errors import FullSyncPlanningError
 from syncope.application.full_sync.models import (
     DeletionCandidatePlan,
@@ -34,7 +35,7 @@ from syncope.config.models import DeletionPlaylistsConfig, ScopePolicy
 from syncope.config.pairs import PlaylistPairConfig, PlaylistPairsConfig
 from syncope.domain.devices.models import Device, DeviceId, DeviceRoot, device_path, owning_root, path_key
 from syncope.domain.paths.models import DeviceLocation, location_keys
-from syncope.domain.playlists.paths import normalize_playlist_location
+from syncope.domain.playlists.paths import normalize_playlist_location, validate_playlist_location
 from syncope.domain.snapshots.models import SnapshotResult, SnapshotScopeKind, TrackSnapshot
 from syncope.domain.sync.models import (
     FileEvidence,
@@ -123,6 +124,7 @@ class SelectedPlaylistPairs:
     locations: tuple[DeviceLocation, ...]
     pair_keys: frozenset[tuple[str, str]]
     requested_pair_id: str | None
+    skipped: tuple[tuple[str, str, str], ...] = ()
 
     @property
     def pair_id(self) -> str | None:
@@ -149,30 +151,43 @@ def select_playlist_pairs(
         selected = tuple(candidates)
     locations: list[DeviceLocation] = []
     keys: set[tuple[str, str]] = set()
+    valid: list[PlaylistPairConfig] = []
+    skipped: list[tuple[str, str, str]] = []
     for pair in selected:
+        pair_locations: list[DeviceLocation] = []
+        pair_failed = False
         for device_value in (left_id.value, right_id.value):
             ref = pair.refs.get(device_value)
             device = devices.get(DeviceId(device_value))
             if ref is None or device is None:
                 continue
             try:
-                location = normalize_playlist_location(
-                    device,
-                    DeviceLocation(device_id=DeviceId(device_value), raw_path=ref.path),
-                )
-            except DomainError as exc:
-                raise FullSyncPlanningError(
-                    f"playlist pair {pair.id!r} references an unmanaged playlist",
-                    code="playlist_pair_invalid",
-                ) from exc
+                location = DeviceLocation(device_id=DeviceId(device_value), raw_path=ref.path)
+                validate_playlist_location(device, location)
+                location = normalize_playlist_location(device, location)
+            except (DomainError, SyncEvidenceError) as exc:
+                if requested_pair_id is not None:
+                    raise FullSyncPlanningError(
+                        f"playlist pair {pair.id!r} references an unmanaged playlist",
+                        code="playlist_pair_invalid",
+                    ) from exc
+                skipped.append((pair.id, device_value, ref.path))
+                pair_failed = True
+                break
+            pair_locations.append(location)
+        if pair_failed:
+            continue
+        valid.append(pair)
+        for location in pair_locations:
             if (location.device_id.value, location_keys(location).path_key) not in keys:
                 locations.append(location)
             keys.add((location.device_id.value, location_keys(location).path_key))
     return SelectedPlaylistPairs(
-        pairs=selected,
+        pairs=tuple(valid),
         locations=tuple(locations),
         pair_keys=frozenset(keys),
         requested_pair_id=requested_pair_id,
+        skipped=tuple(skipped),
     )
 
 

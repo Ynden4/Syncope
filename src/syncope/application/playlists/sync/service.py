@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from syncope.application.devices.ports import DeviceTransportProviderProtocol
@@ -78,8 +79,15 @@ class PlaylistSyncService:
         left: DeviceEntry,
         right: DeviceEntry,
         pair_id: str | None,
+        *,
+        pair_ids: Sequence[str] | None = None,
     ) -> PlaylistSyncPreparation:
-        return await self._planner.prepare(left.device_id, right.device_id, pair_id)
+        return await self._planner.prepare(
+            left.device_id,
+            right.device_id,
+            pair_id,
+            pair_ids=pair_ids,
+        )
 
     async def validate_apply(self, plan: FrozenPlaylistPlan) -> None:
         """Require the live scope/config to still match the sealed fingerprint."""

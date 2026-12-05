@@ -180,6 +180,8 @@ class PlaylistSyncPlanner:
         left: DeviceId,
         right: DeviceId,
         pair_id: str | None,
+        *,
+        pair_ids: Sequence[str] | None = None,
     ) -> PlaylistSyncPreparation:
         """Validate the selected devices and freeze the pair scope."""
         if left == right:
@@ -217,7 +219,10 @@ class PlaylistSyncPlanner:
                 raise InvalidRequestError(f"playlist pair {pair_id!r} is incomplete and create_missing is disabled")
             selected.append(await self._freeze_pair(pair, left_entry, right_entry, strict=True))
         else:
+            wanted = None if pair_ids is None else set(pair_ids)
             for pair in sorted(current_pairs.pairs, key=lambda item: item.id):
+                if wanted is not None and pair.id not in wanted:
+                    continue
                 if not pair.enabled or not set(pair.refs).issubset({left.value, right.value}):
                     continue
                 if len(pair.refs) != 2 and not create_missing:

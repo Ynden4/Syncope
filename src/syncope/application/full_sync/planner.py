@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,8 @@ from syncope.application.full_sync.models import (
     DeletionCandidatePlan,
     FullSyncDeletionPlan,
     FullSyncPlan,
+    FullSyncWarning,
+    WarningSeverity,
     full_sync_config_fingerprint,
 )
 from syncope.application.full_sync.ports import (
@@ -156,6 +159,7 @@ class FullSyncPlanner:
             left_device.device_id,
             right_device.device_id,
             selected.pair_id,
+            pair_ids=(None if selected.requested_pair_id is not None else tuple(pair.id for pair in selected.pairs)),
         )
         playlist_plan = await self._playlist.plan(
             preparation,
@@ -178,6 +182,21 @@ class FullSyncPlanner:
             scope_policy=scope_policy,
             playlist_plan=playlist_plan,
         )
+        if selected.skipped:
+            deletion_plan = replace(
+                deletion_plan,
+                warnings=deletion_plan.warnings
+                + tuple(
+                    FullSyncWarning(
+                        code="playlist_pair_skipped",
+                        severity=WarningSeverity.INFO,
+                        message=(f"playlist pair {pair_id!r} was skipped: {path!r} is outside managed playlist roots"),
+                        device_id=DeviceId(device_value),
+                        path=path,
+                    )
+                    for pair_id, device_value, path in selected.skipped
+                ),
+            )
         created_at = self._clock()
         if created_at.utcoffset() is None:
             raise InvalidRequestError("full-sync clock must return a timezone-aware timestamp")
