@@ -18,7 +18,7 @@ from typing import Literal, Protocol
 from uuid import UUID
 
 from syncope.application.dto.tasks import TaskId
-from syncope.application.errors import ApplicationError
+from syncope.application.playlists.sync.errors import InvalidPlaylistSyncPlanError
 from syncope.config.pairs import (
     PlaylistMatchKind,
     PlaylistPairConfig,
@@ -27,11 +27,7 @@ from syncope.config.pairs import (
 )
 from syncope.domain.devices.models import DeviceId, DeviceKind, DeviceRoot, RootRole, device_path
 from syncope.domain.paths.models import DeviceLocation, location_keys
-from syncope.domain.playlists.publish import (
-    InvalidPlaylistPublishRequestError,
-    PlaylistPublishRejected,
-    PlaylistPublishUncertain,
-)
+from syncope.domain.playlists.errors import InvalidPlaylistPublishRequestError
 from syncope.domain.playlists.publish import (
     PlaylistReplaceRequest as DomainPlaylistReplaceRequest,
 )
@@ -80,30 +76,6 @@ ISSUE_CODES = frozenset(
 )
 
 MAX_PLAN_PAIRS = 128
-
-
-class PlaylistSyncError(ApplicationError):
-    """Root error of the playlist sync slice."""
-
-
-class InvalidPlaylistSyncPlanError(PlaylistSyncError):
-    """A plan or one of its parts violates the sealed contract."""
-
-
-class PlaylistSyncPlanNotFoundError(PlaylistSyncError):
-    """No usable sealed playlist sync plan exists for the requested id."""
-
-
-class PlaylistSyncPlanConsumedError(PlaylistSyncError):
-    """The sealed playlist sync plan is already claimed by an apply task."""
-
-
-class PlaylistPlanStaleError(PlaylistSyncError):
-    """The live configuration or bytes no longer match the stored plan."""
-
-
-class PlaylistPlanInvalidError(PlaylistSyncError):
-    """A stored plan artifact is corrupt, tampered or unusable."""
 
 
 def _require_digest(value: object, name: str, *, allow_none: bool = False) -> str | None:
@@ -648,26 +620,16 @@ __all__ = [
     "DuplicateOccurrence",
     "FrozenPairPlan",
     "FrozenPlaylistPlan",
-    "InvalidPlaylistSyncPlanError",
     "Issue",
     "MissingPlaylistTarget",
     "PairMode",
-    "PlaylistPlanInvalidError",
-    "PlaylistPlanStaleError",
-    "PlaylistPublishRejected",
-    "PlaylistPublishUncertain",
     "PlaylistPublisherProtocol",
     "PlaylistReplaceRequest",
-    "PlaylistSyncError",
     "PlaylistWrite",
     "PlaylistWriteKind",
     "ProjectedCopy",
     "TrackOccurrence",
 ]
-
-
-class PlaylistPlanLimitError(PlaylistSyncError):
-    """A whole-plan input or output cap would be exceeded."""
 
 
 class PlaylistSyncStepState(StrEnum):

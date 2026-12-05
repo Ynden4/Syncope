@@ -10,11 +10,11 @@ import pytest
 
 from factories.paths import make_location
 from syncope.application.deletion.codec import (
-    DeletionArtifactError,
     compute_deletion_digest,
     decode_deletion,
     encode_deletion,
 )
+from syncope.application.deletion.errors import DeletionArtifactError
 from syncope.application.deletion.models import (
     DeletionArtifact,
     DeletionTarget,

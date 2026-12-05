@@ -13,19 +13,15 @@ import pytest
 from factories.application import FakeProvider, FakeRegistry, make_entry
 from factories.paths import make_location
 from syncope.application.dto.playlists import PlaylistHeader, PlaylistPage
-from syncope.application.playlists.sync.models import TrackOccurrence
-from syncope.application.playlists.sync.pairing import (
-    DiscoveryReport,
-    PlaylistDiscoveryError,
-    PlaylistPairDiscovery,
-)
-from syncope.application.playlists.sync.reads import (
+from syncope.application.playlists.sync.errors import (
     PlaylistCopyChangedError,
     PlaylistCopyUnresolvedError,
-    PlaylistSyncReads,
+    PlaylistDiscoveryError,
     PlaylistTranslationError,
-    TranslationContext,
 )
+from syncope.application.playlists.sync.models import TrackOccurrence
+from syncope.application.playlists.sync.pairing import DiscoveryReport, PlaylistPairDiscovery
+from syncope.application.playlists.sync.reads import PlaylistSyncReads, TranslationContext
 from syncope.config.errors import ConfigConflictError
 from syncope.config.pairs import PlaylistPairsConfig, PlaylistPairSource
 from syncope.config.pairs_store import PlaylistPairStore

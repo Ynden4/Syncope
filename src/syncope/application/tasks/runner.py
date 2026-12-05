@@ -31,11 +31,8 @@ from syncope.application.tasks.diagnostics import (
     sync_error,
     transport_error,
 )
-from syncope.application.tasks.execution import (
-    TaskExecution,
-    TaskResult,
-    TransportAcquisitionError,
-)
+from syncope.application.tasks.errors import TransportAcquisitionError
+from syncope.application.tasks.execution import TaskExecution, TaskResult
 from syncope.application.tasks.lifecycle import TaskLifecycle
 from syncope.application.tasks.progress import ProgressReporter
 

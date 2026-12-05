@@ -17,11 +17,13 @@ from typing import Protocol, Self
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.tasks import TaskId
 from syncope.application.evidence import HashingBudget, full_sha256
-from syncope.application.playlists.sync.models import (
-    MissingPlaylistTarget,
+from syncope.application.playlists.sync.errors import (
     PlaylistPlanInvalidError,
     PlaylistPlanLimitError,
     PlaylistPlanStaleError,
+)
+from syncope.application.playlists.sync.models import (
+    MissingPlaylistTarget,
     PlaylistSyncObservation,
     PlaylistSyncRepositoryProtocol,
     PlaylistSyncStepState,

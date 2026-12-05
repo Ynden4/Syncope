@@ -6,11 +6,10 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-from syncope.application.catalog_sync.planner import _InvalidCoverageError
+from syncope.application.catalog_sync.errors import InvalidCoverageError
+from syncope.application.errors import SyncEvidenceError, SyncHashError
 from syncope.application.evidence import (
     HashingBudget,
-    SyncEvidenceError,
-    SyncHashError,
     TransportEvidenceReader,
     full_sha256,
 )
@@ -240,7 +239,7 @@ async def _prepare_side(
     for entry in entries_by_key.values():
         canonical = to_canonical(entry.location, device)
         if canonical is None:
-            raise _InvalidCoverageError(device.device_id)
+            raise InvalidCoverageError(device.device_id)
         if canonical.slot != slot_scope.slot:
             continue
         owner = _owner_root(device, canonical)

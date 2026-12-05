@@ -22,12 +22,9 @@ from uuid import uuid4
 from syncope.domain.devices.models import Device
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.playlists.errors import PlaylistPublishRejected, PlaylistPublishUncertain
 from syncope.domain.playlists.paths import validate_playlist_location
-from syncope.domain.playlists.publish import (
-    PlaylistPublishRejected,
-    PlaylistPublishUncertain,
-    PlaylistReplaceRequest,
-)
+from syncope.domain.playlists.publish import PlaylistReplaceRequest
 from syncope.exceptions import DomainError
 from syncope.infra.adb._capabilities import CapabilityProbe
 from syncope.infra.adb._client import AdbGateway, RemoteStat, ShellResult

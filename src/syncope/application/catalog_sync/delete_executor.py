@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from pathlib import PurePath, PurePosixPath, PureWindowsPath
 
+from syncope.application.catalog_sync.errors import SyncDeleteFailedError, SyncDeleteUncertainError
 from syncope.application.catalog_sync.ports import SyncRecoveryObservation
 from syncope.application.dto.tasks import TaskError
 from syncope.application.evidence import HashingBudget, full_sha256
@@ -14,14 +15,6 @@ from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.snapshots.models import SnapshotScopeKind, TrackSnapshot
 from syncope.domain.sync.models import FrozenSyncPlan, SyncFileDelete
-
-
-class SyncDeleteFailedError(Exception):
-    """The delete was rejected before dispatch."""
-
-
-class SyncDeleteUncertainError(Exception):
-    """The transport may have performed the delete, but the result is unknown."""
 
 
 class SyncDeleteExecutor:
@@ -259,4 +252,4 @@ async def _observe_many_exact(
     return tuple(found.get(path_key(device.kind, location.raw_path)) for location in locations)
 
 
-__all__ = ["SyncDeleteExecutor", "SyncDeleteFailedError", "SyncDeleteUncertainError"]
+__all__ = ["SyncDeleteExecutor"]

@@ -12,9 +12,9 @@ import pytest
 
 from factories.paths import make_location
 from factories.playlist_plans import CREATED, digest, fact, make_pair, make_plan, make_write
+from syncope.application.playlists.sync.errors import InvalidPlaylistSyncPlanError, MergeTranslationError
 from syncope.application.playlists.sync.merge import (
     DedupeCandidate,
-    MergeTranslationError,
     dedupe_occurrences,
     merge_master,
     merge_peer,
@@ -23,16 +23,14 @@ from syncope.application.playlists.sync.models import (
     AudioGuard,
     DuplicateMode,
     DuplicateOccurrence,
-    InvalidPlaylistSyncPlanError,
     Issue,
-    PlaylistPublishRejected,
-    PlaylistPublishUncertain,
     PlaylistReplaceRequest,
     PlaylistWrite,
     TrackOccurrence,
 )
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.devices.scan import FilePrecondition
+from syncope.domain.playlists.errors import PlaylistPublishRejected, PlaylistPublishUncertain
 from syncope.domain.tracks.models import TrackId
 
 

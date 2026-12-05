@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from pathlib import PurePosixPath
 from uuid import uuid4
 
+from syncope.application.catalog_sync.errors import InvalidCoverageError, SyncPlanningError
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, device_path
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation
 from syncope.domain.paths.normalize import to_canonical, to_target
@@ -21,10 +22,6 @@ from syncope.domain.sync.models import (
     SyncPlan,
     SyncTopology,
 )
-
-
-class SyncPlanningError(ValueError):
-    """Raised when a dry plan cannot be built safely."""
 
 
 def snapshot_fingerprint(snapshot: DeviceSnapshot) -> str:
@@ -64,7 +61,7 @@ def _facts_by_canonical(
     for entry in snapshot.entries:
         canonical = to_canonical(entry.location, device)
         if canonical is None:
-            raise _InvalidCoverageError(device.device_id)
+            raise InvalidCoverageError(device.device_id)
         if scope_slot is not None and canonical.slot != scope_slot:
             continue
         if audio_extensions is not None:
@@ -104,14 +101,6 @@ def _target_location(canonical: CanonicalPath, device: Device, mode: FileStructu
     name = PurePosixPath(*canonical.path.value.parts).name
     raw = str(device_path(device.kind, root.raw).joinpath(name))
     return DeviceLocation(device.device_id, raw)
-
-
-class _InvalidCoverageError(Exception):
-    """A snapshot entry lies outside the frozen scope roots."""
-
-    def __init__(self, device_id: DeviceId) -> None:
-        self.device_id = device_id
-        super().__init__(f"snapshot entry lies outside device roots: {device_id.value}")
 
 
 class SyncPlanner:
@@ -351,7 +340,5 @@ class SyncPlanner:
 
 __all__ = [
     "SyncPlanner",
-    "SyncPlanningError",
-    "_InvalidCoverageError",
     "snapshot_fingerprint",
 ]

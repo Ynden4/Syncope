@@ -23,14 +23,19 @@ from syncope.application.errors import DeviceDisabledError, InvalidRequestError
 from syncope.application.evidence import HashingBudget, full_sha256
 from syncope.application.matching.ports import MatchingSideScope, MatchSide
 from syncope.application.matching.service import MatchingService
-from syncope.application.playlists.sync.discovery import (
+from syncope.application.playlists.sync.discovery import score_playlist_pairs
+from syncope.application.playlists.sync.errors import (
     DiscoveryLimitError,
-    score_playlist_pairs,
+    MergeTranslationError,
+    PlaylistCopyMissingError,
+    PlaylistCopyUnresolvedError,
+    PlaylistPlanLimitError,
+    PlaylistSyncReadError,
+    PlaylistTranslationError,
 )
 from syncope.application.playlists.sync.merge import (
     DedupeCandidate,
     DedupeResult,
-    MergeTranslationError,
     dedupe_occurrences,
     merge_peer,
 )
@@ -45,7 +50,6 @@ from syncope.application.playlists.sync.models import (
     Issue,
     MissingPlaylistTarget,
     PairMode,
-    PlaylistPlanLimitError,
     PlaylistWrite,
     PlaylistWriteKind,
     TrackOccurrence,
@@ -57,13 +61,9 @@ from syncope.application.playlists.sync.pairing import (
 )
 from syncope.application.playlists.sync.reads import (
     PlaylistCopy,
-    PlaylistCopyMissingError,
-    PlaylistCopyUnresolvedError,
     PlaylistReadBudget,
-    PlaylistSyncReadError,
     PlaylistSyncReads,
     PlaylistTargetState,
-    PlaylistTranslationError,
     TranslationContext,
     identity_scope,
 )
@@ -81,13 +81,10 @@ from syncope.config.pairs import (
 from syncope.domain.devices.models import Device, DeviceId, RootRole, device_path, owning_root
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.paths.models import DeviceLocation, location_keys
+from syncope.domain.playlists.errors import PlaylistRenderLimitError, UnsupportedPlaylistMetadataError
 from syncope.domain.playlists.models import PlaylistFormat, PlaylistId
 from syncope.domain.playlists.paths import normalize_playlist_location, validate_playlist_location
-from syncope.domain.playlists.render import (
-    PlaylistRenderLimitError,
-    UnsupportedPlaylistMetadataError,
-    render_m3u8,
-)
+from syncope.domain.playlists.render import render_m3u8
 from syncope.domain.sync.models import FileEvidence
 from syncope.exceptions import DomainError
 
@@ -1632,7 +1629,6 @@ __all__ = [
     "MAX_PLANNED_READ_BYTES",
     "PLANNING_ALGORITHM_VERSION",
     "FrozenPlaylistPair",
-    "PlaylistPlanLimitError",
     "PlaylistSyncPlanner",
     "PlaylistSyncPreparation",
 ]

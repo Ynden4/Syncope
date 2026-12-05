@@ -11,14 +11,9 @@ import pytest
 
 from logging_support import make_options, wait_until
 from syncope.config.converters import LoggingOptions
-from syncope.logging import (
-    WORKER_THREAD_NAME,
-    LoggingRuntime,
-    LoggingStartupError,
-    LoggingStateError,
-    start_logging,
-)
+from syncope.logging import WORKER_THREAD_NAME, LoggingRuntime, start_logging
 from syncope.logging._redaction import REDACTED
+from syncope.logging.errors import LoggingStartupError, LoggingStateError
 
 TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z ")
 

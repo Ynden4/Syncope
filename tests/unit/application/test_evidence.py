@@ -11,13 +11,8 @@ from factories.deletion import NOW, FakeDeletionDevice
 from factories.devices import make_root, make_windows_device
 from factories.paths import make_location
 from syncope.application import evidence
-from syncope.application.evidence import (
-    HashingBudget,
-    SyncEvidenceError,
-    SyncHashError,
-    TransportEvidenceReader,
-    full_sha256,
-)
+from syncope.application.errors import SyncEvidenceError, SyncHashError
+from syncope.application.evidence import HashingBudget, TransportEvidenceReader, full_sha256
 from syncope.domain.devices.models import DeviceKind
 
 _EXISTING = r"C:\Music\Artist\song.mp3"
@@ -145,7 +140,7 @@ async def test_full_sha256_timestamp_mismatch_is_typed_error() -> None:
 
 
 def test_error_identity_is_shared_with_catalog_ports() -> None:
-    from syncope.application.catalog_sync import SyncEvidenceError as CatalogSyncEvidenceError
+    from syncope.application.errors import SyncEvidenceError as ApplicationEvidenceError
 
-    assert CatalogSyncEvidenceError is evidence.SyncEvidenceError
-    assert issubclass(SyncHashError, SyncEvidenceError)
+    assert evidence.SyncEvidenceError is ApplicationEvidenceError
+    assert issubclass(SyncHashError, ApplicationEvidenceError)

@@ -9,11 +9,8 @@ from syncope.domain.devices.models import DeviceId, DeviceKind, DeviceRoot
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import ScanIssue, ScanIssueKind
 from syncope.domain.paths.models import DeviceLocation, location_keys
-from syncope.domain.playlists.publish import (
-    PlaylistPublishRejected,
-    PlaylistPublishUncertain,
-    PlaylistReplaceRequest,
-)
+from syncope.domain.playlists.errors import PlaylistPublishRejected, PlaylistPublishUncertain
+from syncope.domain.playlists.publish import PlaylistReplaceRequest
 from syncope.domain.snapshots.models import DeviceSnapshot, SnapshotResult, SnapshotScopeKind, TrackSnapshot
 
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)

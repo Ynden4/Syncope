@@ -12,11 +12,10 @@ from factories.devices import make_android_device, make_root, make_windows_devic
 from factories.paths import make_canonical, make_location
 from syncope.application.catalog_sync import (
     SyncDeleteExecutor,
-    SyncDeleteFailedError,
-    SyncDeleteUncertainError,
     SyncRecoveryObservation,
     compute_plan_fingerprint,
 )
+from syncope.application.catalog_sync.errors import SyncDeleteFailedError, SyncDeleteUncertainError
 from syncope.application.evidence import HashingBudget
 from syncope.domain.devices.models import DeviceKind
 from syncope.domain.sync.models import (

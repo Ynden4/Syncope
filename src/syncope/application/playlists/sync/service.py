@@ -7,8 +7,9 @@ from pathlib import Path
 from syncope.application.devices.ports import DeviceTransportProviderProtocol
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.tasks import PlaylistSyncTaskProgress, TaskId
+from syncope.application.playlists.sync.errors import PlaylistPlanStaleError
 from syncope.application.playlists.sync.executor import PlaylistSyncExecutor
-from syncope.application.playlists.sync.models import FrozenPlaylistPlan, PlaylistPlanStaleError
+from syncope.application.playlists.sync.models import FrozenPlaylistPlan
 from syncope.application.playlists.sync.pairing import PlaylistPairDiscovery
 from syncope.application.playlists.sync.planner import PlaylistSyncPlanner, PlaylistSyncPreparation
 from syncope.application.playlists.sync.ports import (

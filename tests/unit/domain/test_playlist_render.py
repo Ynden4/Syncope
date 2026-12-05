@@ -13,15 +13,15 @@ from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.playlists.errors import (
     InvalidM3U8Error,
     InvalidPlaylistPathError,
+    PlaylistRenderLimitError,
     TooManyPlaylistEntriesError,
     UnsupportedHlsPlaylistError,
+    UnsupportedPlaylistMetadataError,
 )
 from syncope.domain.playlists.paths import resolve_playlist_entry
 from syncope.domain.playlists.render import (
     MAX_RENDER_BYTES,
-    PlaylistRenderLimitError,
     RenderableEntry,
-    UnsupportedPlaylistMetadataError,
     parse_renderable_m3u8,
     render_m3u8,
 )

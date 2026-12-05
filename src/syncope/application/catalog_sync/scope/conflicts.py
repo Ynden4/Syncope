@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 
-from syncope.application.catalog_sync.scope_evidence import _make_conflict
+from syncope.application.catalog_sync.scope.evidence import _make_conflict
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, path_key
 from syncope.domain.paths.models import CanonicalPath, RelativePath
 from syncope.domain.paths.normalize import location_in_root

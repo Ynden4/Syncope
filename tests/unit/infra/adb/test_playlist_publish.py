@@ -10,14 +10,11 @@ from pathlib import PurePosixPath
 import pytest
 
 from factories.adb import FakeGateway
-from syncope.application.playlists.sync.models import (
-    PlaylistPublishRejected,
-    PlaylistPublishUncertain,
-    PlaylistReplaceRequest,
-)
+from syncope.application.playlists.sync.models import PlaylistReplaceRequest
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.playlists.errors import PlaylistPublishRejected, PlaylistPublishUncertain
 from syncope.infra.adb.android_device import AndroidDevice
 
 CONFIGURED = "/sdcard/Music"

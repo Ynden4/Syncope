@@ -37,13 +37,13 @@ from syncope.domain.devices.models import (
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition, ScanIssue
 from syncope.domain.paths.models import DeviceLocation, location_keys
-from syncope.domain.playlists.paths import validate_playlist_location
-from syncope.domain.playlists.publish import (
+from syncope.domain.playlists.errors import (
     InvalidPlaylistPublishRequestError,
     PlaylistPublishRejected,
     PlaylistPublishUncertain,
-    PlaylistReplaceRequest,
 )
+from syncope.domain.playlists.paths import validate_playlist_location
+from syncope.domain.playlists.publish import PlaylistReplaceRequest
 from syncope.domain.playlists.render import MAX_RENDER_BYTES
 from syncope.domain.sync.models import FileEvidence
 from syncope.exceptions import DomainError

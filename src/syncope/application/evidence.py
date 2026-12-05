@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import PurePosixPath, PureWindowsPath
 
+from syncope.application.errors import SyncEvidenceError, SyncHashError
 from syncope.domain.devices.models import Device, DeviceKind, DeviceRoot, device_path, path_key
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation
@@ -25,14 +26,6 @@ HASH_CHUNK_BYTES = 1024 * 1024
 MAX_FILE_HASH_BYTES = 512 * 1024 * 1024
 MAX_PLAN_HASH_BYTES = 2 * 1024 * 1024 * 1024
 MAX_HASH_SECONDS = 120.0
-
-
-class SyncEvidenceError(Exception):
-    """A targeted observation could not prove presence or absence."""
-
-
-class SyncHashError(SyncEvidenceError):
-    """A full-content digest could not be obtained within the dry budget."""
 
 
 @dataclass(slots=True)
@@ -209,8 +202,6 @@ __all__ = [
     "MAX_HASH_SECONDS",
     "MAX_PLAN_HASH_BYTES",
     "HashingBudget",
-    "SyncEvidenceError",
-    "SyncHashError",
     "TransportEvidenceReader",
     "full_sha256",
     "path_sort_key",

@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from syncope.exceptions import ApplicationError
 
-class FullSyncError(Exception):
+
+class FullSyncError(ApplicationError):
     """Base class carrying a stable machine-readable code."""
 
     code = "full_sync_error"
+
+
+class FullSyncPlanError(FullSyncError):
+    """A full-sync payload is malformed, non-canonical or inconsistent."""
 
 
 class FullSyncPlanningError(FullSyncError):
@@ -53,6 +59,7 @@ class FullSyncApplyError(FullSyncError):
 __all__ = [
     "FullSyncApplyError",
     "FullSyncError",
+    "FullSyncPlanError",
     "FullSyncPlanInvalidError",
     "FullSyncPlanStaleError",
     "FullSyncPlanningError",

@@ -1,6 +1,5 @@
 """Public application facade of the matching slice."""
 
-from syncope.application.matching.errors import MatchingLimitExceededError
 from syncope.application.matching.ports import (
     DEFAULT_MATCHING_LIMITS,
     MATCHING_ALGORITHM_VERSION,
@@ -37,7 +36,6 @@ __all__ = [
     "FullHashRuleSpec",
     "MatchSide",
     "MatchingExecutorProtocol",
-    "MatchingLimitExceededError",
     "MatchingLimits",
     "MatchingOutcome",
     "MatchingPolicy",

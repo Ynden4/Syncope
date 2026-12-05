@@ -15,10 +15,8 @@ from syncope.application.dto.tasks import (
     escape_control,
 )
 from syncope.application.errors import InvalidRequestError
-from syncope.application.playlists.sync.models import (
-    CreatedPairLink,
-    PlaylistSyncPlanNotFoundError,
-)
+from syncope.application.playlists.sync.errors import PlaylistSyncPlanNotFoundError
+from syncope.application.playlists.sync.models import CreatedPairLink
 from syncope.application.playlists.sync.ports import (
     PlaylistDiscoveryOutcome,
     PlaylistSyncApplyOutcome,

@@ -17,19 +17,22 @@ from typing import Protocol
 from syncope.application.devices.ports import DeviceRegistryProtocol, DeviceTransportProviderProtocol
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.playlists import PlaylistHeader
-from syncope.application.errors import DeviceDisabledError, InvalidRequestError, UnknownDeviceError
+from syncope.application.errors import DeviceDisabledError, UnknownDeviceError
 from syncope.application.matching.ports import MatchingSideScope, MatchSide
 from syncope.application.playlists.sync.discovery import (
-    DiscoveryLimitError,
     DiscoveryReport,
     PlaylistCandidate,
     PlaylistPairProposal,
     score_playlist_pairs,
 )
+from syncope.application.playlists.sync.errors import (
+    DiscoveryLimitError,
+    PlaylistDiscoveryError,
+    PlaylistSyncReadError,
+)
 from syncope.application.playlists.sync.reads import (
     PlaylistCopy,
     PlaylistReadBudget,
-    PlaylistSyncReadError,
     PlaylistSyncReads,
     identity_scope,
 )
@@ -57,10 +60,6 @@ class PlaylistPairStoreProtocol(Protocol):
         *,
         complete: bool = True,
     ) -> PlaylistPairsConfig: ...
-
-
-class PlaylistDiscoveryError(InvalidRequestError):
-    """Discovery request or save snapshot is invalid."""
 
 
 def reserved_sides(
@@ -367,7 +366,6 @@ class PlaylistPairDiscovery:
 
 
 __all__ = [
-    "PlaylistDiscoveryError",
     "PlaylistPairDiscovery",
     "PlaylistPairStoreProtocol",
 ]

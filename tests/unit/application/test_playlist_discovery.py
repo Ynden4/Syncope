@@ -9,8 +9,6 @@ import pytest
 from factories.paths import make_location
 from syncope.application.playlists.sync.discovery import (
     FUZZY_THRESHOLD_BPS,
-    DiscoveryLimitError,
-    InvalidDiscoveryInputError,
     PlaylistCandidate,
     content_score_bps,
     discovery_pair_id,
@@ -18,6 +16,7 @@ from syncope.application.playlists.sync.discovery import (
     normalize_playlist_name,
     score_playlist_pairs,
 )
+from syncope.application.playlists.sync.errors import DiscoveryLimitError, InvalidDiscoveryInputError
 from syncope.domain.devices.models import DeviceId
 
 

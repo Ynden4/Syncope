@@ -18,12 +18,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from syncope.application.dto.tasks import TaskId, TaskState
 from syncope.application.playlists.sync.codec import decode_plan, encode_plan
 from syncope.application.playlists.sync.discovery import DiscoveryReport
-from syncope.application.playlists.sync.models import (
-    DuplicateEvidence,
-    FrozenPlaylistPlan,
+from syncope.application.playlists.sync.errors import (
     PlaylistPlanInvalidError,
     PlaylistPlanLimitError,
     PlaylistPlanStaleError,
+)
+from syncope.application.playlists.sync.models import (
+    DuplicateEvidence,
+    FrozenPlaylistPlan,
     PlaylistSyncDuplicateRecord,
     PlaylistSyncGuardRecord,
     PlaylistSyncIssueRecord,

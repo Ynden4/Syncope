@@ -39,15 +39,6 @@ from syncope.config.converters import (
     sync_topology,
     validate_playlist_pairs,
 )
-from syncope.config.errors import (
-    ConfigConflictError,
-    ConfigError,
-    ConfigNotFoundError,
-    ConfigReadError,
-    ConfigSecretError,
-    ConfigValidationError,
-    ConfigWriteError,
-)
 from syncope.config.loader import (
     default_config_path,
     default_directory_pairs_path,
@@ -110,16 +101,9 @@ __all__ = [
     "AndroidDeviceConfig",
     "AppConfig",
     "CatalogConfig",
-    "ConfigConflictError",
-    "ConfigError",
     "ConfigFiles",
     "ConfigModel",
-    "ConfigNotFoundError",
-    "ConfigReadError",
-    "ConfigSecretError",
     "ConfigStore",
-    "ConfigValidationError",
-    "ConfigWriteError",
     "ConflictPolicy",
     "DatabaseConfig",
     "DatabaseOptions",

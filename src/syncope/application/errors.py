@@ -1,10 +1,6 @@
 """Errors of the application layer (ADR-0026)."""
 
-from syncope.exceptions import SyncopeBaseError
-
-
-class ApplicationError(SyncopeBaseError):
-    """Root error for application services."""
+from syncope.exceptions import ApplicationError
 
 
 class InvalidTaskDataError(ApplicationError):
@@ -83,3 +79,37 @@ class SyncPlanStorageError(ApplicationError):
 
 class SyncStepTransitionError(ApplicationError):
     """Raised when a conditional step transition no longer matches the ledger."""
+
+
+class SyncEvidenceError(ApplicationError):
+    """A targeted observation could not prove presence or absence."""
+
+
+class SyncHashError(SyncEvidenceError):
+    """A full-content digest could not be obtained within the dry budget."""
+
+
+__all__ = [
+    "ApplicationError",
+    "CatalogConfigurationError",
+    "DeviceBusyError",
+    "DeviceDisabledError",
+    "DeviceNotRunnableError",
+    "ExecutorBusyError",
+    "ExecutorStateError",
+    "InvalidCursorError",
+    "InvalidRequestError",
+    "InvalidTaskDataError",
+    "InvalidTaskTransitionError",
+    "SyncEvidenceError",
+    "SyncHashError",
+    "SyncPlanConsumedError",
+    "SyncPlanNotFoundError",
+    "SyncPlanStorageError",
+    "SyncStepTransitionError",
+    "TaskJournalError",
+    "TaskNotFoundError",
+    "TaskVersionConflictError",
+    "UnknownDeviceError",
+    "UnknownTrackError",
+]

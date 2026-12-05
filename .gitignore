@@ -38,3 +38,4 @@ Desktop.ini
 # AI agent handoff notes (local only)
 /ai-context/
 /.kilo/
+/AGENTS.md

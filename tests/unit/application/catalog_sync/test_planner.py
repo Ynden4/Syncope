@@ -7,7 +7,8 @@ import pytest
 
 from factories.devices import make_android_device, make_root, make_windows_device
 from factories.snapshots import DEFAULT_TAKEN_AT
-from syncope.application.catalog_sync import SyncPlanner, SyncPlanningError, plan_scope
+from syncope.application.catalog_sync import SyncPlanner, plan_scope
+from syncope.application.catalog_sync.errors import SyncPlanningError
 from syncope.domain.devices.models import Device
 from syncope.domain.devices.scan import ScanIssue, ScanIssueKind
 from syncope.domain.paths.models import DeviceLocation

@@ -10,6 +10,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, cast
 
 from syncope.application.deletion.models import DeletionTarget, PlaylistGuard
+from syncope.application.full_sync.errors import FullSyncPlanError
 from syncope.application.full_sync.models import (
     DELETION_PLAN_SCHEMA_VERSION,
     WARNING_SEVERITIES,
@@ -55,10 +56,6 @@ _PRECONDITION_KEYS = frozenset({"size", "modified_at"})
 _GUARD_KEYS = frozenset({"original", "output", "removed_lines"})
 _PRESERVED_KEYS = frozenset({"track_id", "reason"})
 _WARNING_KEYS = frozenset({"code", "severity", "message", "track_id", "device_id", "path"})
-
-
-class FullSyncPlanError(Exception):
-    """A full-sync payload is malformed, non-canonical or inconsistent."""
 
 
 def _fail(message: str) -> None:
@@ -438,7 +435,6 @@ def decode_deletion_plan(data: bytes | str) -> FullSyncDeletionPlan:
 __all__ = [
     "FULL_SYNC_SCHEMA_VERSION",
     "MAX_ARTIFACT_BYTES",
-    "FullSyncPlanError",
     "decode_deletion_plan",
     "deletion_payload",
     "encode_deletion_plan",

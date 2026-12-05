@@ -21,10 +21,14 @@ from syncope.application.playlists.sync.codec import (
 )
 from syncope.application.playlists.sync.discovery import (
     DiscoveryReport,
-    DiscoveryReportInvalidError,
     PlaylistCandidate,
     PlaylistPairProposal,
     discovery_pair_id,
+)
+from syncope.application.playlists.sync.errors import (
+    DiscoveryReportInvalidError,
+    PlaylistPlanInvalidError,
+    PlaylistPlanLimitError,
 )
 from syncope.application.playlists.sync.models import (
     AudioGuard,
@@ -34,8 +38,6 @@ from syncope.application.playlists.sync.models import (
     FrozenPlaylistPlan,
     Issue,
     MissingPlaylistTarget,
-    PlaylistPlanInvalidError,
-    PlaylistPlanLimitError,
     PlaylistWrite,
     PlaylistWriteKind,
 )

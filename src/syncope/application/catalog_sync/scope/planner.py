@@ -10,9 +10,9 @@ from pathlib import PurePosixPath
 from uuid import uuid4
 
 from syncope.application.catalog_sync.codec import compute_plan_fingerprint
-from syncope.application.catalog_sync.planner import SyncPlanningError, _InvalidCoverageError
-from syncope.application.catalog_sync.scope_conflicts import _filter_actions
-from syncope.application.catalog_sync.scope_evidence import (
+from syncope.application.catalog_sync.errors import InvalidCoverageError, SyncPlanningError
+from syncope.application.catalog_sync.scope.conflicts import _filter_actions
+from syncope.application.catalog_sync.scope.evidence import (
     _casefold_key,
     _conflict_key,
     _coverage_ok,
@@ -26,7 +26,7 @@ from syncope.application.catalog_sync.scope_evidence import (
     _scope_slot_roots,
     _SideFacts,
 )
-from syncope.application.catalog_sync.scope_fingerprint import _action_sort_key, _config_fingerprint, _side_fingerprint
+from syncope.application.catalog_sync.scope.fingerprint import _action_sort_key, _config_fingerprint, _side_fingerprint
 from syncope.application.evidence import HashingBudget, TransportEvidenceReader
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, path_key
 from syncope.domain.devices.ports import BaseDevice
@@ -502,7 +502,7 @@ async def plan_scope(
                 right_id=right_device.device_id,
                 proof=proofs.get(right_device.device_id) if structure_mode is FileStructureMode.FLAT else None,
             )
-        except _InvalidCoverageError as exc:
+        except InvalidCoverageError as exc:
             blockers[("invalid_coverage", slot_scope.slot)] = SyncBlocker("invalid_coverage", slot_scope.slot)
             issues.append(SyncSideIssue(device_id=exc.device_id, code="invalid_coverage", path=None))
             continue

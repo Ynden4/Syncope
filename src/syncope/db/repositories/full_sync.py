@@ -15,12 +15,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from syncope.application.dto.tasks import TaskId
-from syncope.application.full_sync.codec import (
-    FullSyncPlanError,
-    decode_deletion_plan,
-    encode_deletion_plan,
-)
-from syncope.application.full_sync.errors import FullSyncPlanInvalidError
+from syncope.application.full_sync.codec import decode_deletion_plan, encode_deletion_plan
+from syncope.application.full_sync.errors import FullSyncPlanError, FullSyncPlanInvalidError
 from syncope.application.full_sync.ledger import planned_actions
 from syncope.application.full_sync.models import (
     FullSyncActionKind,

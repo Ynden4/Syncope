@@ -10,12 +10,8 @@ import pytest
 
 from factories.devices import make_android_device, make_root, make_windows_device
 from factories.paths import make_canonical, make_location
-from syncope.application.catalog_sync import (
-    InvalidSyncPlanError,
-    compute_plan_fingerprint,
-    decode_plan,
-    encode_plan,
-)
+from syncope.application.catalog_sync import compute_plan_fingerprint, decode_plan, encode_plan
+from syncope.application.catalog_sync.errors import InvalidSyncPlanError
 from syncope.domain.sync.errors import InvalidSyncActionError
 from syncope.domain.sync.models import (
     FileEvidence,

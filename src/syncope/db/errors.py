@@ -1,10 +1,10 @@
 """Errors of the persistence layer (ADR-0018, ADR-0020)."""
 
-from syncope.exceptions import SyncopeBaseError
+from syncope.exceptions import DatabaseError
 
 
-class DatabaseError(SyncopeBaseError):
-    """Root error for the persistence layer."""
+class SchemaMismatchError(DatabaseError):
+    """Raised when the database schema does not match the expected Alembic head."""
 
 
 class DatabaseConfigurationError(DatabaseError):
@@ -73,3 +73,26 @@ class RegexWorkerError(DatabaseError):
 
 class UnitOfWorkStateError(DatabaseError):
     """Raised when a UnitOfWork operation is used outside its active context."""
+
+
+__all__ = [
+    "DataIntegrityError",
+    "DatabaseConfigurationError",
+    "DatabaseError",
+    "DatabaseMappingError",
+    "DatabaseOperationError",
+    "DatabaseTransactionError",
+    "DuplicateLocationError",
+    "DuplicatePlaylistError",
+    "DuplicateTrackError",
+    "FullSyncRunError",
+    "MissingTrackReferenceError",
+    "PlaylistLocationConflictError",
+    "PlaylistNotFoundError",
+    "RegexExecutionTimeoutError",
+    "RegexWorkerError",
+    "SchemaMismatchError",
+    "TrackNotFoundError",
+    "UnitOfWorkStateError",
+    "UnsupportedTrackFilterError",
+]

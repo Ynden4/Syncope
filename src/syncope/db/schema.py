@@ -14,11 +14,7 @@ from alembic.script import ScriptDirectory
 from sqlalchemy import text
 
 from syncope.db.database import Database
-from syncope.db.errors import DatabaseError
-
-
-class SchemaMismatchError(DatabaseError):
-    """Raised when the database schema does not match the expected Alembic head."""
+from syncope.db.errors import SchemaMismatchError
 
 
 def expected_head() -> str:

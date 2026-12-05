@@ -21,12 +21,9 @@ from syncope.application.dto.tasks import (
 )
 from syncope.application.errors import DeviceBusyError
 from syncope.application.playlists.sync.discovery import DiscoveryReport
+from syncope.application.playlists.sync.errors import PlaylistPlanStaleError, PlaylistSyncPlanConsumedError
 from syncope.application.playlists.sync.executor import ApplyReport, InspectReport
-from syncope.application.playlists.sync.models import (
-    PlaylistPlanStaleError,
-    PlaylistSyncPlanConsumedError,
-    PlaylistSyncStepState,
-)
+from syncope.application.playlists.sync.models import PlaylistSyncStepState
 from syncope.application.playlists.sync.planner import PlaylistSyncPreparation
 from syncope.application.playlists.sync.ports import (
     PlaylistDiscoveryOutcome,

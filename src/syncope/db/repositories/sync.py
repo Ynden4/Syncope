@@ -13,7 +13,8 @@ import hashlib
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from syncope.application.catalog_sync.codec import InvalidSyncPlanError, decode_plan, encode_plan
+from syncope.application.catalog_sync.codec import decode_plan, encode_plan
+from syncope.application.catalog_sync.errors import InvalidSyncPlanError
 from syncope.application.catalog_sync.ports import (
     StoredSyncPlan,
     SyncRecoveryObservation,

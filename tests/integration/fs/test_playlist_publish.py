@@ -13,13 +13,11 @@ from pathlib import Path
 import pytest
 
 from factories.devices import make_root, make_windows_device
-from syncope.application.playlists.sync.models import (
-    PlaylistPublishRejected,
-    PlaylistReplaceRequest,
-)
+from syncope.application.playlists.sync.models import PlaylistReplaceRequest
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.playlists.errors import PlaylistPublishRejected
 from syncope.infra.fs.windows.playlist_publish import WindowsPlaylistPublisher
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows checked-handle publisher")

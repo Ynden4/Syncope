@@ -7,7 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from syncope.application.dto.tasks import TaskId, TaskKind, TaskState
 from syncope.application.playlists.sync.codec import decode_discovery_proposal, encode_discovery_proposal
-from syncope.application.playlists.sync.discovery import DiscoveryReport, DiscoveryReportInvalidError
+from syncope.application.playlists.sync.discovery import DiscoveryReport
+from syncope.application.playlists.sync.errors import DiscoveryReportInvalidError
 from syncope.db.models.playlist_discovery import PlaylistScanReportRow
 from syncope.db.models.tasks import TaskJournalEventRow, TaskJournalRow
 

@@ -41,3 +41,42 @@ class InvalidPlaylistPathError(PlaylistPathError):
 
 class UnsupportedPlaylistReferenceError(PlaylistPathError):
     """The entry is a URI, UNC or network reference; references are not imported."""
+
+
+class UnsupportedPlaylistMetadataError(InvalidM3U8Error):
+    """The copy contains comments or directives this slice cannot preserve."""
+
+
+class PlaylistRenderLimitError(InvalidM3U8Error):
+    """The generated playlist would exceed the fixed file-size limit."""
+
+
+class PlaylistPublishRejected(DomainError):  # noqa: N818 - contract name
+    """Publication is proven not to have been dispatched or to have replaced nothing."""
+
+
+class PlaylistPublishUncertain(DomainError):  # noqa: N818 - contract name
+    """Publication may have happened; the outcome cannot be proven."""
+
+
+class InvalidPlaylistPublishRequestError(DomainError):
+    """A replacement request violates the guarded publication contract."""
+
+
+__all__ = [
+    "InvalidM3U8Error",
+    "InvalidPlaylistEncodingError",
+    "InvalidPlaylistFilterError",
+    "InvalidPlaylistIdError",
+    "InvalidPlaylistPathError",
+    "InvalidPlaylistPublishRequestError",
+    "PlaylistError",
+    "PlaylistPathError",
+    "PlaylistPublishRejected",
+    "PlaylistPublishUncertain",
+    "PlaylistRenderLimitError",
+    "TooManyPlaylistEntriesError",
+    "UnsupportedHlsPlaylistError",
+    "UnsupportedPlaylistMetadataError",
+    "UnsupportedPlaylistReferenceError",
+]

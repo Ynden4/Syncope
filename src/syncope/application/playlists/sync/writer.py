@@ -18,13 +18,12 @@ from typing import Protocol
 
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.evidence import HashingBudget
+from syncope.application.playlists.sync.errors import PlaylistPlanInvalidError, PlaylistPlanStaleError
 from syncope.application.playlists.sync.models import (
     AudioGuard,
     CreatedPairLink,
     FrozenPlaylistPlan,
     MissingPlaylistTarget,
-    PlaylistPlanInvalidError,
-    PlaylistPlanStaleError,
     PlaylistSyncObservation,
     PlaylistSyncStepState,
     PlaylistWrite,
@@ -35,11 +34,8 @@ from syncope.domain.devices.models import Device, DeviceId
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
-from syncope.domain.playlists.publish import (
-    PlaylistPublishRejected,
-    PlaylistPublishUncertain,
-    PlaylistReplaceRequest,
-)
+from syncope.domain.playlists.errors import PlaylistPublishRejected, PlaylistPublishUncertain
+from syncope.domain.playlists.publish import PlaylistReplaceRequest
 from syncope.domain.sync.models import FileEvidence
 
 

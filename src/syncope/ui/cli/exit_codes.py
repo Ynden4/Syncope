@@ -27,8 +27,8 @@ from syncope.application.full_sync.errors import (
     FullSyncPlanningError,
     FullSyncPlanStaleError,
 )
-from syncope.application.playlists.sync.discovery import DiscoveryLimitError
-from syncope.application.playlists.sync.models import (
+from syncope.application.playlists.sync.errors import (
+    DiscoveryLimitError,
     PlaylistSyncPlanConsumedError,
     PlaylistSyncPlanNotFoundError,
 )

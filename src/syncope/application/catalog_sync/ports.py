@@ -10,7 +10,6 @@ from typing import Protocol, runtime_checkable
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.sync import SyncApplyOutcome, SyncPlanOutcome
 from syncope.application.dto.tasks import SyncTaskContext, SyncTaskProgress, TaskId
-from syncope.application.evidence import SyncEvidenceError
 from syncope.domain.devices.models import Device, DeviceId, DeviceRoot
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.paths.models import DeviceLocation
@@ -235,7 +234,6 @@ __all__ = [
     "FlatProofDeviceProtocol",
     "LegacySyncSnapshotProviderProtocol",
     "SyncDeletePreparationProtocol",
-    "SyncEvidenceError",
     "SyncEvidenceReader",
     "SyncPlanRepositoryProtocol",
     "SyncPlannerProtocol",

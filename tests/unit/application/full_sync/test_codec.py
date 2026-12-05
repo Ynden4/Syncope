@@ -9,11 +9,8 @@ from datetime import UTC, datetime
 import pytest
 
 from syncope.application.deletion.models import DeletionTarget, PlaylistGuard
-from syncope.application.full_sync.codec import (
-    FullSyncPlanError,
-    decode_deletion_plan,
-    encode_deletion_plan,
-)
+from syncope.application.full_sync.codec import decode_deletion_plan, encode_deletion_plan
+from syncope.application.full_sync.errors import FullSyncPlanError
 from syncope.application.full_sync.models import (
     FullSyncDeletionPlan,
     FullSyncUnlink,

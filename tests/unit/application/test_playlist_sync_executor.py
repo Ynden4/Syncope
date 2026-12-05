@@ -14,12 +14,14 @@ import factories.playlist_sync as harness
 from factories.paths import make_location
 from factories.playlist_plans import CREATED, make_pair, make_plan, make_write
 from syncope.application.dto.tasks import TaskId
-from syncope.application.playlists.sync.executor import PlaylistSyncExecutor
-from syncope.application.playlists.sync.models import (
-    MissingPlaylistTarget,
+from syncope.application.playlists.sync.errors import (
     PlaylistPlanInvalidError,
     PlaylistPlanLimitError,
     PlaylistPlanStaleError,
+)
+from syncope.application.playlists.sync.executor import PlaylistSyncExecutor
+from syncope.application.playlists.sync.models import (
+    MissingPlaylistTarget,
     PlaylistSyncObservation,
     PlaylistSyncStepState,
     PlaylistWrite,

@@ -23,16 +23,12 @@ from syncope.logging._runtime import (
     LoggingStats,
     start_logging,
 )
-from syncope.logging.errors import LoggingError, LoggingStartupError, LoggingStateError
 
 __all__ = [
     "LOGGER_NAME",
     "QUEUE_CAPACITY",
     "WORKER_THREAD_NAME",
-    "LoggingError",
     "LoggingRuntime",
-    "LoggingStartupError",
-    "LoggingStateError",
     "LoggingStats",
     "start_logging",
 ]

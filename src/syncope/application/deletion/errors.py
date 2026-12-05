@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from syncope.application.errors import ApplicationError
+from syncope.exceptions import ApplicationError
 
 
 class DeletionError(ApplicationError):
     """Root error of the deletion application slice."""
 
     code = "deletion_failed"
+
+
+class DeletionArtifactError(DeletionError):
+    """A deletion payload is malformed, non-canonical or tampered with."""
 
 
 class DeletionInvalidTargetError(DeletionError):
@@ -51,8 +55,21 @@ class DeletionStepTransitionError(DeletionError):
     code = "deletion_step_conflict"
 
 
+class DeletionConfirmationRequiredError(DeletionError):
+    code = "deletion_confirmation_required"
+
+
+class DeletionPlanStartedError(DeletionError):
+    code = "deletion_plan_started"
+
+
+class DeletionPlanNotResumableError(DeletionError):
+    code = "deletion_plan_not_resumable"
+
+
 __all__ = [
     "DeletionAmbiguousMatchError",
+    "DeletionArtifactError",
     "DeletionConfirmationRequiredError",
     "DeletionCoverageUnprovenError",
     "DeletionError",
@@ -67,15 +84,3 @@ __all__ = [
     "DeletionStepTransitionError",
     "DeletionStepUncertainError",
 ]
-
-
-class DeletionConfirmationRequiredError(DeletionError):
-    code = "deletion_confirmation_required"
-
-
-class DeletionPlanStartedError(DeletionError):
-    code = "deletion_plan_started"
-
-
-class DeletionPlanNotResumableError(DeletionError):
-    code = "deletion_plan_not_resumable"

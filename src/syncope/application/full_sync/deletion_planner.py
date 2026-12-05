@@ -29,7 +29,7 @@ from syncope.application.full_sync.models import (
     preferred_preserved_reason,
 )
 from syncope.application.full_sync.ports import FullSyncUoWFactoryProtocol
-from syncope.application.playlists.sync.models import PlaylistPlanInvalidError
+from syncope.application.playlists.sync.errors import PlaylistPlanInvalidError
 from syncope.config.models import DeletionPlaylistsConfig, ScopePolicy
 from syncope.config.pairs import PlaylistPairConfig, PlaylistPairsConfig
 from syncope.domain.devices.models import Device, DeviceId, DeviceRoot, device_path, owning_root, path_key

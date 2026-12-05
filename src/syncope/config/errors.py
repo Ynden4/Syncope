@@ -7,11 +7,7 @@ errors are formatted from pydantic `loc`/`msg`/`type` only.
 
 from collections.abc import Sequence
 
-from syncope.exceptions import SyncopeBaseError
-
-
-class ConfigError(SyncopeBaseError):
-    """Root error of the configuration layer."""
+from syncope.exceptions import ConfigError
 
 
 class ConfigNotFoundError(ConfigError):

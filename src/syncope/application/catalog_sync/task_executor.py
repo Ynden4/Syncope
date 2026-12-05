@@ -10,8 +10,8 @@ from pathlib import Path
 
 from syncope.application.catalog_sync.codec import compute_plan_fingerprint
 from syncope.application.catalog_sync.delete_executor import SyncDeleteExecutor
+from syncope.application.catalog_sync.errors import SyncPlanningError
 from syncope.application.catalog_sync.executor import SyncExecutor
-from syncope.application.catalog_sync.planner import SyncPlanningError
 from syncope.application.catalog_sync.ports import (
     CatalogPlanEvidence,
     FlatProofDeviceProtocol,
@@ -20,9 +20,8 @@ from syncope.application.catalog_sync.ports import (
     SyncStepRecord,
     SyncStepState,
 )
-from syncope.application.catalog_sync.scope import resolve_sync_scope
-from syncope.application.catalog_sync.scope_fingerprint import _config_fingerprint
-from syncope.application.catalog_sync.scope_planner import ScopeSnapshotProvider, plan_scope
+from syncope.application.catalog_sync.scope import ScopeSnapshotProvider, plan_scope, resolve_sync_scope
+from syncope.application.catalog_sync.scope.fingerprint import _config_fingerprint
 from syncope.application.devices.ports import (
     DeviceRegistryProtocol,
     DeviceTransportProviderProtocol,
@@ -31,8 +30,8 @@ from syncope.application.devices.ports import (
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.sync import SyncApplyOutcome, SyncPlanOutcome
 from syncope.application.dto.tasks import SyncTaskContext, SyncTaskProgress, TaskError, TaskId
-from syncope.application.errors import InvalidRequestError, SyncPlanNotFoundError
-from syncope.application.evidence import SyncEvidenceError, TransportEvidenceReader
+from syncope.application.errors import InvalidRequestError, SyncEvidenceError, SyncPlanNotFoundError
+from syncope.application.evidence import TransportEvidenceReader
 from syncope.application.tasks.ports import TaskUnitOfWorkFactory
 from syncope.config.pairs import DirectoryPairsConfig
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, is_excluded_path, path_key

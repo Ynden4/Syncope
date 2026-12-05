@@ -11,13 +11,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from syncope.application.playlists.sync.models import (
-    PlaylistPublishRejected,
-    PlaylistReplaceRequest,
-)
+from syncope.application.playlists.sync.models import PlaylistReplaceRequest
 from syncope.domain.devices.models import DeviceId, DeviceKind, device_path
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.playlists.errors import PlaylistPublishRejected
 from syncope.domain.snapshots.models import (
     DeviceSnapshot,
     SnapshotResult,

@@ -33,6 +33,7 @@ from syncope.infra.fs.errors import (
     DeviceRootUnavailableError,
     DeviceUnsafePathError,
     WindowsDeviceError,
+    _StopWalkError,
 )
 from syncope.infra.fs.windows import _paths, _win32
 
@@ -68,10 +69,6 @@ class _JobOutcome:
     facts: tuple[FileFact, ...]
     issues: tuple[ScanIssue, ...]
     fatal: BaseException | None = None
-
-
-class _StopWalkError(Exception):
-    """Internal cooperative stop signal for a worker."""
 
 
 def issue_from_error(path: PureWindowsPath | str, error: BaseException) -> ScanIssue:

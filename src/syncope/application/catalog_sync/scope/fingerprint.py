@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Mapping
 
-from syncope.application.catalog_sync.scope_evidence import _scope_slot_roots, _seconds, _SideFacts
+from syncope.application.catalog_sync.scope.evidence import _scope_slot_roots, _seconds, _SideFacts
 from syncope.application.evidence import HashingBudget
 from syncope.domain.devices.models import Device, DeviceId, path_key
 from syncope.domain.sync.models import (

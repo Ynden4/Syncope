@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, cast
 
+from syncope.application.deletion.errors import DeletionArtifactError
 from syncope.application.deletion.models import (
     DELETION_WARNINGS,
     DeletionArtifact,
@@ -48,10 +49,6 @@ _TOP_KEYS = frozenset(
         "warnings",
     }
 )
-
-
-class DeletionArtifactError(Exception):
-    """A deletion payload is malformed, non-canonical or tampered with."""
 
 
 def _fail(message: str) -> None:
@@ -387,7 +384,6 @@ def compute_deletion_digest(artifact: DeletionArtifact) -> str:
 __all__ = [
     "MAX_ARTIFACT_BYTES",
     "SCHEMA_VERSION",
-    "DeletionArtifactError",
     "canonical_payload",
     "compute_deletion_digest",
     "decode_deletion",

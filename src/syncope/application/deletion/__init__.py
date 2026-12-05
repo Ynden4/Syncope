@@ -1,10 +1,6 @@
 """Explicit deletion application slice (ADR-0032)."""
 
-from syncope.application.deletion.codec import (
-    DeletionArtifactError,
-    decode_deletion,
-    encode_deletion,
-)
+from syncope.application.deletion.codec import decode_deletion, encode_deletion
 from syncope.application.deletion.guards import DeletionGuards
 from syncope.application.deletion.m3u8 import purge_m3u8
 from syncope.application.deletion.models import (
@@ -18,7 +14,6 @@ from syncope.application.deletion.models import (
 
 __all__ = [
     "DeletionArtifact",
-    "DeletionArtifactError",
     "DeletionGuards",
     "DeletionResult",
     "DeletionStepState",

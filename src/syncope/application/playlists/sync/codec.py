@@ -15,10 +15,15 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
 from syncope.application.playlists.sync.discovery import (
-    DiscoveryReportInvalidError,
     PlaylistCandidate,
     PlaylistPairProposal,
     discovery_pair_id,
+)
+from syncope.application.playlists.sync.errors import (
+    DiscoveryReportInvalidError,
+    InvalidPlaylistSyncPlanError,
+    PlaylistPlanInvalidError,
+    PlaylistPlanLimitError,
 )
 from syncope.application.playlists.sync.models import (
     ISSUE_CODES,
@@ -29,12 +34,9 @@ from syncope.application.playlists.sync.models import (
     DuplicateOccurrence,
     FrozenPairPlan,
     FrozenPlaylistPlan,
-    InvalidPlaylistSyncPlanError,
     Issue,
     MissingPlaylistTarget,
     PairMode,
-    PlaylistPlanInvalidError,
-    PlaylistPlanLimitError,
     PlaylistWrite,
     PlaylistWriteKind,
 )

@@ -13,11 +13,11 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from syncope.application.playlists.sync.errors import InvalidPlaylistSyncPlanError, MergeTranslationError
 from syncope.application.playlists.sync.models import (
     DuplicateEvidence,
     DuplicateMode,
     DuplicateOccurrence,
-    InvalidPlaylistSyncPlanError,
     TrackOccurrence,
 )
 
@@ -36,10 +36,6 @@ def _require_digest(value: object, name: str) -> str | None:
     if not isinstance(value, str) or _HEX64.fullmatch(value) is None:
         raise InvalidPlaylistSyncPlanError(f"{name} must be a lowercase SHA-256 digest or None")
     return value
-
-
-class MergeTranslationError(InvalidPlaylistSyncPlanError):
-    """An appended occurrence has no resolved local translation."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,7 +264,6 @@ def dedupe_occurrences(candidates: Sequence[DedupeCandidate], *, mode: Duplicate
 __all__ = [
     "DedupeCandidate",
     "DedupeResult",
-    "MergeTranslationError",
     "dedupe_occurrences",
     "merge_master",
     "merge_peer",

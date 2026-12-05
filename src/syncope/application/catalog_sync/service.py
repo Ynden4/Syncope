@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from syncope.application.catalog_sync.planner import SyncPlanner, SyncPlanningError, snapshot_fingerprint
+from syncope.application.catalog_sync.errors import SyncPlanningError
+from syncope.application.catalog_sync.planner import SyncPlanner, snapshot_fingerprint
 from syncope.application.catalog_sync.ports import LegacySyncSnapshotProviderProtocol
-from syncope.application.catalog_sync.scope_planner import ScopeSnapshotProvider, plan_scope
-from syncope.application.catalog_sync.scope_projection import plan_to_dict
+from syncope.application.catalog_sync.scope import ScopeSnapshotProvider, plan_scope, plan_to_dict
 from syncope.application.devices.ports import (
     DeviceRegistryProtocol,
     DeviceTransportProviderProtocol,
@@ -74,7 +74,6 @@ class SyncService:
 __all__ = [
     "ScopeSnapshotProvider",
     "SyncPlanner",
-    "SyncPlanningError",
     "SyncService",
     "TransportSnapshotProvider",
     "plan_scope",

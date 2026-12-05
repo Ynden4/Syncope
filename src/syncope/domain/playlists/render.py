@@ -23,8 +23,10 @@ from syncope.domain.playlists.errors import (
     InvalidM3U8Error,
     InvalidPlaylistEncodingError,
     InvalidPlaylistPathError,
+    PlaylistRenderLimitError,
     TooManyPlaylistEntriesError,
     UnsupportedHlsPlaylistError,
+    UnsupportedPlaylistMetadataError,
 )
 from syncope.domain.playlists.paths import resolve_playlist_entry, validate_playlist_location
 
@@ -33,14 +35,6 @@ MAX_RENDER_ENTRIES = 50_000
 
 _BOM = b"\xef\xbb\xbf"
 _HLS_PREFIX = "#EXT-X-"
-
-
-class UnsupportedPlaylistMetadataError(InvalidM3U8Error):
-    """The copy contains comments or directives this slice cannot preserve."""
-
-
-class PlaylistRenderLimitError(InvalidM3U8Error):
-    """The generated playlist would exceed the fixed file-size limit."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,11 +190,9 @@ def render_m3u8(
 __all__ = [
     "MAX_RENDER_BYTES",
     "MAX_RENDER_ENTRIES",
-    "PlaylistRenderLimitError",
     "RenderableEntry",
     "RenderableLine",
     "RenderableOccurrence",
-    "UnsupportedPlaylistMetadataError",
     "parse_renderable_m3u8",
     "render_m3u8",
 ]

@@ -9,7 +9,8 @@ import pytest
 
 import syncope.logging._runtime as runtime_module
 from logging_support import make_options
-from syncope.logging import WORKER_THREAD_NAME, LoggingStartupError, start_logging
+from syncope.logging import WORKER_THREAD_NAME, start_logging
+from syncope.logging.errors import LoggingStartupError
 
 
 def logger() -> logging.Logger:

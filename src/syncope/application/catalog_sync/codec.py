@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, cast
 
+from syncope.application.catalog_sync.errors import SyncArtifactError
 from syncope.domain.devices.models import DeviceId, DeviceKind, DeviceRoot, path_key
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation, RelativePath
 from syncope.domain.sync.models import (
@@ -86,13 +87,6 @@ _TOP_KEYS_V1 = frozenset(
 )
 _TOP_KEYS_V2 = _TOP_KEYS_V1 | {"delete_actions"}
 _MAX_TEXT = 4096
-
-
-class SyncArtifactError(Exception):
-    """A plan payload is malformed, non-canonical or tampered with."""
-
-
-InvalidSyncPlanError = SyncArtifactError
 
 
 def _fail(message: str) -> None:
@@ -852,8 +846,6 @@ __all__ = [
     "MAX_ARTIFACT_BYTES",
     "SCHEMA_VERSION",
     "SCHEMA_VERSION_V2",
-    "InvalidSyncPlanError",
-    "SyncArtifactError",
     "canonical_payload",
     "compute_plan_fingerprint",
     "decode_plan",

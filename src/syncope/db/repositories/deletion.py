@@ -15,8 +15,9 @@ from sqlalchemy import Table, delete, insert, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from syncope.application.deletion.codec import DeletionArtifactError, decode_deletion, encode_deletion
+from syncope.application.deletion.codec import decode_deletion, encode_deletion
 from syncope.application.deletion.errors import (
+    DeletionArtifactError,
     DeletionPlanStorageError,
     DeletionStepTransitionError,
 )

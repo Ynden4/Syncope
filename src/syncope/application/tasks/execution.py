@@ -64,14 +64,6 @@ type TaskLatestProgress = (
 )
 
 
-class TransportAcquisitionError(Exception):
-    """Internal marker separating connection failures from scan failures."""
-
-    def __init__(self, original: Exception) -> None:
-        super().__init__(str(original))
-        self.original = original
-
-
 @dataclass(frozen=True, slots=True)
 class TaskOutcome:
     """Result of one task.
@@ -123,5 +115,4 @@ __all__ = [
     "TaskLatestProgress",
     "TaskOutcome",
     "TaskResult",
-    "TransportAcquisitionError",
 ]

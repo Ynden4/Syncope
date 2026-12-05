@@ -20,13 +20,13 @@ from syncope.application.playlists.sync.discovery import (
     PlaylistPairProposal,
     discovery_pair_id,
 )
+from syncope.application.playlists.sync.errors import PlaylistPlanInvalidError
 from syncope.application.playlists.sync.models import (
     AudioGuard,
     DuplicateOccurrence,
     FrozenPairPlan,
     Issue,
     MissingPlaylistTarget,
-    PlaylistPlanInvalidError,
     PlaylistSyncObservation,
     PlaylistSyncStepState,
     PlaylistWrite,

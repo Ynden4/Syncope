@@ -11,12 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from syncope.application.playlists.sync.models import (
-    PlaylistPublishRejected,
-    PlaylistReplaceRequest,
-)
+from syncope.application.playlists.sync.models import PlaylistReplaceRequest
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot
 from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.playlists.errors import PlaylistPublishRejected
 from syncope.infra.adb._shell import quote
 from syncope.infra.adb.android_device import AndroidDevice
 

@@ -12,22 +12,10 @@ from dataclasses import dataclass
 
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.playlists.errors import InvalidPlaylistPublishRequestError
 from syncope.domain.playlists.render import MAX_RENDER_BYTES
-from syncope.exceptions import DomainError
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
-
-
-class PlaylistPublishRejected(DomainError):  # noqa: N818 - contract name
-    """Publication is proven not to have been dispatched or to have replaced nothing."""
-
-
-class PlaylistPublishUncertain(DomainError):  # noqa: N818 - contract name
-    """Publication may have happened; the outcome cannot be proven."""
-
-
-class InvalidPlaylistPublishRequestError(DomainError):
-    """A replacement request violates the guarded publication contract."""
 
 
 def _require_digest(value: object, name: str) -> str:
@@ -61,9 +49,4 @@ class PlaylistReplaceRequest:
             raise InvalidPlaylistPublishRequestError("replacement output digest does not match the bytes")
 
 
-__all__ = [
-    "InvalidPlaylistPublishRequestError",
-    "PlaylistPublishRejected",
-    "PlaylistPublishUncertain",
-    "PlaylistReplaceRequest",
-]
+__all__ = ["PlaylistReplaceRequest"]

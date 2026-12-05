@@ -1,10 +1,6 @@
 """Errors raised by the logging runtime."""
 
-from syncope.exceptions import SyncopeBaseError
-
-
-class LoggingError(SyncopeBaseError):
-    """Base error of the `syncope.logging` package."""
+from syncope.exceptions import LoggingError
 
 
 class LoggingStartupError(LoggingError):

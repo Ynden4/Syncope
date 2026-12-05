@@ -19,10 +19,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from syncope.application.catalog_sync.codec import unpromoted_delete_previews
-from syncope.application.catalog_sync.delete_executor import (
-    SyncDeleteExecutor,
+from syncope.application.catalog_sync.delete_executor import SyncDeleteExecutor
+from syncope.application.catalog_sync.errors import (
     SyncDeleteFailedError,
     SyncDeleteUncertainError,
+    SyncExecutionError,
 )
 from syncope.application.catalog_sync.ports import (
     StoredSyncPlan,
@@ -63,10 +64,6 @@ class _PublishState:
 
     def mark(self) -> None:
         self.published = True
-
-
-class SyncExecutionError(RuntimeError):
-    """A physical action could not be completed safely."""
 
 
 @dataclass(slots=True)
@@ -879,7 +876,6 @@ async def _hash_source(transport: BaseDevice, location: DeviceLocation, size: in
 
 __all__ = [
     "SyncDeleteStep",
-    "SyncExecutionError",
     "SyncExecutionResult",
     "SyncExecutor",
     "SyncStep",

@@ -5,10 +5,10 @@ this hierarchy at the adapter boundary. Domain services never see ADB or
 Win32 exception types.
 """
 
-from syncope.exceptions import SyncopeBaseError
+from syncope.exceptions import InfrastructureError
 
 
-class AdbDeviceError(SyncopeBaseError):
+class AdbDeviceError(InfrastructureError):
     """Base error of the Android ADB transport."""
 
 

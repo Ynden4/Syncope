@@ -15,13 +15,12 @@ import factories.playlist_sync as harness
 from factories.devices import make_root, make_windows_device
 from factories.paths import make_location
 from factories.playlist_plans import CREATED, fact, make_pair, make_plan, make_write
+from syncope.application.playlists.sync.errors import PlaylistPlanStaleError
 from syncope.application.playlists.sync.models import (
     AudioGuard,
     CreatedPairLink,
     FrozenPairPlan,
     MissingPlaylistTarget,
-    PlaylistPlanStaleError,
-    PlaylistPublishRejected,
     PlaylistReplaceRequest,
     PlaylistSyncObservation,
     PlaylistSyncStepState,
@@ -34,6 +33,7 @@ from syncope.config.pairs import PlaylistPairsConfig
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
+from syncope.domain.playlists.errors import PlaylistPublishRejected
 from syncope.domain.sync.models import FileEvidence
 from syncope.domain.tracks.models import TrackId
 from syncope.infra.fs.windows.playlist_publish import WindowsPlaylistPublisher

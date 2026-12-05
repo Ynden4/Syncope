@@ -17,7 +17,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from syncope.application.errors import ApplicationError
+from syncope.application.playlists.sync.errors import DiscoveryLimitError, InvalidDiscoveryInputError
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.paths.models import DeviceLocation, location_keys
 from syncope.domain.playlists.models import PlaylistId
@@ -33,22 +33,6 @@ type ProposalStatus = Literal["eligible", "ambiguous", "unverified"]
 type MatchKind = Literal["name", "content"]
 
 _NON_ALNUM = re.compile(r"[\W_]+")
-
-
-class DiscoveryError(ApplicationError):
-    """Root error of playlist pair discovery."""
-
-
-class DiscoveryLimitError(DiscoveryError):
-    """A discovery cap would be exceeded; no truncated result may be saved."""
-
-
-class InvalidDiscoveryInputError(DiscoveryError):
-    """A candidate header or reservation is structurally invalid."""
-
-
-class DiscoveryReportInvalidError(DiscoveryError):
-    """A stored or encoded discovery report is malformed or noncanonical."""
 
 
 def normalize_playlist_name(name: str) -> str:
@@ -327,11 +311,7 @@ __all__ = [
     "MAX_PAIR_COMPARISONS",
     "MAX_VERIFIED_READ_BYTES",
     "SAVE_MARGIN_BPS",
-    "DiscoveryError",
-    "DiscoveryLimitError",
     "DiscoveryReport",
-    "DiscoveryReportInvalidError",
-    "InvalidDiscoveryInputError",
     "MatchKind",
     "PlaylistCandidate",
     "PlaylistPairProposal",

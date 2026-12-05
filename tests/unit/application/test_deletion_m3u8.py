@@ -14,9 +14,9 @@ from syncope.domain.playlists.errors import (
     InvalidPlaylistEncodingError,
     InvalidPlaylistPathError,
     UnsupportedHlsPlaylistError,
+    UnsupportedPlaylistMetadataError,
     UnsupportedPlaylistReferenceError,
 )
-from syncope.domain.playlists.render import UnsupportedPlaylistMetadataError
 
 
 def _windows() -> tuple[object, DeviceLocation]:

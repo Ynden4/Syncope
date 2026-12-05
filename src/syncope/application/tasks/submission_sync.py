@@ -33,7 +33,7 @@ from syncope.application.errors import (
     SyncPlanNotFoundError,
     SyncPlanStorageError,
 )
-from syncope.application.playlists.sync.models import (
+from syncope.application.playlists.sync.errors import (
     PlaylistSyncPlanConsumedError,
     PlaylistSyncPlanNotFoundError,
 )

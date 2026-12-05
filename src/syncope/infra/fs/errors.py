@@ -1,9 +1,9 @@
 """Errors raised by filesystem device adapters."""
 
-from syncope.exceptions import SyncopeBaseError
+from syncope.exceptions import InfrastructureError, SyncopeBaseError
 
 
-class WindowsDeviceError(SyncopeBaseError):
+class WindowsDeviceError(InfrastructureError):
     """Base error of the Windows filesystem transport."""
 
 
@@ -65,3 +65,7 @@ class DevicePreconditionError(WindowsDeviceError):
 
 class DeviceOperationCancelledError(WindowsDeviceError):
     """A blocking operation stopped cooperatively before completion."""
+
+
+class _StopWalkError(SyncopeBaseError):
+    """Internal cooperative stop signal for a worker."""

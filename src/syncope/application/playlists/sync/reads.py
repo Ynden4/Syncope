@@ -23,15 +23,18 @@ from syncope.application.evidence import HashingBudget, TransportEvidenceReader,
 from syncope.application.matching.ports import MatchingOutcome, MatchingSideScope, MatchSide
 from syncope.application.matching.service import MatchingService
 from syncope.application.playlists.ports import PlaylistReaderFactory
-from syncope.application.playlists.sync.discovery import (
-    MAX_HEADERS_PER_SIDE,
-    MAX_VERIFIED_READ_BYTES,
+from syncope.application.playlists.sync.discovery import MAX_HEADERS_PER_SIDE, MAX_VERIFIED_READ_BYTES
+from syncope.application.playlists.sync.errors import (
     DiscoveryLimitError,
+    PlaylistCopyChangedError,
+    PlaylistCopyMissingError,
+    PlaylistCopyUnresolvedError,
+    PlaylistSyncReadError,
+    PlaylistTranslationError,
 )
 from syncope.application.playlists.sync.models import (
     AudioGuard,
     CopyProjection,
-    PlaylistSyncError,
     ProjectedCopy,
     TrackOccurrence,
 )
@@ -53,36 +56,6 @@ MAX_PLAYLIST_FILE_BYTES = 4 * 1024 * 1024
 MAX_PLAYLIST_ENTRIES = 50_000
 CATALOG_LOOKUP_CHUNK = 500
 _DIGEST_HEX = 64
-
-
-class PlaylistSyncReadError(PlaylistSyncError):
-    """A playlist copy could not be read or resolved as one exact source."""
-
-
-class PlaylistCopyMissingError(PlaylistSyncReadError):
-    """The selected playlist file does not exist as a regular managed file."""
-
-
-class PlaylistCopyChangedError(PlaylistSyncReadError):
-    """The playlist changed between observation and verified reading."""
-
-
-class PlaylistCopyUnresolvedError(PlaylistSyncReadError):
-    """One playlist line has no single nondeleted catalog owner or live file."""
-
-    def __init__(self, message: str, *, line: int | None = None) -> None:
-        super().__init__(message)
-        self.line = line
-
-
-class PlaylistTranslationError(PlaylistSyncError):
-    """A cross-device route is missing, contradictory or not content-verified."""
-
-    def __init__(self, message: str, *, code: str) -> None:
-        super().__init__(message)
-        if code not in ("track_missing", "track_ambiguous"):
-            raise ValueError("translation error code must be track_missing or track_ambiguous")
-        self.code = code
 
 
 class PlaylistSyncReadUnitOfWorkProtocol(Protocol):
@@ -870,16 +843,11 @@ __all__ = [
     "MAX_PLAYLIST_ENTRIES",
     "MAX_PLAYLIST_FILE_BYTES",
     "PlaylistCopy",
-    "PlaylistCopyChangedError",
-    "PlaylistCopyMissingError",
-    "PlaylistCopyUnresolvedError",
     "PlaylistReadBudget",
     "PlaylistReadRepository",
-    "PlaylistSyncReadError",
     "PlaylistSyncReadUnitOfWorkProtocol",
     "PlaylistSyncReads",
     "PlaylistTargetProbe",
     "PlaylistTargetState",
-    "PlaylistTranslationError",
     "TranslationContext",
 ]
