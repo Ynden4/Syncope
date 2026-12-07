@@ -112,7 +112,9 @@ def format_task(record: TaskRecord) -> str:
             lines.append(
                 f"progress: actions={record.progress.completed}/{record.progress.actions_total} "
                 f"failed={record.progress.failed} uncertain={record.progress.uncertain} "
-                f"purges={record.progress.purges_done} unlinks={record.progress.unlinks_done}"
+                f"purges={record.progress.purges_done} "
+                f"playlist_deletes={record.progress.playlist_deletes_done} "
+                f"unlinks={record.progress.unlinks_done}"
             )
         else:
             lines.append("progress: " + format_progress(record.task_id.value, record.progress).split("] ", 1)[-1])

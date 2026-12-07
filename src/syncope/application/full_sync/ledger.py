@@ -59,6 +59,14 @@ def planned_actions(plan: FullSyncPlan) -> tuple[PlannedFullSyncAction, ...]:
             guard.original.location.device_id.value,
             guard.original.location.raw_path,
         )
+    for index, deletion in enumerate(plan.deletion_plan.playlist_deletes):
+        add(
+            FullSyncPhase.OMNI_DELETE,
+            FullSyncActionKind.PLAYLIST_DELETE,
+            index,
+            deletion.target.location.device_id.value,
+            deletion.target.location.raw_path,
+        )
     for index, unlink in enumerate(plan.deletion_plan.unlinks):
         add(
             FullSyncPhase.OMNI_DELETE,

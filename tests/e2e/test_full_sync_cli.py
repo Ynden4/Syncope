@@ -58,6 +58,50 @@ def test_sync_help_and_invalid_request_create_no_tasks(tmp_path: Path) -> None:
         assert connection.execute("SELECT COUNT(*) FROM full_sync_runs").fetchone() == (0,)
 
 
+def test_incomplete_playlist_pair_with_create_missing_is_accepted(tmp_path: Path) -> None:
+    path = _write_two_local_devices(tmp_path / "runtime")
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["playlists"] = {"create_missing": True}
+    path.write_text(json.dumps(config), encoding="utf-8")
+    pc_root = path.parent / "pc"
+    playlist_path = pc_root / "Playlists" / "Mix.m3u8"
+    playlist_path.parent.mkdir(parents=True, exist_ok=True)
+    playlist_path.write_text("#EXTM3U\n", encoding="utf-8", newline="\n")
+    (path.parent / "playlist_pairs.yaml").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "pairs": [
+                    {
+                        "id": "incomplete",
+                        "name": "Mix",
+                        "source": "manual",
+                        "matched_by": "manual",
+                        "refs": {"pc": {"path": str(playlist_path), "name": "Mix"}},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    migrate(path.parent / "journal.sqlite3")
+    result = cli(
+        path,
+        "sync",
+        "run",
+        "--left-device",
+        "pc",
+        "--right-device",
+        "phone",
+        "--confirm-deletes",
+        "--json",
+    )
+    assert result.returncode == 2, result.stderr
+    assert "different kinds" in result.stderr
+    with sqlite3.connect(path.parent / "journal.sqlite3") as connection:
+        assert connection.execute("SELECT COUNT(*) FROM full_sync_runs").fetchone() == (0,)
+
+
 def test_old_sync_plan_command_is_rejected(tmp_path: Path) -> None:
     path = _write_two_local_devices(tmp_path / "runtime")
     migrate(path.parent / "journal.sqlite3")

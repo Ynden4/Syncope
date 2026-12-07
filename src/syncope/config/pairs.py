@@ -10,12 +10,12 @@ the schema. Platform-specific path rules are applied lexically; the config
 layer later validates device ids and path platforms against `devices.items`.
 """
 
-from enum import StrEnum
-from pathlib import PureWindowsPath
 from typing import Annotated, Self
 
 from pydantic import ConfigDict, Field, RootModel, field_validator, model_validator
 
+from syncope.application.settings.enums import PlaylistMatchKind, PlaylistPairSource
+from syncope.application.settings.pairs import infer_device_kind
 from syncope.config.defaults import MASTER_BIDIRECTIONAL
 from syncope.config.models import (
     ConfigModel,
@@ -27,11 +27,6 @@ from syncope.config.models import (
 )
 from syncope.domain.devices.models import DeviceKind, RootRole, device_path, path_key
 from syncope.exceptions import DomainError
-
-
-def infer_device_kind(raw: str) -> DeviceKind:
-    """Infer the platform from a path spelling (Windows drive/UNC vs POSIX)."""
-    return DeviceKind.WINDOWS if PureWindowsPath(raw).drive else DeviceKind.ANDROID
 
 
 def _validate_device_path(kind: DeviceKind, raw: str) -> None:
@@ -172,22 +167,6 @@ class DirectoryPairsConfig(ConfigModel):
             for raw in pair.excluded.root.get(device_id, ()):
                 if target_path.is_relative_to(device_path(kind, raw)):
                     raise ValueError(f"{label} of device {device_id!r} must not be covered by an excluded folder")
-
-
-class PlaylistPairSource(StrEnum):
-    """Who owns a playlist pair record."""
-
-    AUTO = "auto"
-    MANUAL = "manual"
-
-
-class PlaylistMatchKind(StrEnum):
-    """How a playlist pair was established."""
-
-    NAME = "name"
-    CONTENT = "content"
-    MANUAL = "manual"
-    CREATED = "created"
 
 
 class PlaylistRefConfig(ConfigModel):

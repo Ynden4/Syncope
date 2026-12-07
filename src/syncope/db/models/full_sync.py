@@ -90,7 +90,7 @@ class FullSyncActionRow(Base):
         ),
         CheckConstraint(
             "kind IN ('catalog_copy', 'playlist_write', 'audio_unlink', 'playlist_purge', "
-            "'catalog_ingest', 'catalog_delete', 'database_commit')",
+            "'playlist_delete', 'catalog_ingest', 'catalog_delete', 'database_commit')",
             name="kind_valid",
         ),
         CheckConstraint(

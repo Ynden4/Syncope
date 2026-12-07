@@ -17,7 +17,7 @@ from enum import StrEnum
 
 from syncope.application.deletion.models import DeletionTarget, PlaylistGuard
 from syncope.application.playlists.sync.models import FrozenPlaylistPlan
-from syncope.config.models import ScopePolicy
+from syncope.application.settings.enums import ScopePolicy
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.paths.models import DeviceLocation, location_keys
 from syncope.domain.sync.models import FrozenSyncPlan, SyncTopology
@@ -26,7 +26,7 @@ from syncope.domain.tracks.models import TrackId
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 
-DELETION_PLAN_SCHEMA_VERSION = 1
+DELETION_PLAN_SCHEMA_VERSION = 2
 FULL_SYNC_PLAN_ALGORITHM_VERSION = 1
 
 
@@ -54,6 +54,7 @@ WARNING_SEVERITIES: dict[str, WarningSeverity] = {
     "outside_playlist_refs_preserved": WarningSeverity.PARTIAL,
     "playlist_references_left": WarningSeverity.PARTIAL,
     "playlist_pair_skipped": WarningSeverity.INFO,
+    "missing_entry": WarningSeverity.INFO,
     "bidirectional_preview_preserved": WarningSeverity.INFO,
 }
 
@@ -95,6 +96,7 @@ class FullSyncActionKind(StrEnum):
     PLAYLIST_WRITE = "playlist_write"
     AUDIO_UNLINK = "audio_unlink"
     PLAYLIST_PURGE = "playlist_purge"
+    PLAYLIST_DELETE = "playlist_delete"
     CATALOG_INGEST = "catalog_ingest"
     CATALOG_DELETE = "catalog_delete"
     DATABASE_COMMIT = "database_commit"
@@ -163,6 +165,38 @@ class FullSyncUnlink:
 
 
 @dataclass(frozen=True, slots=True)
+class PlaylistDeletion:
+    """One master-missing playlist file removed with its pair configuration.
+
+    `cleanup_only` is the retry form after a fail-stop: the file is proven
+    absent before execution and only database/config rows are cleaned.
+    """
+
+    pair_id: str
+    manual: bool
+    target: DeletionTarget
+    expected_pair_digest: str
+    cleanup_only: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.pair_id, str) or not self.pair_id.strip():
+            raise ValueError("a playlist deletion requires a non-empty pair id")
+        if type(self.manual) is not bool:
+            raise ValueError("a playlist deletion manual flag must be a boolean")
+        if type(self.target) is not DeletionTarget:
+            raise ValueError("a playlist deletion requires a deletion target")
+        if not isinstance(self.expected_pair_digest, str) or _HEX64.fullmatch(self.expected_pair_digest) is None:
+            raise ValueError("a playlist deletion pair digest must be lowercase SHA-256")
+        if type(self.cleanup_only) is not bool:
+            raise ValueError("a playlist deletion cleanup-only flag must be a boolean")
+        if self.cleanup_only:
+            if self.target.expected is not None or self.target.sha256 is not None:
+                raise ValueError("a cleanup-only playlist deletion must prove absence, not exact facts")
+        elif self.target.expected is None or self.target.sha256 is None:
+            raise ValueError("a playlist deletion requires exact file facts and a digest")
+
+
+@dataclass(frozen=True, slots=True)
 class FullSyncWarning:
     """One bounded finding of a deletion plan."""
 
@@ -207,25 +241,29 @@ class FullSyncDeletionPlan:
     warnings: tuple[FullSyncWarning, ...]
     config_fingerprint: str
     merged_track_ids: tuple[TrackId, ...] = ()
+    playlist_deletes: tuple[PlaylistDeletion, ...] = ()
     schema_version: int = DELETION_PLAN_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "unlinks", tuple(self.unlinks))
         object.__setattr__(self, "playlist_purges", tuple(self.playlist_purges))
+        object.__setattr__(self, "playlist_deletes", tuple(self.playlist_deletes))
         object.__setattr__(self, "catalog_delete_track_ids", tuple(self.catalog_delete_track_ids))
         object.__setattr__(self, "preserved_tracks", tuple(self.preserved_tracks))
         object.__setattr__(self, "warnings", tuple(self.warnings))
         object.__setattr__(self, "merged_track_ids", tuple(self.merged_track_ids))
-        if self.schema_version != DELETION_PLAN_SCHEMA_VERSION:
-            raise ValueError("full-sync deletion plans require schema version 1")
+        if type(self.schema_version) is not int or self.schema_version not in (1, 2):
+            raise ValueError("full-sync deletion plans require schema version 1 or 2")
+        if self.schema_version == 1 and self.playlist_deletes:
+            raise ValueError("a schema v1 deletion plan cannot contain playlist deletes")
         if not isinstance(self.topology, SyncTopology):
             raise ValueError("a full-sync deletion plan requires a topology")
         if not isinstance(self.scope_policy, ScopePolicy):
             raise ValueError("a full-sync deletion plan requires a scope policy")
         if not isinstance(self.config_fingerprint, str) or _HEX64.fullmatch(self.config_fingerprint) is None:
             raise ValueError("full-sync deletion fingerprint must be lowercase SHA-256")
-        if self.topology is SyncTopology.BIDIRECTIONAL and self.unlinks:
-            raise ValueError("bidirectional full-sync deletion plans cannot unlink files")
+        if self.topology is SyncTopology.BIDIRECTIONAL and (self.unlinks or self.playlist_deletes):
+            raise ValueError("bidirectional full-sync deletion plans cannot unlink or delete playlist files")
 
         unlink_keys = [_location_key(unlink.target.location) for unlink in self.unlinks]
         if len(unlink_keys) != len(set(unlink_keys)):
@@ -235,6 +273,19 @@ class FullSyncDeletionPlan:
             raise ValueError("full-sync playlist purges must be unique per physical file")
         if set(unlink_keys) & set(purge_keys):
             raise ValueError("a full-sync unlink cannot also be a playlist purge target")
+        for deletion in self.playlist_deletes:
+            if type(deletion) is not PlaylistDeletion:
+                raise ValueError("playlist deletes must be PlaylistDeletion values")
+        playlist_delete_keys = [_location_key(deletion.target.location) for deletion in self.playlist_deletes]
+        if len(playlist_delete_keys) != len(set(playlist_delete_keys)):
+            raise ValueError("full-sync playlist deletes must be unique per physical file")
+        if set(playlist_delete_keys) & set(unlink_keys):
+            raise ValueError("a playlist delete cannot also be an audio unlink target")
+        if set(playlist_delete_keys) & set(purge_keys):
+            raise ValueError("a playlist delete cannot also be a playlist purge target")
+        pair_ids = [deletion.pair_id for deletion in self.playlist_deletes]
+        if len(pair_ids) != len(set(pair_ids)):
+            raise ValueError("full-sync playlist deletes must be unique per pair")
 
         delete_ids = [track_id.value for track_id in self.catalog_delete_track_ids]
         if len(delete_ids) != len(set(delete_ids)):
@@ -269,7 +320,7 @@ class FullSyncDeletionPlan:
     @property
     def has_deletion_targets(self) -> bool:
         """Whether a destructive phase would run at all."""
-        return bool(self.unlinks or self.playlist_purges or self.catalog_delete_track_ids)
+        return bool(self.unlinks or self.playlist_purges or self.playlist_deletes or self.catalog_delete_track_ids)
 
     @property
     def partial(self) -> bool:
@@ -357,6 +408,8 @@ class FullSyncPlan:
             raise ValueError("a playlist write target cannot be an audio unlink target")
         if _purge_keys(deletion) & write_keys:
             raise ValueError("a playlist write target cannot be a playlist purge target")
+        if _playlist_delete_keys(deletion) & write_keys:
+            raise ValueError("a playlist write target cannot be a playlist delete target")
         delete_values = {track_id.value for track_id in deletion.catalog_delete_track_ids}
         preserved_values = {track.track_id.value for track in deletion.preserved_tracks}
         if delete_values & preserved_values:
@@ -369,6 +422,10 @@ def _unlink_keys(plan: FullSyncDeletionPlan) -> set[tuple[str, str]]:
 
 def _purge_keys(plan: FullSyncDeletionPlan) -> set[tuple[str, str]]:
     return {_location_key(guard.original.location) for guard in plan.playlist_purges}
+
+
+def _playlist_delete_keys(plan: FullSyncDeletionPlan) -> set[tuple[str, str]]:
+    return {_location_key(deletion.target.location) for deletion in plan.playlist_deletes}
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,6 +466,7 @@ __all__ = [
     "FullSyncPlan",
     "FullSyncUnlink",
     "FullSyncWarning",
+    "PlaylistDeletion",
     "PreservedReason",
     "PreservedTrack",
     "WarningSeverity",

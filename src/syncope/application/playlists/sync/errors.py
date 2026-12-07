@@ -70,6 +70,14 @@ class PlaylistCopyUnresolvedError(PlaylistSyncReadError):
         self.line = line
 
 
+class PlaylistCopyClaimedError(PlaylistSyncReadError):
+    """The playlist path contains an unfinished exclusive-create claim."""
+
+    def __init__(self, message: str, *, token: str) -> None:
+        super().__init__(message)
+        self.token = token
+
+
 class PlaylistTranslationError(PlaylistSyncError):
     """A cross-device route is missing, contradictory or not content-verified."""
 

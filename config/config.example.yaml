@@ -28,7 +28,7 @@ logging:
   console: true
 
 i18n:
-  locale: ru                     # ru | en
+  locale: en                     # ru | en
   fallback_locale: en
 
 telegram:
@@ -129,6 +129,7 @@ playlists:
   encoding: utf-8
   duplicates: off                # playlist sync duplicate mode: off | report | remove
   create_missing: false          # create absent copies of configured/unpaired playlists
+  missing_entries: off           # both files absent: off | report | remove
 
 deletion:
   omni:
@@ -140,3 +141,5 @@ deletion:
 
 full_sync:
   scope_policy: device          # device | catalog_scope
+  missing_entries: off          # both files absent: off | report | remove
+  missing_playlists: keep       # master playlist absent: keep | report | delete

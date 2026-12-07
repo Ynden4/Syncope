@@ -24,6 +24,7 @@ from syncope.application.full_sync.models import (
     FullSyncDeletionPlan,
     FullSyncUnlink,
     FullSyncWarning,
+    PlaylistDeletion,
     PreservedReason,
     PreservedTrack,
     WarningSeverity,
@@ -31,8 +32,9 @@ from syncope.application.full_sync.models import (
 )
 from syncope.application.full_sync.ports import FullSyncUoWFactoryProtocol
 from syncope.application.playlists.sync.errors import PlaylistPlanInvalidError
-from syncope.config.models import DeletionPlaylistsConfig, ScopePolicy
-from syncope.config.pairs import PlaylistPairConfig, PlaylistPairsConfig
+from syncope.application.settings.enums import MissingPlaylistsMode, ScopePolicy
+from syncope.application.settings.pairs import PlaylistPair, PlaylistPairs
+from syncope.application.settings.policies import DeletionPlaylistsPolicy
 from syncope.domain.devices.models import Device, DeviceId, DeviceRoot, device_path, owning_root, path_key
 from syncope.domain.paths.models import DeviceLocation, location_keys
 from syncope.domain.playlists.paths import normalize_playlist_location, validate_playlist_location
@@ -120,7 +122,7 @@ def _in_selected_scope(
 class SelectedPlaylistPairs:
     """Playlist pairs bound to one request: one explicit or the whole scope set."""
 
-    pairs: tuple[PlaylistPairConfig, ...]
+    pairs: tuple[PlaylistPair, ...]
     locations: tuple[DeviceLocation, ...]
     pair_keys: frozenset[tuple[str, str]]
     requested_pair_id: str | None
@@ -132,14 +134,24 @@ class SelectedPlaylistPairs:
 
 
 def select_playlist_pairs(
-    pairs: PlaylistPairsConfig,
+    pairs: PlaylistPairs,
     devices: Mapping[DeviceId, Device],
     left_id: DeviceId,
     right_id: DeviceId,
     requested_pair_id: str | None,
+    *,
+    create_missing: bool = False,
 ) -> SelectedPlaylistPairs:
-    """Resolve one explicit pair or every pair linking exactly these devices."""
-    candidates = [pair for pair in pairs.pairs if pair.enabled and {left_id.value, right_id.value} <= set(pair.refs)]
+    """Resolve one explicit pair or every pair linking exactly these devices.
+
+    With `create_missing` an enabled incomplete pair whose refs all belong to
+    these two devices is still selected so its absent copy can be created.
+    """
+    device_values = {left_id.value, right_id.value}
+    if create_missing:
+        candidates = [pair for pair in pairs.pairs if pair.enabled and pair.refs and set(pair.refs) <= device_values]
+    else:
+        candidates = [pair for pair in pairs.pairs if pair.enabled and device_values <= set(pair.refs)]
     if requested_pair_id is not None:
         selected = tuple(pair for pair in candidates if pair.id == requested_pair_id)
         if not selected:
@@ -151,7 +163,7 @@ def select_playlist_pairs(
         selected = tuple(candidates)
     locations: list[DeviceLocation] = []
     keys: set[tuple[str, str]] = set()
-    valid: list[PlaylistPairConfig] = []
+    valid: list[PlaylistPair] = []
     skipped: list[tuple[str, str, str]] = []
     for pair in selected:
         pair_locations: list[DeviceLocation] = []
@@ -409,9 +421,11 @@ class FullSyncDeletionPlanner:
         devices: Mapping[DeviceId, Device],
         guards: DeletionGuards | None,
         selected: SelectedPlaylistPairs,
-        policy: DeletionPlaylistsConfig,
+        policy: DeletionPlaylistsPolicy,
         scope_policy: ScopePolicy,
         excluded_locations: frozenset[tuple[str, str]] = frozenset(),
+        missing_playlists: MissingPlaylistsMode = MissingPlaylistsMode.KEEP,
+        playlist_deletes: tuple[PlaylistDeletion, ...] = (),
     ) -> FullSyncDeletionPlan:
         purges: tuple[PlaylistGuard, ...] = ()
         warnings = list(candidates.warnings)
@@ -464,6 +478,7 @@ class FullSyncDeletionPlanner:
             selected=selected,
             policy=policy,
             scope_policy=scope_policy,
+            missing_playlists=missing_playlists,
         )
         try:
             return FullSyncDeletionPlan(
@@ -475,6 +490,7 @@ class FullSyncDeletionPlanner:
                 preserved_tracks=candidates.preserved_tracks,
                 warnings=tuple(warnings),
                 merged_track_ids=candidates.merged_track_ids,
+                playlist_deletes=tuple(playlist_deletes),
                 config_fingerprint=fingerprint,
             )
         except ValueError as exc:
@@ -523,8 +539,9 @@ def deletion_config_fingerprint(
     *,
     plan: FrozenSyncPlan,
     selected: SelectedPlaylistPairs,
-    policy: DeletionPlaylistsConfig,
+    policy: DeletionPlaylistsPolicy,
     scope_policy: ScopePolicy,
+    missing_playlists: MissingPlaylistsMode = MissingPlaylistsMode.KEEP,
 ) -> str:
     return _digest(
         {
@@ -536,6 +553,7 @@ def deletion_config_fingerprint(
             "playlist_pair_keys": sorted(selected.pair_keys),
             "purge": policy.purge,
             "unsupported": policy.unsupported,
+            "missing_playlists": missing_playlists.value,
             "catalog_fingerprint": plan.plan_fingerprint,
         }
     )

@@ -43,16 +43,18 @@ from syncope.application.full_sync.models import (
     FullSyncPlan,
 )
 from syncope.application.full_sync.orchestrator import FullSyncOrchestrator
+from syncope.application.full_sync.service_support import PlaylistPairCleanupStore, _count_kind, _seconds
 from syncope.application.playlists.sync.models import (
     AudioGuard,
     PlaylistSyncStepState,
 )
 from syncope.application.playlists.sync.reads import PlaylistSyncReads
 from syncope.application.playlists.sync.service import PlaylistSyncService
-from syncope.application.playlists.sync.writer import PlaylistSyncWriter
+from syncope.application.playlists.sync.writer import LinkPersister, PlaylistSyncWriter
+from syncope.application.settings.enums import MissingPlaylistsMode
+from syncope.application.settings.pairs import PlaylistPairs, playlist_pair_digest
+from syncope.application.settings.policies import DeletionPlaylistsPolicy, FullSyncSettings
 from syncope.application.tasks.ports import TaskUnitOfWorkFactory
-from syncope.config.models import DeletionPlaylistsConfig
-from syncope.config.pairs import PlaylistPairsConfig
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.paths.models import DeviceLocation, location_keys
@@ -63,10 +65,6 @@ from syncope.domain.tracks.models import TrackId, TrackLocationObservation
 if TYPE_CHECKING:
     from syncope.application.playlists.ports import PlaylistReaderFactory
     from syncope.application.playlists.sync.writer import PublisherFactory
-
-
-def _seconds(value: datetime) -> int:
-    return int(value.astimezone(UTC).timestamp())
 
 
 class FullSyncTaskService:
@@ -84,8 +82,11 @@ class FullSyncTaskService:
         reader_factory: PlaylistReaderFactory | None,
         publisher_factory: PublisherFactory | None,
         *,
-        playlist_pairs: PlaylistPairsConfig | None = None,
-        deletion_policy: DeletionPlaylistsConfig | None = None,
+        playlist_pairs: PlaylistPairs | None = None,
+        settings: FullSyncSettings | None = None,
+        link_persister: LinkPersister | None = None,
+        playlist_create_missing: bool = False,
+        pair_store: PlaylistPairCleanupStore | None = None,
         evidence: TransportEvidenceReader | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         monotonic: Callable[[], float] = time.monotonic,
@@ -100,7 +101,13 @@ class FullSyncTaskService:
         self._reader_factory = reader_factory
         self._publisher_factory = publisher_factory
         self._playlist_pairs = playlist_pairs
-        self._deletion_policy = deletion_policy
+        self._settings = settings
+        self._deletion_policy: DeletionPlaylistsPolicy | None = (
+            None if settings is None else settings.deletion_playlists
+        )
+        self._link_persister = link_persister
+        self._playlist_create_missing = playlist_create_missing
+        self._pair_store = pair_store
 
         self._evidence = evidence if evidence is not None else TransportEvidenceReader()
         self._clock = clock
@@ -276,6 +283,7 @@ class FullSyncTaskService:
                     left,
                     right,
                 )
+                await self._cleanup_playlist_config(plan)
             except BaseException:
                 for action in cleanup_actions:
                     with contextlib.suppress(Exception):
@@ -399,7 +407,9 @@ class FullSyncTaskService:
                 left.device_id,
                 right.device_id,
                 plan.playlist_plan.requested_pair_id,
+                create_missing=self._playlist_create_missing,
             )
+        missing_entries_mode = None if self._settings is None else self._settings.missing_entries
         preparation = await self._playlist_service.prepare(
             left,
             right,
@@ -409,15 +419,37 @@ class FullSyncTaskService:
                 if selected is None or plan.playlist_plan.requested_pair_id is not None
                 else tuple(pair.id for pair in selected.pairs)
             ),
+            missing_entries_mode=missing_entries_mode,
         )
         if preparation.config_fingerprint != plan.playlist_plan.config_fingerprint:
             raise FullSyncApplyError("playlist sync configuration changed", code="full_sync_stale_plan")
+        for deletion in plan.deletion_plan.playlist_deletes:
+            if self._pair_store is not None:
+                try:
+                    current_digest = await self._pair_store.pair_digest(deletion.pair_id)
+                except Exception:
+                    current_digest = None
+            else:
+                pair = (
+                    None
+                    if self._playlist_pairs is None
+                    else next((item for item in self._playlist_pairs.pairs if item.id == deletion.pair_id), None)
+                )
+                current_digest = None if pair is None else playlist_pair_digest(pair)
+            if current_digest != deletion.expected_pair_digest:
+                raise FullSyncApplyError(
+                    "playlist pair configuration changed before apply",
+                    code="full_sync_playlist_config_conflict",
+                )
         if selected is not None and self._deletion_policy is not None:
             expected = deletion_config_fingerprint(
                 plan=plan.catalog_plan,
                 selected=selected,
                 policy=self._deletion_policy,
                 scope_policy=plan.scope_policy,
+                missing_playlists=(
+                    self._settings.missing_playlists if self._settings is not None else MissingPlaylistsMode.KEEP
+                ),
             )
             if expected != plan.deletion_plan.config_fingerprint:
                 raise FullSyncApplyError(
@@ -487,6 +519,7 @@ class FullSyncTaskService:
         writer = PlaylistSyncWriter(
             self._playlist_reads,
             publisher_factory,
+            link_persister=self._link_persister,
             projected_guard_verifier=verify_projected,
         )
 
@@ -652,6 +685,10 @@ class FullSyncTaskService:
                 partial=True,
             )
         async with self._uow_factory() as uow:
+            if plan.deletion_plan.playlist_deletes:
+                await uow.playlists.remove_playlist_locations(
+                    tuple(deletion.target.location for deletion in plan.deletion_plan.playlist_deletes)
+                )
             for stale_id, copied_id in sorted(merges.items(), key=lambda item: item[0].value):
                 await uow.playlists.reassign_track_references(stale_id, copied_id)
             # Stale target owners must release their unique path before the new
@@ -661,6 +698,26 @@ class FullSyncTaskService:
                 await uow.catalog.ingest_locations(track_id, tuple(items))
             await uow.commit()
         return deleted
+
+    async def _cleanup_playlist_config(self, plan: FullSyncPlan) -> None:
+        """Apply sealed pair removals after the database transaction commits."""
+        for deletion in plan.deletion_plan.playlist_deletes:
+            if self._pair_store is None:
+                raise FullSyncApplyError(
+                    "the playlist pair store is unavailable",
+                    code="full_sync_playlist_config_conflict",
+                )
+            try:
+                await self._pair_store.cleanup_playlist_pair(
+                    deletion.pair_id,
+                    deletion.expected_pair_digest,
+                    manual=deletion.manual,
+                )
+            except Exception as exc:
+                raise FullSyncApplyError(
+                    "playlist pair configuration changed after planning",
+                    code="full_sync_playlist_config_conflict",
+                ) from exc
 
     async def _external_refs(
         self,
@@ -745,6 +802,7 @@ class FullSyncTaskService:
             catalog_copies_done=count(FullSyncActionKind.CATALOG_COPY),
             playlist_writes_done=count(FullSyncActionKind.PLAYLIST_WRITE),
             purges_done=count(FullSyncActionKind.PLAYLIST_PURGE),
+            playlist_deletes_done=count(FullSyncActionKind.PLAYLIST_DELETE),
             unlinks_done=count(FullSyncActionKind.AUDIO_UNLINK),
             deleted_tracks=deleted,
         )
@@ -775,6 +833,7 @@ class FullSyncTaskService:
             catalog_copies_done=_count_kind(plan, states, FullSyncActionKind.CATALOG_COPY),
             playlist_writes_done=_count_kind(plan, states, FullSyncActionKind.PLAYLIST_WRITE),
             purges_done=_count_kind(plan, states, FullSyncActionKind.PLAYLIST_PURGE),
+            playlist_deletes_done=_count_kind(plan, states, FullSyncActionKind.PLAYLIST_DELETE),
             unlinks_done=_count_kind(plan, states, FullSyncActionKind.AUDIO_UNLINK),
             deleted_tracks=max(0, deleted - len(plan.deletion_plan.merged_track_ids)),
             merged_tracks=0 if error is not None else len(plan.deletion_plan.merged_track_ids),
@@ -803,20 +862,6 @@ class FullSyncTaskService:
             plan_id=plan.plan_id,
             error=error,
         )
-
-
-def _count_kind(
-    plan: FullSyncPlan,
-    states: Mapping[int, FullSyncActionState],
-    kind: FullSyncActionKind,
-) -> int:
-    from syncope.application.full_sync.ledger import planned_actions
-
-    return sum(
-        1
-        for action in planned_actions(plan)
-        if action.kind is kind and states.get(action.index) is FullSyncActionState.DONE
-    )
 
 
 __all__ = ["FullSyncTaskService"]

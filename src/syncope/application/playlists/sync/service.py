@@ -21,6 +21,7 @@ from syncope.application.playlists.sync.ports import (
     PlaylistSyncProgressCallback,
     StopCheck,
 )
+from syncope.application.settings.enums import MissingEntriesMode
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.devices.ports import BaseDevice
 
@@ -81,12 +82,14 @@ class PlaylistSyncService:
         pair_id: str | None,
         *,
         pair_ids: Sequence[str] | None = None,
+        missing_entries_mode: MissingEntriesMode | None = None,
     ) -> PlaylistSyncPreparation:
         return await self._planner.prepare(
             left.device_id,
             right.device_id,
             pair_id,
             pair_ids=pair_ids,
+            missing_entries_mode=missing_entries_mode,
         )
 
     async def validate_apply(self, plan: FrozenPlaylistPlan) -> None:

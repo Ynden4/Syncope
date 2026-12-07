@@ -35,10 +35,12 @@ The records are derived from [`../базовая концепция.txt`](../%D0
 | [0027](0027-music-catalog-ingestion-slice.md) | Music catalog ingestion, physical identity and read commands | Accepted (amends 0020, 0026; implements 0004, 0018, 0024; amended by 0028) |
 | [0028](0028-catalog-tag-modes-android-partial-reads.md) | Catalog tag modes, Android partial reads and device conflict policy | Accepted (amends 0027; clarifies 0025) |
 | [0029](0029-playlist-ingestion-slice.md) | Playlist ingestion, lexical entry resolution and playlist read commands | Accepted (implements 0004, 0018, 0024; amends 0007, 0020, 0026, 0027) |
-| [0030](0030-sync-create-only.md) | Frozen sync scope, sealed plans and create-only apply | Accepted (implements 0010, 0024; amends 0026; clarifies 0020, 0028) |
-| [0031](0031-playlist-sync.md) | Playlist synchronization: bytes-first order, sealed plans, guarded replacement | Accepted (implements 0007, 0029; amends 0030; clarifies 0020, 0022) |
+| [0030](0030-sync-create-only.md) | Frozen sync scope, sealed plans and create-only apply | Accepted (implements 0010, 0024; amends 0026; clarifies 0020, 0028; amended by 0034) |
+| [0031](0031-playlist-sync.md) | Playlist synchronization: bytes-first order, sealed plans, guarded replacement | Accepted (implements 0007, 0029; amends 0030; clarifies 0020, 0022; amended by 0034) |
 | [0032](0032-explicit-deletion.md) | Explicit deletion: OmniDelete, device-only/DB-only and versioned sync DELETE | Accepted (amends 0011, 0020, 0030; defines the deletion composition boundary) |
-| [0033](0033-full-sync.md) | Full sync composition: one preplanned catalog/playlist/delete run | Accepted (supersedes the full-sync boundary of 0032; composes 0010, 0011, 0020, 0026, 0030, 0031) |
+| [0033](0033-full-sync.md) | Full sync composition: one preplanned catalog/playlist/delete run | Accepted (supersedes the full-sync boundary of 0032; composes 0010, 0011, 0020, 0026, 0030, 0031; amended by 0034) |
+| [0034](0034-playlist-missing-cleanup.md) | Missing playlist entries and master playlist cleanup | Accepted (amends 0030, 0031, 0033; clarifies 0020, 0028) |
+| [0035](0035-playlist-exclusive-claim-create.md) | Exclusive-claim playlist creation without hard links | Accepted (amends 0031 decisions 6 and 10) |
 Record format — the classic ADR: **Status / Context / Decision / Consequences**.
 
 Accepted decisions are not final verification reports. ADR-0026 distinguishes

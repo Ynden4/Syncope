@@ -15,6 +15,7 @@ from syncope.application.full_sync.models import (
     FullSyncDeletionPlan,
     FullSyncUnlink,
     FullSyncWarning,
+    PlaylistDeletion,
     PreservedReason,
     PreservedTrack,
     WarningSeverity,
@@ -100,6 +101,86 @@ def test_deletion_plan_rejects_tampered_payload() -> None:
     payload["catalog_delete_track_ids"] = ["track-9"]
     with pytest.raises(FullSyncPlanError):
         decode_deletion_plan(json.dumps(payload))
+
+
+def test_deletion_plan_v2_roundtrips_playlist_deletes() -> None:
+    plan = replace(
+        _plan(),
+        playlist_deletes=(
+            PlaylistDeletion(
+                pair_id="pair-1",
+                manual=True,
+                target=_target("phone", "/storage/emulated/0/Music/Playlists/Mix.m3u8"),
+                expected_pair_digest="c" * 64,
+            ),
+            PlaylistDeletion(
+                pair_id="pair-2",
+                manual=False,
+                target=DeletionTarget(
+                    location=DeviceLocation(DeviceId("phone"), "/storage/emulated/0/Music/Playlists/Gone.m3u8"),
+                    expected=None,
+                    sha256=None,
+                ),
+                expected_pair_digest="d" * 64,
+                cleanup_only=True,
+            ),
+        ),
+    )
+    artifact = encode_deletion_plan(plan)
+    assert '"playlist_deletes"' in artifact
+    decoded = decode_deletion_plan(artifact)
+    assert decoded == plan
+    assert decoded.schema_version == 2
+
+
+def test_deletion_plan_v1_reencodes_without_playlist_deletes() -> None:
+    plan = replace(_plan(), schema_version=1)
+    artifact = encode_deletion_plan(plan)
+    assert '"playlist_deletes"' not in artifact
+    decoded = decode_deletion_plan(artifact)
+    assert decoded == plan
+    assert encode_deletion_plan(decoded) == artifact
+
+
+def test_deletion_plan_v1_rejects_playlist_deletes_key() -> None:
+    for payload in (
+        {**json.loads(encode_deletion_plan(replace(_plan(), schema_version=1))), "playlist_deletes": []},
+        json.loads(encode_deletion_plan(_plan())) | {"schema_version": 1},
+    ):
+        with pytest.raises(FullSyncPlanError):
+            decode_deletion_plan(json.dumps(payload))
+
+
+def test_schema_v1_deletion_plan_rejects_playlist_deletes() -> None:
+    with pytest.raises(ValueError):
+        replace(
+            _plan(),
+            schema_version=1,
+            playlist_deletes=(
+                PlaylistDeletion(
+                    pair_id="pair-1",
+                    manual=True,
+                    target=_target("phone", "/storage/emulated/0/Music/Playlists/Mix.m3u8"),
+                    expected_pair_digest="c" * 64,
+                ),
+            ),
+        )
+
+
+def test_deletion_plan_rejects_bidirectional_playlist_deletes() -> None:
+    with pytest.raises(ValueError):
+        replace(
+            replace(_plan(), unlinks=(), playlist_purges=(), catalog_delete_track_ids=()),
+            topology=SyncTopology.BIDIRECTIONAL,
+            playlist_deletes=(
+                PlaylistDeletion(
+                    pair_id="pair-1",
+                    manual=True,
+                    target=_target("phone", "/storage/emulated/0/Music/Playlists/Mix.m3u8"),
+                    expected_pair_digest="c" * 64,
+                ),
+            ),
+        )
 
 
 def test_deletion_plan_model_rejects_overlapping_targets() -> None:

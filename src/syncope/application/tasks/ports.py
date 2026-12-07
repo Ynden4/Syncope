@@ -33,6 +33,7 @@ from syncope.application.full_sync.ports import FullSyncRepositoryProtocol
 from syncope.application.playlists.sync.models import PlaylistSyncRepositoryProtocol
 from syncope.application.playlists.sync.ports import PlaylistDiscoveryRepositoryProtocol
 from syncope.domain.devices.models import DeviceId
+from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.tracks.models import Track, TrackId, TrackLocationObservation
 
 
@@ -146,6 +147,8 @@ class FullSyncDeletionCleanupProtocol(Protocol):
 
 class FullSyncPlaylistCleanupProtocol(Protocol):
     """Playlist reference recheck needed before the final commit."""
+
+    async def remove_playlist_locations(self, locations: tuple[DeviceLocation, ...]) -> int: ...
 
     async def track_ids_referenced_outside(
         self,

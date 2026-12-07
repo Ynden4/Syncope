@@ -193,6 +193,38 @@ async def test_remove_cascades_entries(database: Database) -> None:
     assert count == 0
 
 
+async def test_remove_playlist_locations_matches_android_aliases(database: Database) -> None:
+    canonical = make_location("phone", "/storage/emulated/0/Music/Playlists/Mix.m3u8")
+    other = make_location("phone", "/storage/emulated/0/Music/Playlists/Other.m3u8")
+    playlist = make_playlist(name="Mix", location=canonical, playlist_id=PlaylistId("mix"))
+    kept = make_playlist(name="Other", location=other, playlist_id=PlaylistId("other"))
+    async with database.unit_of_work() as uow:
+        await uow.playlists.add_playlists([playlist, kept])
+        removed = await uow.playlists.remove_playlist_locations(
+            (make_location("phone", "/sdcard/Music/Playlists/Mix.m3u8"),)
+        )
+        await uow.commit()
+    assert removed == 1
+    async with database.unit_of_work() as uow:
+        playlists = await uow.playlists.find(PlaylistQuery())
+    assert [item.playlist_id for item in playlists] == [PlaylistId("other")]
+
+
+async def test_remove_playlist_locations_is_case_insensitive_on_windows(database: Database) -> None:
+    playlist = make_playlist(
+        name="Mix",
+        location=make_location("pc", r"C:\Music\Playlists\Mix.m3u8"),
+        playlist_id=PlaylistId("mix"),
+    )
+    async with database.unit_of_work() as uow:
+        await uow.playlists.add_playlists([playlist])
+        removed = await uow.playlists.remove_playlist_locations((make_location("pc", r"c:\music\playlists\mix.M3U8"),))
+        await uow.commit()
+    assert removed == 1
+    async with database.unit_of_work() as uow:
+        assert await uow.playlists.find(PlaylistQuery()) == []
+
+
 async def test_name_format_and_location_filters(database: Database) -> None:
     first = make_playlist(
         name="Мой Микс",

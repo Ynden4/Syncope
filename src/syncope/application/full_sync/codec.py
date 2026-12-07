@@ -9,19 +9,20 @@ from datetime import UTC, datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, cast
 
+from syncope.application.codec_support import dumps_json
 from syncope.application.deletion.models import DeletionTarget, PlaylistGuard
 from syncope.application.full_sync.errors import FullSyncPlanError
 from syncope.application.full_sync.models import (
-    DELETION_PLAN_SCHEMA_VERSION,
     WARNING_SEVERITIES,
     FullSyncDeletionPlan,
     FullSyncUnlink,
     FullSyncWarning,
+    PlaylistDeletion,
     PreservedReason,
     PreservedTrack,
     WarningSeverity,
 )
-from syncope.config.models import ScopePolicy
+from syncope.application.settings.enums import ScopePolicy
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import DeviceLocation
@@ -35,7 +36,7 @@ _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
 _MAX_TEXT = 4096
 
-_DELETION_TOP_KEYS = frozenset(
+_DELETION_TOP_KEYS_V1 = frozenset(
     {
         "schema_version",
         "topology",
@@ -49,7 +50,9 @@ _DELETION_TOP_KEYS = frozenset(
         "config_fingerprint",
     }
 )
+_DELETION_TOP_KEYS_V2 = _DELETION_TOP_KEYS_V1 | {"playlist_deletes"}
 _UNLINK_KEYS = frozenset({"track_id", "target"})
+_PLAYLIST_DELETE_KEYS = frozenset({"pair_id", "manual", "target", "expected_pair_digest", "cleanup_only"})
 _TARGET_KEYS = frozenset({"location", "expected", "sha256"})
 _LOCATION_KEYS = frozenset({"device_id", "raw_path"})
 _PRECONDITION_KEYS = frozenset({"size", "modified_at"})
@@ -275,9 +278,19 @@ def _guard_payload(guard: PlaylistGuard) -> dict[str, Any]:
     }
 
 
+def _playlist_deletion_payload(deletion: PlaylistDeletion) -> dict[str, Any]:
+    return {
+        "pair_id": deletion.pair_id,
+        "manual": deletion.manual,
+        "target": _target_payload(deletion.target),
+        "expected_pair_digest": deletion.expected_pair_digest,
+        "cleanup_only": deletion.cleanup_only,
+    }
+
+
 def deletion_payload(plan: FullSyncDeletionPlan) -> dict[str, Any]:
     """Canonical object of one deletion plan."""
-    return {
+    payload: dict[str, Any] = {
         "schema_version": plan.schema_version,
         "topology": plan.topology.value,
         "scope_policy": plan.scope_policy.value,
@@ -303,11 +316,23 @@ def deletion_payload(plan: FullSyncDeletionPlan) -> dict[str, Any]:
         ],
         "config_fingerprint": plan.config_fingerprint,
     }
+    if plan.schema_version >= 2:
+        payload["playlist_deletes"] = [_playlist_deletion_payload(deletion) for deletion in plan.playlist_deletes]
+    return payload
 
 
 def _deletion_from_payload(value: Any) -> FullSyncDeletionPlan:
-    payload = _obj(value, "deletion_plan", _DELETION_TOP_KEYS)
-    if _int(payload["schema_version"], "deletion_plan.schema_version") != DELETION_PLAN_SCHEMA_VERSION:
+    if type(value) is not dict:
+        _fail("deletion_plan must be a JSON object")
+    version = value.get("schema_version")
+    if version == 1:
+        keys = _DELETION_TOP_KEYS_V1
+    elif version == 2:
+        keys = _DELETION_TOP_KEYS_V2
+    else:
+        _fail("unsupported deletion plan schema version")
+    payload = _obj(value, "deletion_plan", keys)
+    if _int(payload["schema_version"], "deletion_plan.schema_version") != version:
         _fail("unsupported deletion plan schema version")
     try:
         topology = SyncTopology(payload["topology"])
@@ -322,6 +347,12 @@ def _deletion_from_payload(value: Any) -> FullSyncDeletionPlan:
         _guard(item, f"deletion_plan.playlist_purges[{index}]")
         for index, item in enumerate(_list(payload["playlist_purges"], "deletion_plan.playlist_purges"))
     )
+    playlist_deletes: tuple[PlaylistDeletion, ...] = ()
+    if version >= 2:
+        playlist_deletes = tuple(
+            _playlist_deletion(item, f"deletion_plan.playlist_deletes[{index}]")
+            for index, item in enumerate(_list(payload["playlist_deletes"], "deletion_plan.playlist_deletes"))
+        )
     delete_ids = tuple(
         _track_id(item, f"deletion_plan.catalog_delete_track_ids[{index}]")
         for index, item in enumerate(
@@ -350,6 +381,8 @@ def _deletion_from_payload(value: Any) -> FullSyncDeletionPlan:
             preserved_tracks=preserved,
             warnings=warnings,
             merged_track_ids=merged_ids,
+            playlist_deletes=playlist_deletes,
+            schema_version=version,
             config_fingerprint=cast(str, _digest(payload["config_fingerprint"], "deletion_plan.config_fingerprint")),
         )
     except FullSyncPlanError:
@@ -369,6 +402,28 @@ def _unlink(value: Any, name: str) -> FullSyncUnlink:
         raise
     except Exception as exc:
         raise FullSyncPlanError(f"{name} is not a valid unlink") from exc
+
+
+def _playlist_deletion(value: Any, name: str) -> PlaylistDeletion:
+    payload = _obj(value, name, _PLAYLIST_DELETE_KEYS)
+    manual = payload["manual"]
+    cleanup_only = payload["cleanup_only"]
+    if type(manual) is not bool:
+        _fail(f"{name}.manual must be a boolean")
+    if type(cleanup_only) is not bool:
+        _fail(f"{name}.cleanup_only must be a boolean")
+    try:
+        return PlaylistDeletion(
+            pair_id=_text(payload["pair_id"], f"{name}.pair_id", max_length=128),
+            manual=manual,
+            target=_target(payload["target"], f"{name}.target"),
+            expected_pair_digest=cast(str, _digest(payload["expected_pair_digest"], f"{name}.expected_pair_digest")),
+            cleanup_only=cleanup_only,
+        )
+    except FullSyncPlanError:
+        raise
+    except Exception as exc:
+        raise FullSyncPlanError(f"{name} is not a valid playlist deletion") from exc
 
 
 def _preserved(value: Any, name: str) -> PreservedTrack:
@@ -413,7 +468,13 @@ def _warning(value: Any, name: str) -> FullSyncWarning:
 
 
 def _canonical_json(payload: Any) -> str:
-    return json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    return dumps_json(
+        payload,
+        sort_keys=True,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
 
 
 def encode_deletion_plan(plan: FullSyncDeletionPlan) -> str:

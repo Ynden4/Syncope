@@ -41,6 +41,7 @@ from syncope.application.playlists.sync.models import (
     PlaylistWrite,
     PlaylistWriteKind,
 )
+from syncope.config.converters import to_playlist_pairs
 from syncope.config.pairs import PlaylistPairsConfig
 from syncope.domain.devices.models import DeviceId, DeviceRoot
 from syncope.domain.paths.models import DeviceLocation
@@ -83,25 +84,27 @@ def test_full_plan_round_trips_with_all_sections() -> None:
 def test_create_plan_round_trips_with_link_and_absent_target() -> None:
     source = fact("pc", r"C:\Music\Lists\Mix.m3u8")
     target = make_location("phone", "/storage/emulated/0/Music/Lists/Mix.m3u8")
-    desired = PlaylistPairsConfig.model_validate(
-        {
-            "schema_version": 1,
-            "pairs": [
-                {
-                    "id": "created-1",
-                    "name": "Mix",
-                    "source": "auto",
-                    "confidence": None,
-                    "matched_by": "created",
-                    "master": None,
-                    "enabled": True,
-                    "refs": {
-                        "pc": {"path": source.location.raw_path, "name": "Mix"},
-                        "phone": {"path": target.raw_path, "name": "Mix"},
-                    },
-                }
-            ],
-        }
+    desired = to_playlist_pairs(
+        PlaylistPairsConfig.model_validate(
+            {
+                "schema_version": 1,
+                "pairs": [
+                    {
+                        "id": "created-1",
+                        "name": "Mix",
+                        "source": "auto",
+                        "confidence": None,
+                        "matched_by": "created",
+                        "master": None,
+                        "enabled": True,
+                        "refs": {
+                            "pc": {"path": source.location.raw_path, "name": "Mix"},
+                            "phone": {"path": target.raw_path, "name": "Mix"},
+                        },
+                    }
+                ],
+            }
+        )
     ).pairs[0]
     output = "#EXTM3U\n/storage/emulated/0/Music/A.flac\n"
     pair = FrozenPairPlan(
@@ -133,6 +136,21 @@ def test_create_plan_round_trips_with_link_and_absent_target() -> None:
     assert decode_plan(artifact) == plan
     assert '"kind":"create"' in artifact
     assert '"expected":null' in artifact
+
+
+def test_artifact_encoding_keeps_non_ascii_literally() -> None:
+    output = "#EXTM3U\nC:\\Music\\Дорожка.flac\n"
+    pair = make_pair(
+        left=fact("pc", r"C:\Music\Lists\Дорожка.m3u8"),
+        right=fact("phone", "/storage/emulated/0/Music/Lists/Дорожка.m3u8"),
+    )
+    plan = make_plan(pairs=(pair,), writes=(make_write(target=pair.left, output=output),))
+
+    artifact = encode_plan(plan)
+
+    assert "Дорожка" in artifact
+    assert "\\u0414" not in artifact
+    assert decode_plan(artifact) == plan
 
 
 def test_schema_v1_artifact_decodes_to_replace_only_plan() -> None:

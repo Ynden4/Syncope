@@ -49,6 +49,7 @@ from syncope.application.playlists.service import PlaylistService
 from syncope.application.playlists.sync.reads import PlaylistSyncUnitOfWorkFactory
 from syncope.application.playlists.sync.service import PlaylistSyncService
 from syncope.application.playlists.sync.writer import PublisherFactory
+from syncope.application.settings.pairs import DirectoryPairs
 from syncope.application.tasks.manager import TaskManager
 from syncope.application.tasks.ports import TaskUnitOfWorkFactory
 from syncope.bootstrap.playlist_sync import build_playlist_sync_stack
@@ -69,6 +70,11 @@ from syncope.config import (
     playlist_policy,
     runtime_paths,
     sync_topology,
+    to_deletion_planning_settings,
+    to_directory_pairs,
+    to_full_sync_settings,
+    to_matching_settings,
+    to_playlist_sync_settings,
 )
 from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import infer_base_dir
@@ -76,6 +82,7 @@ from syncope.db import Database, verify_schema
 from syncope.domain.catalog.models import AndroidMetadataMode
 from syncope.domain.devices.models import DeviceId, DeviceKind
 from syncope.domain.devices.ports import BaseDevice
+from syncope.infra.cache.sync_workspace import CatalogSyncWorkspace
 from syncope.infra.cache.workspace import PLAYLIST_RUN_PREFIX, cleanup_orphan_runs, ensure_outside_roots
 from syncope.infra.proc.ownership import FileExecutorOwnership, InProcessExecutorOwnership, lock_path_for_url
 from syncope.logging import LoggingRuntime, start_logging
@@ -220,11 +227,13 @@ async def open_runtime(
             echo=db_options.echo,
         )
         await verify_schema(database)
-        pairs: DirectoryPairsConfig | None = None
+        directory_pairs_config: DirectoryPairsConfig | None = None
+        pairs: DirectoryPairs | None = None
         if with_devices:
             files = store.config_files()
-            pairs = load_directory_pairs(files.directory_pairs, base_dir=base_dir)
-            registry: DeviceRegistryProtocol = YamlDeviceRegistry(runtime_config, pairs)
+            directory_pairs_config = load_directory_pairs(files.directory_pairs, base_dir=base_dir)
+            pairs = to_directory_pairs(directory_pairs_config)
+            registry: DeviceRegistryProtocol = YamlDeviceRegistry(runtime_config, directory_pairs_config)
             provider = transports if transports is not None else ConfigTransportProvider()
         else:
             registry = _EmptyRegistry()
@@ -240,7 +249,7 @@ async def open_runtime(
             selected_playlist_reader_factory,
             playlist_options,
         )
-        matching = MatchingService(database.unit_of_work, runtime_config.matching, pairs)
+        matching = MatchingService(database.unit_of_work, to_matching_settings(runtime_config), pairs)
         topology = sync_topology(runtime_config)
         leader = None if topology.value == "bidirectional" else DeviceId(runtime_config.devices.master)
         sync: SyncTaskExecutor | None = None
@@ -255,8 +264,10 @@ async def open_runtime(
                 leader_device_id=leader,
                 conflict_policy=runtime_config.devices.conflict_policy,
                 audio_extensions=frozenset(extension.value for extension in runtime_config.library.audio_extensions),
-                temp_root=runtime_paths_config.tmp,
-                max_cache_bytes=catalog_options.hashing.max_cache_bytes,
+                workspace_factory=lambda: CatalogSyncWorkspace(
+                    runtime_paths_config.tmp,
+                    max_cache_bytes=catalog_options.hashing.max_cache_bytes,
+                ),
             )
         playlist_sync: PlaylistSyncService | None = None
         full_sync_planner: FullSyncPlanner | None = None
@@ -270,7 +281,7 @@ async def open_runtime(
                 playlist_reader_factory=selected_playlist_reader_factory,
                 playlist_policy=playlist_options,
                 pair_store=pair_store,
-                config=runtime_config,
+                settings=to_playlist_sync_settings(runtime_config),
                 matching=matching,
                 directory_pairs=pairs,
                 playlist_publisher_factory=playlist_publisher_factory,
@@ -284,7 +295,7 @@ async def open_runtime(
                     playlist_stack.planner,
                     full_sync_deletion_planner,
                     full_sync_uow,
-                    runtime_config,
+                    to_full_sync_settings(runtime_config),
                     playlist_stack.pairs,
                     provider=provider,
                     reader_factory=selected_playlist_reader_factory,
@@ -299,15 +310,20 @@ async def open_runtime(
                         registry,
                         provider,
                         uow_factory,
-                        temp_root=runtime_paths_config.tmp,
-                        max_cache_bytes=catalog_options.hashing.max_cache_bytes,
+                        workspace_factory=lambda: CatalogSyncWorkspace(
+                            runtime_paths_config.tmp,
+                            max_cache_bytes=catalog_options.hashing.max_cache_bytes,
+                        ),
                     ),
                     playlist_sync,
                     playlist_stack.reads,
                     selected_playlist_reader_factory,
                     playlist_stack.publisher_factory,
                     playlist_pairs=playlist_stack.pairs,
-                    deletion_policy=runtime_config.deletion.playlists,
+                    settings=to_full_sync_settings(runtime_config),
+                    link_persister=playlist_stack.link_persister,
+                    playlist_create_missing=runtime_config.playlists.create_missing,
+                    pair_store=playlist_stack.pair_store,
                 )
         if with_full_sync and full_sync_service is None:
             raise ConfigValidationError("full sync requires configured directory pairs")
@@ -334,7 +350,7 @@ async def open_runtime(
                 provider,
                 database.unit_of_work,
                 matching,
-                runtime_config,
+                to_deletion_planning_settings(runtime_config),
                 pairs,
                 selected_playlist_reader_factory,
                 selected_publisher_factory,

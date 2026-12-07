@@ -63,6 +63,7 @@ class FakeGateway:
         self.rename_cancelled = False
         self.stage_rename_uncertain = False
         self.stage_rename_cancelled = False
+        self.before_rename_hook: Callable[[], None] | None = None
         self.exclusive_failure_code: int | None = None
         self.publish_failure_code: int | None = None
         self.publish_replace_hook: Callable[[str], None] | None = None
@@ -279,6 +280,8 @@ class FakeGateway:
             node = self.node(source)
             if node is None or not stat.S_ISREG(node.mode):
                 return ShellResult(b"No such file", 1)
+            if self.before_rename_hook is not None and ".syncope-playlist-stage-" in source:
+                self.before_rename_hook()
             existing = self.node(target)
             if existing is not None and (existing.is_dir or not stat.S_ISREG(existing.mode)):
                 return ShellResult(b"cannot replace a non-regular target", 1)

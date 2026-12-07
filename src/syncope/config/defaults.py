@@ -6,6 +6,8 @@ here would create a cycle because `models.py` uses these defaults.
 
 from typing import Final
 
+from syncope.application.settings.enums import MASTER_BIDIRECTIONAL
+
 SCHEMA_VERSION: Final = 1
 
 DEFAULT_CONFIG_PATH: Final = "config/config.yaml"
@@ -42,8 +44,6 @@ DEFAULT_TELEGRAM_PROGRESS_INTERVAL_SECONDS: Final = 5.0
 
 DEFAULT_SCAN_WORKERS: Final = 4
 DEFAULT_SCAN_PROGRESS_INTERVAL_SECONDS: Final = 0.1
-
-MASTER_BIDIRECTIONAL: Final = "bidirectional"
 
 DEFAULT_ADB_HOST: Final = "127.0.0.1"
 DEFAULT_ADB_PORT: Final = 5037

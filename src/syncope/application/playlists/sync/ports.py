@@ -50,6 +50,21 @@ type PlaylistSyncProgressCallback = Callable[[PlaylistSyncTaskProgress], None]
 type StopCheck = Callable[[], bool]
 
 
+class PlaylistBackupExportProtocol(Protocol):
+    """Validation and exclusive export of stored playlist backups."""
+
+    def validate(self, backup_dir: Path, managed_roots: tuple[Path, ...]) -> None: ...
+
+    def export(
+        self,
+        backup_dir: Path,
+        managed_roots: tuple[Path, ...],
+        plan_id: str,
+        index: int,
+        payload: bytes,
+    ) -> str: ...
+
+
 class PlaylistDiscoveryRepositoryProtocol(Protocol):
     """Persistence of automatic discovery reports, separate from the plan ledger."""
 
@@ -111,6 +126,7 @@ class PlaylistSyncTaskExecutorProtocol(Protocol):
 
 
 __all__ = [
+    "PlaylistBackupExportProtocol",
     "PlaylistDiscoveryOutcome",
     "PlaylistDiscoveryRepositoryProtocol",
     "PlaylistSyncApplyOutcome",

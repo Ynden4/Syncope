@@ -64,6 +64,42 @@ async def test_create_and_read_full_sync_run(database: Database) -> None:
     ]
 
 
+async def test_playlist_delete_actions_are_journaled_in_phase_order(database: Database) -> None:
+    from dataclasses import replace
+
+    from factories.full_sync_plans import DIGEST, NOW, make_deletion_plan
+    from factories.paths import make_location
+    from syncope.application.deletion.models import DeletionTarget
+    from syncope.application.full_sync.models import PlaylistDeletion
+    from syncope.domain.devices.scan import FilePrecondition
+
+    deletion = replace(
+        make_deletion_plan(),
+        playlist_deletes=(
+            PlaylistDeletion(
+                pair_id="pair-1",
+                manual=True,
+                target=DeletionTarget(
+                    location=make_location("phone", "/storage/emulated/0/Music/Playlists/Mix.m3u8"),
+                    expected=FilePrecondition(size=10, modified_at=NOW),
+                    sha256=DIGEST,
+                ),
+                expected_pair_digest="a" * 64,
+            ),
+        ),
+    )
+    plan = make_full_sync_plan(deletion_plan=deletion, plan_id="c" * 32)
+    await _seed(database, plan)
+    async with database.unit_of_work() as uow:
+        stored = await uow.full_sync.get(TaskId(plan.plan_id))
+    assert stored is not None
+    kinds = [action.kind for action in stored.actions]
+    assert FullSyncActionKind.PLAYLIST_DELETE in kinds
+    assert kinds.index(FullSyncActionKind.PLAYLIST_DELETE) < kinds.index(FullSyncActionKind.DATABASE_COMMIT)
+    action = next(action for action in stored.actions if action.kind is FullSyncActionKind.PLAYLIST_DELETE)
+    assert action.path == "/storage/emulated/0/Music/Playlists/Mix.m3u8"
+
+
 async def test_mark_recover_and_shape_validation(database: Database) -> None:
     plan = make_full_sync_plan(plan_id="b" * 32)
     task_id = TaskId(plan.plan_id)

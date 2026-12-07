@@ -70,6 +70,7 @@ from syncope.domain.playlists.models import (
     PlaylistId,
 )
 from syncope.domain.playlists.paths import resolve_playlist_entry, validate_playlist_location
+from syncope.domain.playlists.publish import CLAIM_PREFIX, parse_claim
 from syncope.domain.snapshots.models import TrackSnapshot
 from syncope.domain.tracks.models import Track, TrackList
 from syncope.exceptions import DomainError
@@ -381,6 +382,16 @@ class PlaylistService:
                 observation,
                 PlaylistDiagnosticKind.FILE_TOO_LARGE,
                 f"playlist exceeds the {self._policy.max_file_bytes}-byte limit",
+                on_progress,
+            )
+        if parse_claim(data) is not None or data.startswith(CLAIM_PREFIX):
+            return await self._skip(
+                task_id,
+                counters,
+                diagnostics,
+                observation,
+                PlaylistDiagnosticKind.SCAN_ISSUE,
+                "unfinished playlist create claim",
                 on_progress,
             )
         try:

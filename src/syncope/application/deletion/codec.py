@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, cast
 
+from syncope.application.codec_support import dumps_json
 from syncope.application.deletion.errors import DeletionArtifactError
 from syncope.application.deletion.models import (
     DELETION_WARNINGS,
@@ -285,7 +286,7 @@ def canonical_payload(artifact: DeletionArtifact) -> dict[str, Any]:
 
 
 def _canonical_json(payload: Any) -> str:
-    return json.dumps(
+    return dumps_json(
         payload,
         sort_keys=True,
         ensure_ascii=True,

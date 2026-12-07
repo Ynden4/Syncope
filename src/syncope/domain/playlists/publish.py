@@ -16,12 +16,42 @@ from syncope.domain.playlists.errors import InvalidPlaylistPublishRequestError
 from syncope.domain.playlists.render import MAX_RENDER_BYTES
 
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+CLAIM_PREFIX = b"#SYNCOPE-CLAIM "
+CLAIM_TOKEN_LENGTH = 32
+_HEX_BYTES = frozenset(b"0123456789abcdef")
 
 
 def _require_digest(value: object, name: str) -> str:
     if not isinstance(value, str) or _DIGEST.fullmatch(value) is None:
         raise InvalidPlaylistPublishRequestError(f"{name} must be a lowercase SHA-256 digest")
     return value
+
+
+def _valid_claim_token(token: str) -> bool:
+    try:
+        raw = token.encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    return len(raw) == CLAIM_TOKEN_LENGTH and all(byte in _HEX_BYTES for byte in raw)
+
+
+def claim_bytes(token: str) -> bytes:
+    """Return the exact one-line marker reserved before a playlist create."""
+    if not isinstance(token, str) or not _valid_claim_token(token):
+        raise InvalidPlaylistPublishRequestError("a create claim requires a 32-character lowercase hex token")
+    return CLAIM_PREFIX + token.encode("ascii") + b"\n"
+
+
+def parse_claim(data: bytes) -> str | None:
+    """Return the token when the whole file is one exact create claim."""
+    if not data.startswith(CLAIM_PREFIX) or not data.endswith(b"\n"):
+        return None
+    body = data[len(CLAIM_PREFIX) : -1]
+    if len(body) != CLAIM_TOKEN_LENGTH or any(byte not in _HEX_BYTES for byte in body):
+        return None
+    if b"\n" in body or b"\r" in body:
+        return None
+    return body.decode("ascii")
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,4 +79,9 @@ class PlaylistReplaceRequest:
             raise InvalidPlaylistPublishRequestError("replacement output digest does not match the bytes")
 
 
-__all__ = ["PlaylistReplaceRequest"]
+__all__ = [
+    "CLAIM_PREFIX",
+    "PlaylistReplaceRequest",
+    "claim_bytes",
+    "parse_claim",
+]

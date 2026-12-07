@@ -12,9 +12,12 @@ import factories.playlist_sync as harness
 from syncope.application.errors import DeviceDisabledError, InvalidRequestError
 from syncope.application.playlists.sync.models import FrozenPlaylistPlan
 from syncope.application.playlists.sync.planner import PlaylistSyncPlanner
-from syncope.config.models import AppConfig
-from syncope.config.pairs import PlaylistPairsConfig
+from syncope.application.settings.pairs import DirectoryPairs, PlaylistPairs
+from syncope.config.converters import to_directory_pairs, to_playlist_pairs, to_playlist_sync_settings
+from syncope.config.models import AppConfig, MissingEntriesMode
+from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig
 from syncope.domain.devices.models import DeviceId
+from syncope.domain.playlists.publish import claim_bytes
 
 PC_A = r"C:\Music\A.flac"
 PC_B = r"C:\Music\B.flac"
@@ -64,8 +67,13 @@ def pair_row(
     left_duplicates: str | None = None,
     right_duplicates: str | None = None,
     pc_path: str = PC_PL,
-    phone_path: str = PH_PL,
+    phone_path: str | None = PH_PL,
 ) -> dict[str, Any]:
+    refs: dict[str, Any] = {
+        "pc": {"playlist_id": None, "path": pc_path, "name": "Mix", "duplicates": left_duplicates},
+    }
+    if phone_path is not None:
+        refs["phone"] = {"playlist_id": None, "path": phone_path, "name": "Mix", "duplicates": right_duplicates}
     return {
         "id": pair_id,
         "name": "Mix",
@@ -74,15 +82,12 @@ def pair_row(
         "matched_by": "manual",
         "master": master,
         "enabled": enabled,
-        "refs": {
-            "pc": {"playlist_id": None, "path": pc_path, "name": "Mix", "duplicates": left_duplicates},
-            "phone": {"playlist_id": None, "path": phone_path, "name": "Mix", "duplicates": right_duplicates},
-        },
+        "refs": refs,
     }
 
 
-def pairs_config(*rows: dict[str, Any]) -> PlaylistPairsConfig:
-    return PlaylistPairsConfig.model_validate({"schema_version": 1, "pairs": list(rows)})
+def pairs_config(*rows: dict[str, Any]) -> PlaylistPairs:
+    return to_playlist_pairs(PlaylistPairsConfig.model_validate({"schema_version": 1, "pairs": list(rows)}))
 
 
 class FakeRegistry:
@@ -133,7 +138,8 @@ def build(
     rows: tuple[dict[str, Any], ...] = (),
     playlist_extensions: tuple[str, ...] = ("m3u8",),
     create_missing: bool = False,
-) -> tuple[PlaylistSyncPlanner, Any, PlaylistPairsConfig]:
+    directory_pairs: DirectoryPairs | None = None,
+) -> tuple[PlaylistSyncPlanner, Any, PlaylistPairs]:
     sides = harness.build_sides(
         pc_playlist=pc,
         phone_playlist=phone,
@@ -153,11 +159,29 @@ def build(
         sides.reads,
         FakeRegistry(sides.pc_entry, sides.phone_entry),
         FakeProvider(sides),
-        config,
+        to_playlist_sync_settings(config),
         pairs,
+        directory_pairs=directory_pairs,
         plan_id_factory=lambda: PLAN_ID,
     )
     return planner, sides, pairs
+
+
+def _directory_pairs() -> DirectoryPairs:
+    return to_directory_pairs(
+        DirectoryPairsConfig.model_validate(
+            {
+                "schema_version": 1,
+                "pairs": [
+                    {
+                        "id": "music",
+                        "slot": "music",
+                        "paths": {"pc": r"C:\Music", "phone": "/storage/emulated/0/Music"},
+                    }
+                ],
+            }
+        )
+    )
 
 
 def run_plan(planner: PlaylistSyncPlanner, pair_id: str | None = None) -> FrozenPlaylistPlan:
@@ -365,7 +389,7 @@ def test_prepare_rejects_same_device_and_disabled_devices() -> None:
         sides.reads,
         FakeRegistry(disabled, sides.phone_entry),
         FakeProvider(sides),
-        app_config(),
+        to_playlist_sync_settings(app_config()),
         pairs_config(pair_row()),
     )
 
@@ -431,6 +455,29 @@ def test_create_missing_restores_absent_follower_from_master() -> None:
     assert plan.pairs[0].right is None
 
 
+def test_create_missing_incomplete_pair_links_the_new_ref() -> None:
+    planner, sides, _pairs = build(
+        pc=b"#EXTM3U\nC:\\Music\\A.flac\n",
+        phone=b"",
+        pc_audio={PC_A: b"a"},
+        phone_audio={PH_A: b"a"},
+        pc_tracks=PC_TRACKS[:1],
+        phone_tracks=PC_TRACKS[2:3],
+        rows=(pair_row(master="pc", phone_path=None),),
+        create_missing=True,
+        directory_pairs=_directory_pairs(),
+    )
+    sides.phone_transport.files.pop(PH_PL)
+    plan = run_plan(planner, "pair-1")
+    assert len(plan.writes) == 1
+    write = plan.writes[0]
+    assert write.kind.value == "create"
+    assert write.link is not None
+    assert write.link.expected is not None
+    assert set(write.link.desired.refs) == {"pc", "phone"}
+    assert write.link.desired.refs["phone"].path == PH_PL
+
+
 def test_create_missing_publishes_a_valid_empty_header() -> None:
     planner, sides, _pairs = build(
         pc=b"#EXTM3U\n",
@@ -447,6 +494,73 @@ def test_create_missing_publishes_a_valid_empty_header() -> None:
     assert write.output_utf8 == "#EXTM3U\n"
     assert write.entries_after == 0
     assert write.entries_before == 0
+
+
+def test_explicit_empty_missing_scope_disables_cleanup() -> None:
+    missing_pc = r"C:\Music\Missing.flac"
+    planner, _sides, _pairs = build(
+        pc=f"#EXTM3U\n{PC_A}\n{missing_pc}\n".encode(),
+        phone=f"#EXTM3U\n{PH_A}\n".encode(),
+        pc_audio={PC_A: b"a"},
+        phone_audio={PH_A: b"a"},
+        pc_tracks=PC_TRACKS[:1],
+        phone_tracks=PC_TRACKS[2:3],
+        rows=(pair_row(),),
+        directory_pairs=_directory_pairs(),
+    )
+
+    async def go() -> FrozenPlaylistPlan:
+        preparation = await planner.prepare(
+            DeviceId("pc"),
+            DeviceId("phone"),
+            "pair-1",
+            missing_entries_mode=MissingEntriesMode.REPORT,
+        )
+        return await planner.plan(preparation, missing_scope=())
+
+    plan = asyncio.run(go())
+    assert plan.writes == ()
+    assert plan.pairs[0].blocking is True
+    codes = {issue.code for issue in plan.pairs[0].issues}
+    assert "entry_unresolved" in codes
+    assert "missing_entry" not in codes
+
+
+def test_both_absent_playlists_block_without_the_full_sync_flag() -> None:
+    planner, sides, _pairs = build(
+        pc=b"#EXTM3U\n",
+        phone=b"#EXTM3U\n",
+        rows=(pair_row(master="pc"),),
+        create_missing=True,
+    )
+    sides.pc_transport.files.pop(PC_PL)
+    sides.phone_transport.files.pop(PH_PL)
+    plan = run_plan(planner, "pair-1")
+    assert plan.writes == ()
+    assert plan.pairs[0].blocking is True
+    assert "playlist_missing" in {issue.code for issue in plan.pairs[0].issues}
+
+
+def test_both_absent_playlists_are_informational_with_the_full_sync_flag() -> None:
+    planner, sides, _pairs = build(
+        pc=b"#EXTM3U\n",
+        phone=b"#EXTM3U\n",
+        rows=(pair_row(master="pc"),),
+        create_missing=True,
+    )
+    sides.pc_transport.files.pop(PC_PL)
+    sides.phone_transport.files.pop(PH_PL)
+
+    async def go() -> FrozenPlaylistPlan:
+        preparation = await planner.prepare(DeviceId("pc"), DeviceId("phone"), "pair-1")
+        return await planner.plan(preparation, allow_missing_playlists=True)
+
+    plan = asyncio.run(go())
+    assert plan.writes == ()
+    assert plan.pairs[0].blocking is False
+    missing = [issue for issue in plan.pairs[0].issues if issue.code == "playlist_missing"]
+    assert len(missing) == 2
+    assert all(issue.blocking is False for issue in missing)
 
 
 def test_create_missing_skips_when_only_the_follower_copy_exists() -> None:
@@ -661,6 +775,19 @@ def test_alias_and_canonical_playlist_refs_collide() -> None:
         assert "target_collision" in {issue.code for issue in pair.issues}
 
 
+def test_missing_entry_mode_is_part_of_the_plan_fingerprint() -> None:
+    planner, _sides, _pairs = build(pc=b"#EXTM3U\n", phone=b"#EXTM3U\n", rows=())
+
+    async def prepare(mode: MissingEntriesMode):
+        return await planner.prepare(DeviceId("pc"), DeviceId("phone"), None, missing_entries_mode=mode)
+
+    off = asyncio.run(prepare(MissingEntriesMode.OFF))
+    report = asyncio.run(prepare(MissingEntriesMode.REPORT))
+    remove = asyncio.run(prepare(MissingEntriesMode.REMOVE))
+    assert off.missing_entries_mode is MissingEntriesMode.OFF
+    assert len({off.config_fingerprint, report.config_fingerprint, remove.config_fingerprint}) == 3
+
+
 def test_bom_and_crlf_are_preserved_when_the_sequence_is_unchanged() -> None:
     pc = b"#EXTM3U\nC:\\Music\\A.flac\n"
     phone = b"\xef\xbb\xbf#EXTM3U\r\n/storage/emulated/0/Music/A.flac\r\n"
@@ -675,3 +802,15 @@ def test_bom_and_crlf_are_preserved_when_the_sequence_is_unchanged() -> None:
     )
     plan = run_plan(planner, "pair-1")
     assert plan.writes == ()
+
+
+def test_unfinished_create_claim_blocks_the_pair() -> None:
+    planner, _sides, _pairs = build(
+        pc=claim_bytes("0123456789abcdef0123456789abcdef"),
+        phone=b"#EXTM3U\n",
+        rows=(pair_row(),),
+    )
+    plan = run_plan(planner, "pair-1")
+    assert plan.writes == ()
+    assert plan.pairs[0].blocking is True
+    assert "playlist_create_claim_present" in {issue.code for issue in plan.pairs[0].issues}

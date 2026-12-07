@@ -65,6 +65,7 @@ def _progress() -> FullSyncTaskProgress:
         completed=3,
         catalog_copies_done=1,
         playlist_writes_done=1,
+        playlist_deletes_done=1,
         unlinks_done=1,
     )
 
@@ -80,6 +81,7 @@ def _summary() -> FullSyncTaskSummary:
         duration_seconds=1.25,
         catalog_copies_done=1,
         playlist_writes_done=1,
+        playlist_deletes_done=1,
         unlinks_done=1,
         deleted_tracks=1,
         preserved_tracks=2,

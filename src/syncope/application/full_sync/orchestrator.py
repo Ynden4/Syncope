@@ -33,6 +33,7 @@ class FullSyncRunReport:
     stopped: bool = False
     error: FullSyncApplyError | None = None
     deleted_tracks: int = 0
+    playlist_deletes: int = 0
 
     @property
     def ok(self) -> bool:
@@ -105,6 +106,7 @@ class FullSyncOrchestrator:
                             stopped=deletion_report.stopped,
                             error=error,
                             deleted_tracks=deletion_report.deleted_tracks,
+                            playlist_deletes=len(deletion_report.playlist_deletes),
                         )
                 elif phase is FullSyncPhase.DATABASE_CLEANUP:
                     await run_database_cleanup()
@@ -127,6 +129,7 @@ class FullSyncOrchestrator:
             order,
             tuple(completed),
             deleted_tracks=0 if deletion_report is None else deletion_report.deleted_tracks,
+            playlist_deletes=0 if deletion_report is None else len(deletion_report.playlist_deletes),
         )
 
 

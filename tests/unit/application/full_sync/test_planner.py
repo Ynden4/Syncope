@@ -12,13 +12,20 @@ from uuid import uuid4
 import pytest
 
 from factories.devices import make_android_device, make_root, make_windows_device
-from factories.full_sync_plans import make_catalog_plan, make_copy_action, make_full_sync_plan
+from factories.full_sync_plans import (
+    DIGEST,
+    PHONE_PLAYLIST,
+    make_catalog_plan,
+    make_copy_action,
+    make_full_sync_plan,
+)
 from factories.paths import make_canonical
 from syncope.application.catalog_sync.codec import compute_plan_fingerprint
 from syncope.application.catalog_sync.ports import CatalogPlanEvidence
 from syncope.application.dto.devices import DeviceEntry, ScanOptions
 from syncope.application.dto.sync import SyncPlanOutcome
 from syncope.application.dto.tasks import SyncTaskContext
+from syncope.application.evidence import HashingBudget
 from syncope.application.full_sync.deletion_planner import (
     FullSyncDeletionPlanner,
     SelectedPlaylistPairs,
@@ -27,9 +34,27 @@ from syncope.application.full_sync.errors import FullSyncPlanningError
 from syncope.application.full_sync.models import FullSyncPlan, PreservedReason, WarningSeverity
 from syncope.application.full_sync.planner import FullSyncPlanner
 from syncope.application.full_sync.ports import CatalogPlanningPort, PlaylistPlanningPort
-from syncope.application.playlists.sync.models import FrozenPlaylistPlan
-from syncope.application.playlists.sync.planner import PlaylistSyncPreparation
-from syncope.config.models import AppConfig, DeletionPlaylistsConfig, ScopePolicy
+from syncope.application.playlists.sync.models import (
+    CopyProjection,
+    FrozenPairPlan,
+    FrozenPlaylistPlan,
+    Issue,
+    ProjectedCopy,
+    TrackOccurrence,
+)
+from syncope.application.playlists.sync.planner import (
+    FrozenPlaylistPair,
+    PlaylistSyncPlanner,
+    PlaylistSyncPreparation,
+)
+from syncope.application.settings.pairs import PlaylistPair, PlaylistPairs
+from syncope.application.settings.policies import (
+    DeletionPlaylistsPolicy,
+    FullSyncSettings,
+    PlaylistSyncSettings,
+)
+from syncope.config.converters import to_playlist_pairs
+from syncope.config.models import MissingEntriesMode, MissingPlaylistsMode, ScopePolicy
 from syncope.config.pairs import PlaylistPairsConfig
 from syncope.domain.devices.models import Device, DeviceId
 from syncope.domain.paths.models import DeviceLocation, location_keys
@@ -292,24 +317,133 @@ class _FakeCatalogPlanner:
 
 
 class _FakePlaylistPlanner:
-    def __init__(self) -> None:
+    def __init__(self, *, missing_issue: bool = False, master_case: str | None = None) -> None:
         self.schema_versions: list[int] = []
         self.projections: list[object] = []
+        self.missing_modes: list[object] = []
+        self.missing_scopes: list[object] = []
+        self.allow_missing_playlists: list[bool] = []
+        self.missing_issue = missing_issue
+        self.master_case = master_case
 
-    async def prepare(self, left_device_id, right_device_id, pair_id, *, pair_ids=None):
+    @staticmethod
+    def _source_pair() -> PlaylistPair:
+        return to_playlist_pairs(
+            PlaylistPairsConfig.model_validate(
+                {
+                    "schema_version": 1,
+                    "pairs": [
+                        {
+                            "id": "pair-1",
+                            "name": "Mix",
+                            "source": "manual",
+                            "matched_by": "manual",
+                            "refs": {
+                                "pc": {"path": r"C:\Music\Playlists\Mix.m3u8", "name": "Mix"},
+                                "phone": {"path": PHONE_PLAYLIST, "name": "Mix"},
+                            },
+                        }
+                    ],
+                }
+            )
+        ).pairs[0]
+
+    async def prepare(
+        self,
+        left_device_id,
+        right_device_id,
+        pair_id,
+        *,
+        pair_ids=None,
+        missing_entries_mode=None,
+    ):
         del pair_id
+        self.missing_modes.append(missing_entries_mode)
+        pairs = ()
+        if self.master_case is not None:
+            source = self._source_pair()
+            pairs = (
+                FrozenPlaylistPair(
+                    pair_id="pair-1",
+                    mode="master",
+                    leader_device_id=PRIMARY.device_id,
+                    left_ref=source.refs["pc"],
+                    right_ref=source.refs["phone"],
+                    left_duplicates="off",
+                    right_duplicates="off",
+                    source_config=source,
+                ),
+            )
         return PlaylistSyncPreparation(
             left_entry=_entry(PRIMARY),
             right_entry=_entry(FOLLOWER),
-            pairs=(),
+            pairs=pairs,
             requested_pair_id=None,
             config_fingerprint="e" * 64,
         )
 
-    async def plan(self, preparation, *, projection=None, suppressed_path_keys=frozenset(), schema_version=2):
+    async def plan(
+        self,
+        preparation,
+        *,
+        projection=None,
+        suppressed_path_keys=frozenset(),
+        schema_version=2,
+        missing_scope=None,
+        allow_missing_playlists=False,
+    ):
         del preparation, suppressed_path_keys
         self.schema_versions.append(schema_version)
         self.projections.append(projection)
+        self.missing_scopes.append(missing_scope)
+        self.allow_missing_playlists.append(allow_missing_playlists)
+        pairs = ()
+        if self.missing_issue:
+            pairs = (
+                FrozenPairPlan(
+                    pair_id="pair-1",
+                    mode="bidirectional",
+                    leader_device_id=None,
+                    left=None,
+                    right=None,
+                    left_duplicates="off",
+                    right_duplicates="off",
+                    issues=(Issue(code="missing_entry", device_id=None, line=4, blocking=False),),
+                ),
+            )
+        if self.master_case is not None:
+            issues = []
+            right = None
+            if self.master_case == "follower_present":
+                issues.append(
+                    Issue(
+                        code="playlist_create_wrong_direction",
+                        device_id=PRIMARY.device_id,
+                        line=None,
+                        blocking=True,
+                    )
+                )
+                right = FileEvidence(
+                    location=DeviceLocation(FOLLOWER.device_id, PHONE_PLAYLIST),
+                    size=10,
+                    modified_at=NOW,
+                    sha256=DIGEST,
+                )
+            else:
+                issues.append(Issue(code="playlist_missing", device_id=PRIMARY.device_id, line=None, blocking=True))
+                issues.append(Issue(code="playlist_missing", device_id=FOLLOWER.device_id, line=None, blocking=False))
+            pairs = (
+                FrozenPairPlan(
+                    pair_id="pair-1",
+                    mode="master",
+                    leader_device_id=PRIMARY.device_id,
+                    left=None,
+                    right=right,
+                    left_duplicates="off",
+                    right_duplicates="off",
+                    issues=tuple(issues),
+                ),
+            )
         return FrozenPlaylistPlan(
             plan_id=uuid4().hex,
             created_at=NOW,
@@ -317,9 +451,24 @@ class _FakePlaylistPlanner:
             right_device_id=FOLLOWER.device_id,
             requested_pair_id=None,
             config_fingerprint="e" * 64,
+            pairs=pairs,
             schema_version=3,
             algorithm_version=3,
         )
+
+
+def _full_sync_config(
+    *,
+    missing_entries: MissingEntriesMode = MissingEntriesMode.OFF,
+    missing_playlists: MissingPlaylistsMode = MissingPlaylistsMode.KEEP,
+) -> FullSyncSettings:
+    return FullSyncSettings(
+        scope_policy=ScopePolicy.DEVICE,
+        missing_entries=missing_entries,
+        missing_playlists=missing_playlists,
+        playlists_create_missing=False,
+        deletion_playlists=DeletionPlaylistsPolicy(purge=False, unsupported="block"),
+    )
 
 
 def _entry(device: Device) -> DeviceEntry:
@@ -347,17 +496,14 @@ async def test_full_sync_planner_scans_once_and_seals_schema3_playlists() -> Non
     playlist = _FakePlaylistPlanner()
     uow = FakeUoW(FakeCatalog({}), FakePlaylists())
     deletion = FullSyncDeletionPlanner(lambda: uow)
-    config = cast(
-        AppConfig,
-        SimpleNamespace(deletion=SimpleNamespace(playlists=DeletionPlaylistsConfig())),
-    )
+    config = _full_sync_config()
     planner = FullSyncPlanner(
         cast(CatalogPlanningPort, catalog),
         cast(PlaylistPlanningPort, playlist),
         deletion,
         lambda: uow,
         config,
-        PlaylistPairsConfig(schema_version=1),
+        PlaylistPairs(schema_version=1, pairs=()),
     )
     plan = await planner.plan(
         plan_id=catalog_plan.plan_id,
@@ -373,6 +519,9 @@ async def test_full_sync_planner_scans_once_and_seals_schema3_playlists() -> Non
     assert isinstance(plan, FullSyncPlan)
     assert catalog.plan_calls == 1
     assert playlist.schema_versions == [3]
+    assert playlist.missing_modes == [MissingEntriesMode.OFF]
+    assert playlist.missing_scopes[0][0].slot == "music"
+    assert playlist.allow_missing_playlists == [True]
     assert plan.playlist_plan.schema_version == 3
 
 
@@ -395,17 +544,14 @@ async def test_copy_target_owned_by_another_track_blocks_before_any_task() -> No
     )
     playlist = _FakePlaylistPlanner()
     uow = FakeUoW(FakeCatalog(owners), FakePlaylists())
-    config = cast(
-        AppConfig,
-        SimpleNamespace(deletion=SimpleNamespace(playlists=DeletionPlaylistsConfig())),
-    )
+    config = _full_sync_config()
     planner = FullSyncPlanner(
         cast(CatalogPlanningPort, catalog),
         cast(PlaylistPlanningPort, playlist),
         FullSyncDeletionPlanner(lambda: uow),
         lambda: uow,
         config,
-        PlaylistPairsConfig(schema_version=1),
+        PlaylistPairs(schema_version=1, pairs=()),
     )
     with pytest.raises(FullSyncPlanningError) as error:
         await planner.plan(
@@ -443,17 +589,14 @@ async def test_single_location_stale_target_owner_is_reconciled() -> None:
     catalog = _FakeCatalogPlanner(catalog_plan, _snapshot(PRIMARY), _snapshot(FOLLOWER))
     playlist = _FakePlaylistPlanner()
     uow = FakeUoW(FakeCatalog(owners), FakePlaylists())
-    config = cast(
-        AppConfig,
-        SimpleNamespace(deletion=SimpleNamespace(playlists=DeletionPlaylistsConfig())),
-    )
+    config = _full_sync_config()
     planner = FullSyncPlanner(
         cast(CatalogPlanningPort, catalog),
         cast(PlaylistPlanningPort, playlist),
         FullSyncDeletionPlanner(lambda: uow),
         lambda: uow,
         config,
-        PlaylistPairsConfig(schema_version=1),
+        PlaylistPairs(schema_version=1, pairs=()),
     )
     plan = await planner.plan(
         plan_id=catalog_plan.plan_id,
@@ -470,25 +613,298 @@ async def test_single_location_stale_target_owner_is_reconciled() -> None:
     assert plan.deletion_plan.catalog_delete_track_ids == ()
 
 
+async def _run_with_master(
+    case: str,
+    *,
+    missing_playlists: MissingPlaylistsMode,
+) -> FullSyncPlan:
+    catalog_plan = _plan()
+    catalog = _FakeCatalogPlanner(catalog_plan, _snapshot(PRIMARY), _snapshot(FOLLOWER))
+    playlist = _FakePlaylistPlanner(master_case=case)
+    uow = FakeUoW(FakeCatalog({}), FakePlaylists())
+    config = _full_sync_config(missing_playlists=missing_playlists)
+    planner = FullSyncPlanner(
+        cast(CatalogPlanningPort, catalog),
+        cast(PlaylistPlanningPort, playlist),
+        FullSyncDeletionPlanner(lambda: uow),
+        lambda: uow,
+        config,
+        PlaylistPairs(schema_version=1, pairs=()),
+    )
+    return await planner.plan(
+        plan_id=catalog_plan.plan_id,
+        left=_entry(PRIMARY),
+        right=_entry(FOLLOWER),
+        slot=None,
+        pair_id=None,
+        playlist_pair_id=None,
+        scope_policy=ScopePolicy.DEVICE,
+        on_progress=lambda progress: None,
+        is_stopping=lambda: False,
+    )
+
+
+async def test_master_missing_playlist_is_deleted_with_the_follower_copy() -> None:
+    plan = await _run_with_master("follower_present", missing_playlists=MissingPlaylistsMode.DELETE)
+    deletions = plan.deletion_plan.playlist_deletes
+    assert len(deletions) == 1
+    deletion = deletions[0]
+    assert deletion.pair_id == "pair-1"
+    assert deletion.manual is True
+    assert deletion.cleanup_only is False
+    assert deletion.target.location.raw_path == PHONE_PLAYLIST
+    assert deletion.target.expected is not None
+    assert deletion.target.sha256 == DIGEST
+    assert plan.playlist_plan.pairs[0].blocking is False
+
+
+async def test_master_missing_playlist_report_keeps_files_and_configuration() -> None:
+    plan = await _run_with_master("follower_present", missing_playlists=MissingPlaylistsMode.REPORT)
+    assert plan.deletion_plan.playlist_deletes == ()
+    assert plan.playlist_plan.pairs[0].blocking is False
+    assert plan.playlist_plan.writes == ()
+
+
+async def test_both_absent_master_playlist_plans_cleanup_only() -> None:
+    plan = await _run_with_master("both_absent", missing_playlists=MissingPlaylistsMode.DELETE)
+    deletions = plan.deletion_plan.playlist_deletes
+    assert len(deletions) == 1
+    assert deletions[0].cleanup_only is True
+    assert deletions[0].target.expected is None
+    assert deletions[0].target.sha256 is None
+    assert deletions[0].target.location.raw_path == PHONE_PLAYLIST
+
+
+async def test_master_missing_playlist_keeps_the_current_blocking_behavior() -> None:
+    with pytest.raises(FullSyncPlanningError) as error:
+        await _run_with_master("follower_present", missing_playlists=MissingPlaylistsMode.KEEP)
+    assert error.value.code == "playlist_plan_blocked"
+
+
+async def test_missing_entry_issues_become_info_warnings() -> None:
+    catalog_plan = _plan()
+    catalog = _FakeCatalogPlanner(catalog_plan, _snapshot(PRIMARY), _snapshot(FOLLOWER))
+    playlist = _FakePlaylistPlanner(missing_issue=True)
+    uow = FakeUoW(FakeCatalog({}), FakePlaylists())
+    config = _full_sync_config(missing_entries=MissingEntriesMode.REPORT)
+    planner = FullSyncPlanner(
+        cast(CatalogPlanningPort, catalog),
+        cast(PlaylistPlanningPort, playlist),
+        FullSyncDeletionPlanner(lambda: uow),
+        lambda: uow,
+        config,
+        PlaylistPairs(schema_version=1, pairs=()),
+    )
+    plan = await planner.plan(
+        plan_id=catalog_plan.plan_id,
+        left=_entry(PRIMARY),
+        right=_entry(FOLLOWER),
+        slot=None,
+        pair_id=None,
+        playlist_pair_id=None,
+        scope_policy=ScopePolicy.DEVICE,
+        on_progress=lambda progress: None,
+        is_stopping=lambda: False,
+    )
+    assert playlist.missing_modes == [MissingEntriesMode.REPORT]
+    warnings = [warning for warning in plan.deletion_plan.warnings if warning.code == "missing_entry"]
+    assert len(warnings) == 1
+    assert warnings[0].severity is WarningSeverity.INFO
+    assert plan.deletion_plan.partial is False
+
+
+def _projected(track_id: str, path: str, *, size: int = 10, sha256: str | None = None) -> ProjectedCopy:
+    return ProjectedCopy(
+        track_id=TrackId(track_id),
+        target=DeviceLocation(FOLLOWER.device_id, path),
+        expected_size=size,
+        expected_modified_at=NOW,
+        expected_sha256=sha256,
+    )
+
+
+def _occurrence(track_id: str, path: str, line: int) -> TrackOccurrence:
+    return TrackOccurrence(
+        location=DeviceLocation(FOLLOWER.device_id, path),
+        track_id=TrackId(track_id),
+        line=line,
+    )
+
+
+async def _dedupe(mode: str, projection: CopyProjection, occurrences: tuple[TrackOccurrence, ...]):
+    planner = PlaylistSyncPlanner(
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        cast(PlaylistSyncSettings, SimpleNamespace()),
+        PlaylistPairs(schema_version=1, pairs=()),
+    )
+    issues: list[Issue] = []
+    result, blocked = await planner._dedupe_side(
+        occurrences,
+        mode,  # type: ignore[arg-type]
+        FOLLOWER,
+        object(),  # type: ignore[arg-type]
+        {},
+        HashingBudget(),
+        issues,
+        projection,
+    )
+    return result, blocked, issues
+
+
+async def test_projected_duplicate_remove_without_digest_blocks() -> None:
+    projection = CopyProjection(
+        copies=(
+            _projected("a", "/storage/emulated/0/Music/A.flac", sha256=None),
+            _projected("b", "/storage/emulated/0/Music/B.flac", sha256="b" * 64),
+        )
+    )
+    occurrences = (
+        _occurrence("a", "/storage/emulated/0/Music/A.flac", 2),
+        _occurrence("b", "/storage/emulated/0/Music/B.flac", 3),
+    )
+    result, blocked, issues = await _dedupe("remove", projection, occurrences)
+    assert blocked is True
+    assert [issue.code for issue in issues] == ["duplicate_unverified"]
+    assert result.occurrences == occurrences
+
+
+async def test_projected_duplicate_report_without_digest_is_partial() -> None:
+    projection = CopyProjection(
+        copies=(
+            _projected("a", "/storage/emulated/0/Music/A.flac", sha256=None),
+            _projected("b", "/storage/emulated/0/Music/B.flac", sha256="b" * 64),
+        )
+    )
+    occurrences = (
+        _occurrence("a", "/storage/emulated/0/Music/A.flac", 2),
+        _occurrence("b", "/storage/emulated/0/Music/B.flac", 3),
+    )
+    _result, blocked, issues = await _dedupe("report", projection, occurrences)
+    assert blocked is False
+    assert [issue.code for issue in issues] == ["duplicate_check_partial"]
+    assert issues[0].blocking is False
+
+
+async def test_projected_duplicate_uses_the_sealed_digest_without_reading() -> None:
+    digest = "c" * 64
+    projection = CopyProjection(
+        copies=(
+            _projected("a", "/storage/emulated/0/Music/A.flac", sha256=digest),
+            _projected("b", "/storage/emulated/0/Music/B.flac", sha256=digest),
+        )
+    )
+    occurrences = (
+        _occurrence("a", "/storage/emulated/0/Music/A.flac", 2),
+        _occurrence("b", "/storage/emulated/0/Music/B.flac", 3),
+    )
+    result, blocked, issues = await _dedupe("remove", projection, occurrences)
+    assert blocked is False
+    assert issues == []
+    assert len(result.occurrences) == 1
+    assert [duplicate.removed for duplicate in result.duplicates] == [True]
+    assert result.duplicates[0].evidence == "full_sha256"
+
+
+def _incomplete_pairs() -> PlaylistPairs:
+    return to_playlist_pairs(
+        PlaylistPairsConfig.model_validate(
+            {
+                "schema_version": 1,
+                "pairs": [
+                    {
+                        "id": "incomplete",
+                        "name": "Mix",
+                        "source": "manual",
+                        "matched_by": "manual",
+                        "refs": {"pc": {"path": r"C:\Music\Playlists\Mix.m3u8", "name": "Mix"}},
+                    }
+                ],
+            }
+        )
+    )
+
+
+def test_incomplete_pair_is_selected_only_with_create_missing() -> None:
+    from syncope.application.full_sync.deletion_planner import select_playlist_pairs
+
+    devices = {PRIMARY.device_id: PRIMARY, FOLLOWER.device_id: FOLLOWER}
+    without_create = select_playlist_pairs(
+        _incomplete_pairs(),
+        devices,
+        PRIMARY.device_id,
+        FOLLOWER.device_id,
+        None,
+    )
+    assert without_create.pairs == ()
+    assert without_create.locations == ()
+    with_create = select_playlist_pairs(
+        _incomplete_pairs(),
+        devices,
+        PRIMARY.device_id,
+        FOLLOWER.device_id,
+        None,
+        create_missing=True,
+    )
+    assert [pair.id for pair in with_create.pairs] == ["incomplete"]
+    assert [location.raw_path for location in with_create.locations] == [r"C:\Music\Playlists\Mix.m3u8"]
+    assert with_create.skipped == ()
+
+
+def test_incomplete_pair_with_unmanaged_ref_is_skipped_with_create_missing() -> None:
+    from syncope.application.full_sync.deletion_planner import select_playlist_pairs
+
+    pairs = to_playlist_pairs(
+        PlaylistPairsConfig.model_validate(
+            {
+                "schema_version": 1,
+                "pairs": [
+                    {
+                        "id": "outside",
+                        "name": "Mix",
+                        "source": "manual",
+                        "matched_by": "manual",
+                        "refs": {"pc": {"path": r"C:\Other\Mix.m3u8", "name": "Mix"}},
+                    }
+                ],
+            }
+        )
+    )
+    selected = select_playlist_pairs(
+        pairs,
+        {PRIMARY.device_id: PRIMARY, FOLLOWER.device_id: FOLLOWER},
+        PRIMARY.device_id,
+        FOLLOWER.device_id,
+        None,
+        create_missing=True,
+    )
+    assert selected.pairs == ()
+    assert len(selected.skipped) == 1
+    assert selected.skipped[0][0] == "outside"
+
+
 def test_auto_playlist_pair_outside_managed_roots_is_skipped() -> None:
     from syncope.application.full_sync.deletion_planner import select_playlist_pairs
 
-    pairs = PlaylistPairsConfig.model_validate(
-        {
-            "schema_version": 1,
-            "pairs": [
-                {
-                    "id": "outside",
-                    "name": "Outside",
-                    "source": "manual",
-                    "matched_by": "manual",
-                    "refs": {
-                        "pc": {"path": r"C:\Other\Mix.m3u8", "name": "Mix"},
-                        "phone": {"path": "/storage/emulated/0/Music/Playlists/Mix.m3u8", "name": "Mix"},
-                    },
-                }
-            ],
-        }
+    pairs = to_playlist_pairs(
+        PlaylistPairsConfig.model_validate(
+            {
+                "schema_version": 1,
+                "pairs": [
+                    {
+                        "id": "outside",
+                        "name": "Outside",
+                        "source": "manual",
+                        "matched_by": "manual",
+                        "refs": {
+                            "pc": {"path": r"C:\Other\Mix.m3u8", "name": "Mix"},
+                            "phone": {"path": "/storage/emulated/0/Music/Playlists/Mix.m3u8", "name": "Mix"},
+                        },
+                    }
+                ],
+            }
+        )
     )
     selected = select_playlist_pairs(
         pairs,

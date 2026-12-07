@@ -156,6 +156,10 @@ class FakePlanner:
         self.matching_ok = matching
         self.artifact = None
 
+    @property
+    def policy_matching_min_score(self):
+        return None
+
     def device_fingerprint_for(self, artifact):
         return artifact.device_fingerprint if self.device_ok else "0" * 64
 

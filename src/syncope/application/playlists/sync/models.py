@@ -13,18 +13,13 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from types import MappingProxyType
 from typing import Literal, Protocol
 from uuid import UUID
 
 from syncope.application.dto.tasks import TaskId
 from syncope.application.playlists.sync.errors import InvalidPlaylistSyncPlanError
-from syncope.config.pairs import (
-    PlaylistMatchKind,
-    PlaylistPairConfig,
-    PlaylistPairSource,
-    infer_device_kind,
-)
+from syncope.application.settings.enums import DuplicateMode, PlaylistMatchKind, PlaylistPairSource
+from syncope.application.settings.pairs import PlaylistPair, infer_device_kind
 from syncope.domain.devices.models import DeviceId, DeviceKind, DeviceRoot, RootRole, device_path
 from syncope.domain.paths.models import DeviceLocation, location_keys
 from syncope.domain.playlists.errors import InvalidPlaylistPublishRequestError
@@ -34,7 +29,6 @@ from syncope.domain.playlists.publish import (
 from syncope.domain.sync.models import FileEvidence
 from syncope.domain.tracks.models import TrackId
 
-type DuplicateMode = Literal["off", "report", "remove"]
 type PairMode = Literal["master", "bidirectional"]
 type DuplicateEvidence = Literal["same_path", "full_sha256"]
 
@@ -48,6 +42,8 @@ ISSUE_CODES = frozenset(
         "playlist_missing",
         "playlist_invalid",
         "entry_unresolved",
+        "missing_entry",
+        "playlist_create_claim_present",
         "track_ambiguous",
         "track_missing",
         "target_collision",
@@ -349,16 +345,14 @@ class MissingPlaylistTarget:
 class CreatedPairLink:
     """The exact playlist pair record a create must persist after publishing."""
 
-    expected: PlaylistPairConfig | None
-    desired: PlaylistPairConfig
+    expected: PlaylistPair | None
+    desired: PlaylistPair
 
     def __post_init__(self) -> None:
-        if self.expected is not None and type(self.expected) is not PlaylistPairConfig:
+        if self.expected is not None and type(self.expected) is not PlaylistPair:
             raise InvalidPlaylistSyncPlanError("a created link expected ref must be a playlist pair")
-        if type(self.desired) is not PlaylistPairConfig:
+        if type(self.desired) is not PlaylistPair:
             raise InvalidPlaylistSyncPlanError("a created link desired ref must be a playlist pair")
-        object.__setattr__(self, "expected", None if self.expected is None else _freeze_pair_config(self.expected))
-        object.__setattr__(self, "desired", _freeze_pair_config(self.desired))
         if self.expected is not None and self.expected.id != self.desired.id:
             raise InvalidPlaylistSyncPlanError("a created link cannot change its pair id")
         if self.expected is None:
@@ -392,13 +386,6 @@ class CreatedPairLink:
             if key in keys:
                 raise InvalidPlaylistSyncPlanError("created pair refs must be unique per device")
             keys.add(key)
-
-
-def _freeze_pair_config(pair: PlaylistPairConfig) -> PlaylistPairConfig:
-    """Return a canonical deep copy whose refs mapping cannot be mutated."""
-    frozen = pair.model_copy(deep=True)
-    object.__setattr__(frozen, "refs", MappingProxyType(dict(frozen.refs)))
-    return frozen
 
 
 @dataclass(frozen=True, slots=True)

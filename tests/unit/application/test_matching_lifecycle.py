@@ -31,12 +31,33 @@ from syncope.application.matching.ports import (
     MatchSide,
 )
 from syncope.application.matching.service import MatchingService
-from syncope.config.models import MatchingConfig, TagsRuleConfig
+from syncope.application.settings.policies import MatchingSettings
+from syncope.config.converters import to_matching_settings
+from syncope.config.models import (
+    AppConfig,
+    DevicesConfig,
+    MatchingConfig,
+    TagsRuleConfig,
+    WindowsDeviceConfig,
+)
 from syncope.domain.devices.models import DeviceId, DeviceKind
 
 
 def config() -> MatchingConfig:
     return MatchingConfig(rules=(TagsRuleConfig(id="tags", kind="tags", priority=10, weight=1.0, fuzzy=False),))
+
+
+def settings() -> MatchingSettings:
+    return to_matching_settings(
+        AppConfig(
+            schema_version=1,
+            devices=DevicesConfig(
+                master="pc",
+                items=(WindowsDeviceConfig(kind="windows", id="pc", name="pc"),),
+            ),
+            matching=config(),
+        )
+    )
 
 
 def setup(*, limits: MatchingLimits | None = None) -> tuple[FakeJournal, FakeProvider, FakeMatchingReads, object]:
@@ -51,7 +72,7 @@ def setup(*, limits: MatchingLimits | None = None) -> tuple[FakeJournal, FakePro
             MatchSide.REMOTE: (make_matching_track("remote", side=MatchSide.REMOTE),),
         }
     )
-    service = MatchingService(FakeMatchingUoWFactory(reads), config(), limits=limits or MatchingLimits())
+    service = MatchingService(FakeMatchingUoWFactory(reads), settings(), limits=limits or MatchingLimits())
     manager = make_manager(journal, registry, provider, matching=service)
     return journal, provider, reads, manager
 
@@ -147,7 +168,7 @@ async def test_matching_cancellation_is_terminal_without_a_report() -> None:
     provider = FakeProvider()
     preparation = MatchingService(
         FakeMatchingUoWFactory(FakeMatchingReads({})),
-        config(),
+        settings(),
     ).prepare(local, remote, None)
     executor = GatedMatchingExecutor(preparation)
     manager = make_manager(journal, registry, provider, matching=executor)

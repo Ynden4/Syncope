@@ -12,6 +12,13 @@ from dataclasses import dataclass
 from syncope.domain.devices.scan import ScanPhase, ScanProgress, ScanProgressCallback
 
 
+async def abort_relay(relay: ProgressRelay | None) -> None:
+    """Stop a progress relay without masking the primary outcome."""
+    if relay is not None:
+        with contextlib.suppress(BaseException):
+            await relay.abort()
+
+
 @dataclass(frozen=True, slots=True)
 class ProgressCounts:
     """Monotonic aggregate counters of one observation."""

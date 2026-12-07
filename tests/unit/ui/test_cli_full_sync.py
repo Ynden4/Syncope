@@ -24,8 +24,9 @@ from syncope.application.dto.tasks import (
     TaskRecord,
     TaskState,
 )
-from syncope.application.full_sync.models import FullSyncUnlink
+from syncope.application.full_sync.models import FullSyncUnlink, PlaylistDeletion
 from syncope.domain.tracks.models import TrackId
+from syncope.ui.cli.render.full_sync import format_full_sync_result, full_sync_plan_json
 
 SAFE_PLAN = make_full_sync_plan(plan_id="a" * 32)
 DELETING_PLAN = make_full_sync_plan(
@@ -38,6 +39,20 @@ DELETING_PLAN = make_full_sync_plan(
             ),
         ),
         delete_track_ids=(TrackId("track-1"),),
+    ),
+)
+PLAYLIST_DELETING_PLAN = make_full_sync_plan(
+    plan_id="c" * 32,
+    deletion_plan=replace(
+        make_deletion_plan(),
+        playlist_deletes=(
+            PlaylistDeletion(
+                pair_id="pair-1",
+                manual=True,
+                target=make_target("phone", "/storage/emulated/0/Music/Playlists/Mix.m3u8"),
+                expected_pair_digest="a" * 64,
+            ),
+        ),
     ),
 )
 SUMMARY = FullSyncTaskSummary(
@@ -163,6 +178,64 @@ def test_sync_run_with_deletion_targets_and_flag_executes(monkeypatch, capsys) -
     assert _invoke(monkeypatch, runtime, "--confirm-deletes") == 0
     assert runtime.manager.submitted == 1
     assert runtime.manager.released == 0
+
+
+def test_playlist_delete_preview_and_confirmation(monkeypatch, capsys) -> None:
+    runtime = _runtime(PLAYLIST_DELETING_PLAN)
+    assert _invoke(monkeypatch, runtime) == 2
+    error = capsys.readouterr().err
+    assert "delete-playlist" in error
+    assert "cleanup_only=false" in error
+    assert "pair=pair-1" in error
+    assert runtime.manager.released == 1
+    assert runtime.manager.submitted == 0
+
+    assert _invoke(monkeypatch, runtime, "--confirm-deletes") == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["kind"] == "full_sync"
+    assert runtime.manager.submitted == 1
+
+
+def test_playlist_delete_json_preview_includes_pair_and_cleanup_only() -> None:
+    payload = full_sync_plan_json(PLAYLIST_DELETING_PLAN)
+    assert payload["playlist_deletes"] == [
+        {
+            "pair_id": "pair-1",
+            "path": "/storage/emulated/0/Music/Playlists/Mix.m3u8",
+            "cleanup_only": False,
+        }
+    ]
+
+
+def test_full_sync_result_counts_playlist_deletes() -> None:
+    record = TaskRecord(
+        task_id=TaskId(PLAYLIST_DELETING_PLAN.plan_id),
+        kind=TaskKind.FULL_SYNC,
+        device_id=PC.device_id,
+        state=TaskState.SUCCEEDED,
+        version=3,
+        created_at=NOW,
+        updated_at=NOW,
+        context=FullSyncTaskContext(
+            left_device_id=PLAYLIST_DELETING_PLAN.left_device_id,
+            right_device_id=PLAYLIST_DELETING_PLAN.right_device_id,
+            plan_id=PLAYLIST_DELETING_PLAN.plan_id,
+            catalog_plan_id=PLAYLIST_DELETING_PLAN.catalog_plan.plan_id,
+            playlist_plan_id=PLAYLIST_DELETING_PLAN.playlist_plan.plan_id,
+            topology=PLAYLIST_DELETING_PLAN.topology.value,
+            scope_policy=PLAYLIST_DELETING_PLAN.scope_policy.value,
+        ),
+        payload_version=FULL_SYNC_PAYLOAD_VERSION,
+        summary=replace(
+            SUMMARY,
+            actions_total=3,
+            completed=3,
+            plan_id=PLAYLIST_DELETING_PLAN.plan_id,
+            playlist_deletes_done=2,
+        ),
+    )
+    rendered = format_full_sync_result(record)
+    assert "playlist_deletes=2" in rendered
 
 
 def test_sync_run_requires_two_different_devices(monkeypatch, capsys) -> None:

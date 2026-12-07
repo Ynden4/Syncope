@@ -11,26 +11,28 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import datetime
-from enum import StrEnum
 from typing import Protocol, Self
 
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.playlists import PlaylistCursor, PlaylistDetails, PlaylistHeader, PlaylistPage
 from syncope.application.dto.tasks import TaskId
 from syncope.application.evidence import HashingBudget, TransportEvidenceReader, full_sha256
-from syncope.application.matching.ports import MatchingOutcome, MatchingSideScope, MatchSide
-from syncope.application.matching.service import MatchingService
+from syncope.application.matching.ports import MatchingSideScope, MatchSide
 from syncope.application.playlists.ports import PlaylistReaderFactory
-from syncope.application.playlists.sync.discovery import MAX_HEADERS_PER_SIDE, MAX_VERIFIED_READ_BYTES
+from syncope.application.playlists.sync.discovery import MAX_HEADERS_PER_SIDE
 from syncope.application.playlists.sync.errors import (
     DiscoveryLimitError,
     PlaylistCopyChangedError,
+    PlaylistCopyClaimedError,
     PlaylistCopyMissingError,
     PlaylistCopyUnresolvedError,
     PlaylistSyncReadError,
     PlaylistTranslationError,
+)
+from syncope.application.playlists.sync.missing import (
+    MissingEntriesPolicy,
+    MissingEntryDecision,
+    MissingEntryReport,
 )
 from syncope.application.playlists.sync.models import (
     AudioGuard,
@@ -38,17 +40,28 @@ from syncope.application.playlists.sync.models import (
     ProjectedCopy,
     TrackOccurrence,
 )
-from syncope.domain.devices.models import Device, DeviceId, RootRole, non_track_roots, roles_for_path, track_roots
+from syncope.application.playlists.sync.reads_models import (
+    PlaylistCopy,
+    PlaylistReadBudget,
+    PlaylistTargetProbe,
+    PlaylistTargetState,
+    TranslationContext,
+    _seconds,
+    _verified_catalog_digest,
+    identity_scope,
+)
+from syncope.domain.devices.models import Device, DeviceId, RootRole, roles_for_path
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation, location_keys
 from syncope.domain.paths.normalize import location_in_root, to_canonical
 from syncope.domain.playlists.models import PlaylistFormat, PlaylistId
 from syncope.domain.playlists.paths import resolve_playlist_entry, validate_playlist_location
+from syncope.domain.playlists.publish import CLAIM_PREFIX, parse_claim
 from syncope.domain.playlists.render import parse_renderable_m3u8
 from syncope.domain.sync.models import FileEvidence
 from syncope.domain.tracks.filters import TrackIdFilter, TrackQuery
-from syncope.domain.tracks.models import HASH_ALGORITHM_VERSION, Track
+from syncope.domain.tracks.models import Track
 from syncope.domain.tracks.protocols import TrackRepositoryProtocol
 from syncope.exceptions import DomainError
 
@@ -99,133 +112,7 @@ class CatalogOwnerLookup(Protocol):
     ) -> frozenset[str]: ...
 
 
-def identity_scope(device: Device, side: MatchSide) -> MatchingSideScope:
-    """Track-area identity scope used by discovery and translation."""
-    return MatchingSideScope(
-        device_id=device.device_id,
-        kind=device.kind,
-        side=side,
-        roots=tuple(root.raw for root in track_roots(device)),
-        denied=tuple(root.raw for root in non_track_roots(device)),
-        excluded=tuple(root.raw for root in device.excluded),
-    )
-
-
 type PlaylistSyncUnitOfWorkFactory = Callable[[], PlaylistSyncReadUnitOfWorkProtocol]
-
-
-@dataclass(frozen=True, slots=True)
-class PlaylistCopy:
-    """One sealed current playlist copy with ordered resolved occurrences."""
-
-    device: Device
-    location: DeviceLocation
-    evidence: FileEvidence
-    occurrences: tuple[TrackOccurrence, ...]
-    catalog_digests: tuple[str | None, ...]
-    audio_facts: tuple[FileEvidence, ...]
-
-    def __post_init__(self) -> None:
-        if type(self.device) is not Device:
-            raise PlaylistSyncReadError("a playlist copy requires a device descriptor")
-        if type(self.location) is not DeviceLocation or self.location.device_id != self.device.device_id:
-            raise PlaylistSyncReadError("a playlist copy requires its own device location")
-        if type(self.evidence) is not FileEvidence or self.evidence.sha256 is None:
-            raise PlaylistSyncReadError("a playlist copy requires sealed facts with a digest")
-        object.__setattr__(self, "occurrences", tuple(self.occurrences))
-        object.__setattr__(self, "catalog_digests", tuple(self.catalog_digests))
-        object.__setattr__(self, "audio_facts", tuple(self.audio_facts))
-        if not (len(self.occurrences) == len(self.catalog_digests) == len(self.audio_facts)):
-            raise PlaylistSyncReadError("playlist copy evidence must align with its occurrences")
-        for occurrence in self.occurrences:
-            if type(occurrence) is not TrackOccurrence:
-                raise PlaylistSyncReadError("playlist copy occurrences must be TrackOccurrence values")
-        for fact in self.audio_facts:
-            if type(fact) is not FileEvidence:
-                raise PlaylistSyncReadError("playlist copy audio facts must be FileEvidence values")
-        for digest in self.catalog_digests:
-            if digest is not None and not _is_digest(digest):
-                raise PlaylistSyncReadError("catalog digest must be lowercase SHA-256 or None")
-
-    @property
-    def identities(self) -> frozenset[str]:
-        return frozenset(digest for digest in self.catalog_digests if digest is not None)
-
-    @property
-    def identities_complete(self) -> bool:
-        return all(digest is not None for digest in self.catalog_digests)
-
-
-def _is_digest(value: object) -> bool:
-    return isinstance(value, str) and len(value) == _DIGEST_HEX and all(char in "0123456789abcdef" for char in value)
-
-
-def _seconds(value: datetime) -> int:
-    return int(value.timestamp())
-
-
-def _verified_catalog_digest(track: Track, location: DeviceLocation, fact: FileEvidence) -> str | None:
-    observation = next((item for item in track.observations if item.location == location), None)
-    if observation is None:
-        return None
-    if observation.size != fact.size or _seconds(observation.modified_at) != _seconds(fact.modified_at):
-        return None
-    digest = observation.full_hash
-    if digest is None:
-        return None
-    if (
-        digest.algorithm != "sha256"
-        or digest.version != HASH_ALGORITHM_VERSION
-        or digest.prefix_bytes is not None
-        or digest.hashed_bytes != fact.size
-        or not _is_digest(digest.digest)
-    ):
-        return None
-    return digest.digest
-
-
-@dataclass(slots=True)
-class PlaylistReadBudget:
-    max_bytes: int = MAX_VERIFIED_READ_BYTES
-    spent: int = 0
-
-    def reserve(self, size: int) -> None:
-        if type(size) is not int or size < 0:
-            raise PlaylistSyncReadError("invalid playlist read size")
-        if self.spent + size > self.max_bytes:
-            raise DiscoveryLimitError(f"playlist discovery exceeded {self.max_bytes} verified read bytes")
-        self.spent += size
-
-
-class PlaylistTargetState(StrEnum):
-    """Read-only observation of one planned playlist destination."""
-
-    MISSING = "missing"
-    OCCUPIED = "occupied"
-    UNKNOWN = "unknown"
-
-
-@dataclass(frozen=True, slots=True)
-class PlaylistTargetProbe:
-    """A confirmed absence is distinct from an occupied or unknown path."""
-
-    state: PlaylistTargetState
-    fact: FileEvidence | None = None
-
-
-@dataclass(slots=True)
-class TranslationContext:
-    """Per-run state shared by all cross-device translations."""
-
-    source_entry: DeviceEntry
-    destination_entry: DeviceEntry
-    source_device: Device
-    destination_device: Device
-    source_transport: BaseDevice
-    destination_transport: BaseDevice
-    matching: MatchingService | None = None
-    hashing: HashingBudget = field(default_factory=HashingBudget)
-    matching_outcome: MatchingOutcome | None = None
 
 
 class PlaylistSyncReads:
@@ -249,6 +136,11 @@ class PlaylistSyncReads:
         self._evidence = evidence_reader if evidence_reader is not None else TransportEvidenceReader()
         self._max_file_bytes = max_file_bytes
         self._max_entries = max_entries
+
+    @property
+    def evidence_reader(self) -> TransportEvidenceReader:
+        """The exact-evidence reader shared with cleanup policies."""
+        return self._evidence
 
     async def list_headers(
         self,
@@ -471,6 +363,7 @@ class PlaylistSyncReads:
         identity_scopes: Sequence[MatchingSideScope] | None = None,
         suppressed_path_keys: frozenset[tuple[str, str]] = frozenset(),
         projected_copies: CopyProjection | None = None,
+        missing_entries: MissingEntriesPolicy | None = None,
     ) -> PlaylistCopy:
         """Read one current playlist copy from its bytes and seal every fact."""
         device = entry.device
@@ -499,6 +392,12 @@ class PlaylistSyncReads:
             await reader.aclose()
         if len(data) != fact.size:
             raise PlaylistCopyChangedError("playlist size changed during reading")
+        claim = parse_claim(data)
+        if claim is not None or data.startswith(CLAIM_PREFIX):
+            raise PlaylistCopyClaimedError(
+                f"playlist contains an unfinished create claim: {location.raw_path!r}",
+                token=claim or "partial",
+            )
         if budget is not None:
             budget.reserve(len(data))
         digest = hashlib.sha256(data).hexdigest()
@@ -512,6 +411,8 @@ class PlaylistSyncReads:
             {} if projected_copies is None else {copy.location_key: copy for copy in projected_copies.copies}
         )
         resolved: list[tuple[int, DeviceLocation, str | None, ProjectedCopy | None]] = []
+        missing_reports: list[MissingEntryReport] = []
+        missing_removed: list[MissingEntryReport] = []
         for line in lines:
             try:
                 resolved_location = resolve_playlist_entry(
@@ -527,7 +428,16 @@ class PlaylistSyncReads:
             key = (resolved_location.device_id.value, location_keys(resolved_location).path_key)
             if key in suppressed_path_keys:
                 continue
-            resolved.append((line.line_number, resolved_location, line.extinf, projected_by_key.get(key)))
+            projected = projected_by_key.get(key)
+            if projected is None and missing_entries is not None:
+                decision = await missing_entries.decide(resolved_location)
+                if decision is MissingEntryDecision.REMOVE:
+                    missing_removed.append(MissingEntryReport(line=line.line_number, location=resolved_location))
+                    continue
+                if decision is MissingEntryDecision.REPORT:
+                    missing_reports.append(MissingEntryReport(line=line.line_number, location=resolved_location))
+                    continue
+            resolved.append((line.line_number, resolved_location, line.extinf, projected))
 
         normal = [item for item in resolved if item[3] is None]
         keys = [(device.device_id, location_keys(item[1]).path_key) for item in normal]
@@ -603,6 +513,8 @@ class PlaylistSyncReads:
             occurrences=tuple(occurrences),
             catalog_digests=resolved_digests,
             audio_facts=tuple(facts),
+            missing_reports=tuple(missing_reports),
+            missing_removed=tuple(missing_removed),
         )
 
     async def _unique_catalog_digests(
@@ -850,4 +762,5 @@ __all__ = [
     "PlaylistTargetProbe",
     "PlaylistTargetState",
     "TranslationContext",
+    "identity_scope",
 ]

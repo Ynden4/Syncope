@@ -242,6 +242,31 @@ def test_catalog_sync_rename_maps_kinds_and_preserves_ledgers(tmp_path: Path) ->
     command.check(config)
 
 
+def test_playlist_delete_action_kind_upgrade_and_downgrade(tmp_path: Path) -> None:
+    from factories.task_runtime import migrate
+
+    database = tmp_path / "playlist-delete-actions.sqlite3"
+    config = migrate(database, "0012")
+    statement = (
+        "INSERT INTO full_sync_actions "
+        "(task_id, action_index, phase, kind, subplan_index, state, updated_at) "
+        "VALUES ('task', 0, 'omni_delete', 'playlist_delete', 0, 'pending', CURRENT_TIMESTAMP)"
+    )
+    with sqlite3.connect(database) as connection, pytest.raises(sqlite3.IntegrityError):
+        connection.execute(statement)
+    command.upgrade(config, "head")
+    command.check(config)
+    with sqlite3.connect(database) as connection:
+        connection.execute(statement)
+        with pytest.raises(sqlite3.IntegrityError):
+            connection.execute(statement.replace("'playlist_delete'", "'unknown_kind'"))
+    command.downgrade(config, "0012")
+    with sqlite3.connect(database) as connection, pytest.raises(sqlite3.IntegrityError):
+        connection.execute(statement)
+    command.upgrade(config, "head")
+    command.check(config)
+
+
 def test_raw_tags_column_upgrade_downgrade_and_legacy_null(tmp_path: Path) -> None:
     from factories.task_runtime import migrate
 

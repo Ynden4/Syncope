@@ -17,6 +17,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any, cast
 
 from syncope.application.catalog_sync.errors import SyncArtifactError
+from syncope.application.codec_support import dumps_json
 from syncope.domain.devices.models import DeviceId, DeviceKind, DeviceRoot, path_key
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation, RelativePath
 from syncope.domain.sync.models import (
@@ -427,7 +428,18 @@ def canonical_payload(plan: FrozenSyncPlan) -> dict[str, Any]:
 
 def _fingerprint_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Normalize physical path spellings and array order for the semantic digest."""
-    normalized = cast(dict[str, Any], json.loads(json.dumps(payload, ensure_ascii=True, allow_nan=False)))
+    normalized = cast(
+        dict[str, Any],
+        json.loads(
+            dumps_json(
+                payload,
+                ensure_ascii=True,
+                sort_keys=False,
+                separators=(", ", ": "),
+                allow_nan=False,
+            )
+        ),
+    )
     scope = normalized["scope"]
     scope["slots"] = sorted(scope["slots"], key=lambda item: item["slot"])
     for item in scope["slots"]:
@@ -506,7 +518,7 @@ def _fingerprint_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _canonical_json(payload: Any) -> str:
-    return json.dumps(
+    return dumps_json(
         payload,
         sort_keys=True,
         ensure_ascii=True,

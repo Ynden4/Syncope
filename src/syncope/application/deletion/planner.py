@@ -7,13 +7,9 @@ seals an immutable artifact. Ambiguity blocks the whole plan instead of guessing
 
 from __future__ import annotations
 
-import contextlib
-import functools
 import hashlib
-import json
 from collections.abc import Iterable, Sequence
-from datetime import datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Literal, cast
 from uuid import uuid4
 
 from syncope.application.deletion.errors import (
@@ -30,6 +26,14 @@ from syncope.application.deletion.models import (
     DeletionTarget,
     PlaylistGuard,
 )
+from syncope.application.deletion.planner_support import (
+    _digest,
+    _full_digest,
+    _location_key,
+    _releases_leases,
+    _seconds,
+)
+from syncope.application.deletion.ports import DeletionMatchingProtocol, DeletionUnitOfWorkFactory
 from syncope.application.devices.ports import (
     DeviceRegistryProtocol,
     DeviceTransportProviderProtocol,
@@ -37,10 +41,11 @@ from syncope.application.devices.ports import (
 )
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.tasks import TaskId
-from syncope.application.matching.service import MatchingService
-from syncope.config.converters import DeletionPolicy, deletion_policy
-from syncope.config.models import AppConfig
-from syncope.config.pairs import DirectoryPairsConfig
+from syncope.application.settings.pairs import DirectoryPairs
+from syncope.application.settings.policies import (
+    DeletionPlanningSettings,
+    DeletionPolicy,
+)
 from syncope.domain.devices.models import (
     DeviceId,
     DeviceKind,
@@ -56,7 +61,7 @@ from syncope.domain.paths.models import DeviceLocation, location_keys
 from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.playlists.paths import validate_playlist_location
 from syncope.domain.tracks.filters import TrackIdFilter, TrackQuery
-from syncope.domain.tracks.models import HASH_ALGORITHM_VERSION, Track, TrackId, TrackLocationObservation
+from syncope.domain.tracks.models import Track, TrackId
 from syncope.exceptions import DomainError
 
 if TYPE_CHECKING:
@@ -66,45 +71,8 @@ if TYPE_CHECKING:
 
 _EMPTY_FINGERPRINT = hashlib.sha256(b"{}").hexdigest()
 
-
-def _digest(payload: object) -> str:
-    text = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _seconds(value: datetime) -> int:
-    return int(value.timestamp())
-
-
-def _full_digest(observation: TrackLocationObservation) -> str | None:
-    digest = observation.full_hash
-    if digest is None:
-        return None
-    if (
-        digest.algorithm != "sha256"
-        or digest.version != HASH_ALGORITHM_VERSION
-        or digest.prefix_bytes is not None
-        or digest.hashed_bytes != observation.size
-    ):
-        return None
-    return digest.digest
-
-
-def _releases_leases(method: Any) -> Any:
-    """Close every acquired transport lease even when planning fails."""
-
-    @functools.wraps(method)
-    async def wrapper(self: DeletionPlanner, *args: Any, **kwargs: Any) -> Any:
-        self._leases = []
-        try:
-            return await method(self, *args, **kwargs)
-        finally:
-            leases, self._leases = self._leases, []
-            for lease in reversed(leases):
-                with contextlib.suppress(BaseException):
-                    await lease.aclose()
-
-    return wrapper
+type _MatchedCopies = Literal["off", "accepted", "sha256"]
+type _UnsupportedMode = Literal["block", "preserve"]
 
 
 class DeletionPlanner:
@@ -114,10 +82,10 @@ class DeletionPlanner:
         self,
         registry: DeviceRegistryProtocol,
         transports: DeviceTransportProviderProtocol,
-        uow_factory: Any,
-        matching: MatchingService,
-        config: AppConfig,
-        pairs: DirectoryPairsConfig | None,
+        uow_factory: DeletionUnitOfWorkFactory,
+        matching: DeletionMatchingProtocol,
+        settings: DeletionPlanningSettings,
+        pairs: DirectoryPairs | None,
         reader_factory: PlaylistReaderFactory | None,
         publisher_factory: PublisherFactory | None,
         *,
@@ -128,7 +96,7 @@ class DeletionPlanner:
         self._transports = transports
         self._uow_factory = uow_factory
         self._matching = matching
-        self._config = config
+        self._settings = settings
         self._pairs = pairs
         self._reader_factory = reader_factory
         self._publisher_factory = publisher_factory
@@ -138,7 +106,7 @@ class DeletionPlanner:
 
             hashing = HashingBudget()
         self._hashing = hashing
-        self._policy = deletion_policy(config)
+        self._policy = settings.policy
         self._leases: list[TransportLeaseProtocol] = []
 
     # ------------------------------------------------------------- public API
@@ -342,14 +310,14 @@ class DeletionPlanner:
             raise DeletionInvalidTargetError("deletion matched_copies mode is invalid")
         if unsupported not in ("block", "preserve"):
             raise DeletionInvalidTargetError("deletion playlist unsupported mode is invalid")
-        accept = self._config.matching.accept_score
+        accept = self._settings.matching_accept_score
         if minimum is not None and accept is not None and minimum < accept:
             raise DeletionInvalidConfigError("matching_min_score must not be lower than matching.accept_score")
         return DeletionPolicy(
-            matched_copies=copies,
+            matched_copies=cast(_MatchedCopies, copies),
             matching_min_score=minimum,
             playlists_purge=self._policy.playlists_purge,
-            playlists_unsupported=unsupported,
+            playlists_unsupported=cast(_UnsupportedMode, unsupported),
             deprecated_alias=self._policy.deprecated_alias,
         )
 
@@ -364,7 +332,7 @@ class DeletionPlanner:
             tracks = await uow.tracks.find(TrackQuery(filters=(TrackIdFilter(track_id),)))
         for track in tracks.tracks:
             if track.track_id == track_id:
-                return cast(Track, track)
+                return track
         raise DeletionInvalidTargetError(f"unknown track id: {track_id.value!r}")
 
     async def _matching_copies(
@@ -465,6 +433,10 @@ class DeletionPlanner:
             raise DeletionAmbiguousMatchError("track locations disagree on their full SHA-256")
         return next(iter(digests), None)
 
+    @property
+    def policy_matching_min_score(self) -> float | None:
+        return self._policy.matching_min_score
+
     def device_fingerprint_for(self, artifact: DeletionArtifact) -> str:
         if artifact.mode == "omni_track":
             return self._device_fingerprint(self._enabled_entries())
@@ -482,10 +454,10 @@ class DeletionPlanner:
         allow_offline: bool,
     ) -> str:
         policy = DeletionPolicy(
-            matched_copies=matched_copies,
+            matched_copies=cast(_MatchedCopies, matched_copies),
             matching_min_score=matching_min_score,
             playlists_purge=playlists_purge,
-            playlists_unsupported=playlists_unsupported,
+            playlists_unsupported=cast(_UnsupportedMode, playlists_unsupported),
             deprecated_alias=False,
         )
         return self._deletion_fingerprint(policy, allow_offline)
@@ -508,7 +480,7 @@ class DeletionPlanner:
         if not seed_entries:
             return None
         policy = DeletionPolicy(
-            matched_copies=matched_copies,
+            matched_copies=cast(_MatchedCopies, matched_copies),
             matching_min_score=matching_min_score,
             playlists_purge=True,
             playlists_unsupported="block",
@@ -658,8 +630,7 @@ class DeletionPlanner:
             except Exception:
                 policy_fingerprint = ""
         else:
-            builder = getattr(self._matching, "_build_policy", None)
-            policy_fingerprint = builder().fingerprint if callable(builder) else ""
+            policy_fingerprint = self._matching.policy_fingerprint
         return _digest(
             {
                 "matching_policy": policy_fingerprint,
@@ -755,10 +726,6 @@ class DeletionPlanner:
             playlists=playlists,
             warnings=tuple(sorted(set(warnings))),
         )
-
-
-def _location_key(location: DeviceLocation) -> tuple[str, str]:
-    return location.device_id.value, location_keys(location).path_key
 
 
 __all__ = ["_EMPTY_FINGERPRINT", "DeletionPlanner"]

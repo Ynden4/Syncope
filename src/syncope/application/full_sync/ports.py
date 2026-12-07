@@ -22,10 +22,12 @@ from syncope.application.full_sync.models import (
     FullSyncPhase,
     FullSyncPlan,
 )
+from syncope.application.playlists.sync.missing import MissingScopeSpec
 from syncope.application.playlists.sync.models import (
     CopyProjection,
     FrozenPlaylistPlan,
 )
+from syncope.application.settings.enums import MissingEntriesMode
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.tracks.models import Track, TrackId
 
@@ -200,6 +202,7 @@ class PlaylistPlanningPort(Protocol):
         pair_id: str | None,
         *,
         pair_ids: Sequence[str] | None = None,
+        missing_entries_mode: MissingEntriesMode | None = None,
     ) -> PlaylistSyncPreparation: ...
 
     async def plan(
@@ -209,6 +212,8 @@ class PlaylistPlanningPort(Protocol):
         projection: CopyProjection | None = None,
         suppressed_path_keys: frozenset[tuple[str, str]] = frozenset(),
         schema_version: int = 2,
+        missing_scope: Sequence[MissingScopeSpec] | None = None,
+        allow_missing_playlists: bool = False,
     ) -> FrozenPlaylistPlan: ...
 
 

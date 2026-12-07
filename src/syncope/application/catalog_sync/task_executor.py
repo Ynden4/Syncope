@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 from collections.abc import Callable
 from dataclasses import asdict, replace
-from pathlib import Path
 
 from syncope.application.catalog_sync.codec import compute_plan_fingerprint
 from syncope.application.catalog_sync.delete_executor import SyncDeleteExecutor
@@ -19,6 +18,7 @@ from syncope.application.catalog_sync.ports import (
     SyncRecoveryObservation,
     SyncStepRecord,
     SyncStepState,
+    SyncWorkspaceFactory,
 )
 from syncope.application.catalog_sync.scope import ScopeSnapshotProvider, plan_scope, resolve_sync_scope
 from syncope.application.catalog_sync.scope.fingerprint import _config_fingerprint
@@ -32,8 +32,8 @@ from syncope.application.dto.sync import SyncApplyOutcome, SyncPlanOutcome
 from syncope.application.dto.tasks import SyncTaskContext, SyncTaskProgress, TaskError, TaskId
 from syncope.application.errors import InvalidRequestError, SyncEvidenceError, SyncPlanNotFoundError
 from syncope.application.evidence import TransportEvidenceReader
+from syncope.application.settings.pairs import DirectoryPairs
 from syncope.application.tasks.ports import TaskUnitOfWorkFactory
-from syncope.config.pairs import DirectoryPairsConfig
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, is_excluded_path, path_key
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.paths.normalize import location_in_root
@@ -65,7 +65,7 @@ class SyncTaskExecutor:
         self,
         registry: DeviceRegistryProtocol,
         transports: DeviceTransportProviderProtocol,
-        pairs: DirectoryPairsConfig,
+        pairs: DirectoryPairs,
         uow_factory: TaskUnitOfWorkFactory,
         *,
         topology: SyncTopology,
@@ -73,8 +73,7 @@ class SyncTaskExecutor:
         leader_device_id: DeviceId | None,
         conflict_policy: str,
         audio_extensions: frozenset[str] | None,
-        temp_root: Path | None = None,
-        max_cache_bytes: int = 1024 * 1024 * 1024,
+        workspace_factory: SyncWorkspaceFactory | None = None,
     ) -> None:
         self._registry = registry
         self._transports = transports
@@ -85,8 +84,7 @@ class SyncTaskExecutor:
         self._leader_device_id = leader_device_id
         self._conflict_policy = conflict_policy
         self._audio_extensions = audio_extensions
-        self._temp_root = temp_root
-        self._max_cache_bytes = max_cache_bytes
+        self._workspace_factory = workspace_factory
 
     async def prepare(
         self,
@@ -305,8 +303,7 @@ class SyncTaskExecutor:
             self._registry,
             self._transports,
             self._uow_factory,
-            temp_root=self._temp_root,
-            max_cache_bytes=self._max_cache_bytes,
+            workspace_factory=self._workspace_factory,
         )
         return await executor.apply(
             stored,

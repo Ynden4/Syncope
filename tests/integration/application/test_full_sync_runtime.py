@@ -80,6 +80,277 @@ async def _seed(database, plan) -> None:
         await uow.commit()
 
 
+async def test_live_validation_passes_the_missing_entry_mode() -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from factories.full_sync_plans import PC, PHONE, make_deletion_plan, make_full_sync_plan
+    from syncope.application.dto.tasks import FullSyncTaskContext
+    from syncope.application.full_sync.deletion_planner import (
+        deletion_config_fingerprint,
+        select_playlist_pairs,
+    )
+    from syncope.application.full_sync.service import FullSyncTaskService
+    from syncope.application.settings.policies import DeletionPlaylistsPolicy, FullSyncSettings
+    from syncope.config.models import (
+        DeletionPlaylistsConfig,
+        MissingEntriesMode,
+        MissingPlaylistsMode,
+        ScopePolicy,
+    )
+    from syncope.config.pairs import PlaylistPairsConfig
+
+    plan = make_full_sync_plan(plan_id="a" * 32)
+    selected = select_playlist_pairs(
+        PlaylistPairsConfig(schema_version=1),
+        {PC.device_id: PC, PHONE.device_id: PHONE},
+        PC.device_id,
+        PHONE.device_id,
+        None,
+    )
+    fingerprint = deletion_config_fingerprint(
+        plan=plan.catalog_plan,
+        selected=selected,
+        policy=DeletionPlaylistsConfig(),
+        scope_policy=ScopePolicy.DEVICE,
+        missing_playlists=MissingPlaylistsMode.KEEP,
+    )
+    plan = make_full_sync_plan(
+        catalog_plan=plan.catalog_plan,
+        playlist_plan=plan.playlist_plan,
+        deletion_plan=replace(make_deletion_plan(), config_fingerprint=fingerprint),
+    )
+
+    class Catalog:
+        async def prepare(self, left, right, *, slot, pair_id, plan_id):
+            del left, right, slot, pair_id, plan_id
+            return SimpleNamespace(config_fingerprint=plan.catalog_plan.config_fingerprint)
+
+    class Playlists:
+        def __init__(self) -> None:
+            self.modes: list[object] = []
+
+        async def prepare(self, left, right, pair_id, *, pair_ids=None, missing_entries_mode=None):
+            del left, right, pair_id, pair_ids
+            self.modes.append(missing_entries_mode)
+            return SimpleNamespace(config_fingerprint=plan.playlist_plan.config_fingerprint)
+
+    service = object.__new__(FullSyncTaskService)
+    service._catalog = Catalog()
+    service._playlist_service = Playlists()
+    service._playlist_pairs = PlaylistPairsConfig(schema_version=1)
+    service._deletion_policy = DeletionPlaylistsConfig()
+    service._playlist_create_missing = False
+    service._pair_store = None
+    service._settings = FullSyncSettings(
+        scope_policy=ScopePolicy.DEVICE,
+        missing_entries=MissingEntriesMode.REPORT,
+        missing_playlists=MissingPlaylistsMode.KEEP,
+        playlists_create_missing=False,
+        deletion_playlists=DeletionPlaylistsPolicy(purge=False, unsupported="block"),
+    )
+    context = FullSyncTaskContext(
+        left_device_id=PC.device_id,
+        right_device_id=PHONE.device_id,
+        plan_id=plan.plan_id,
+        catalog_plan_id=plan.catalog_plan.plan_id,
+        playlist_plan_id=plan.playlist_plan.plan_id,
+        topology=plan.topology.value,
+        scope_policy=plan.scope_policy.value,
+    )
+    await service._validate_live_scope(
+        plan,
+        SimpleNamespace(device_id=PC.device_id, device=PC),
+        SimpleNamespace(device_id=PHONE.device_id, device=PHONE),
+        context,
+    )
+    assert service._playlist_service.modes == [MissingEntriesMode.REPORT]
+
+
+async def test_changed_playlist_pair_digest_blocks_before_apply() -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import pytest
+
+    from factories.full_sync_plans import (
+        PC,
+        PHONE,
+        PHONE_PLAYLIST,
+        make_deletion_plan,
+        make_full_sync_plan,
+        make_target,
+    )
+    from syncope.application.dto.tasks import FullSyncTaskContext
+    from syncope.application.full_sync.errors import FullSyncApplyError
+    from syncope.application.full_sync.models import PlaylistDeletion
+    from syncope.application.full_sync.service import FullSyncTaskService
+    from syncope.config.pairs import PlaylistPairConfig, PlaylistPairsConfig
+    from syncope.config.pairs_store import playlist_pair_digest
+
+    source_pair = PlaylistPairConfig.model_validate(
+        {
+            "id": "pair-1",
+            "name": "Mix",
+            "source": "manual",
+            "matched_by": "manual",
+            "refs": {
+                "pc": {"path": r"C:\Music\Playlists\Mix.m3u8", "name": "Mix"},
+                "phone": {"path": PHONE_PLAYLIST, "name": "Mix"},
+            },
+        }
+    )
+    deletion = replace(
+        make_deletion_plan(),
+        playlist_deletes=(
+            PlaylistDeletion(
+                pair_id="pair-1",
+                manual=True,
+                target=make_target("phone", PHONE_PLAYLIST),
+                expected_pair_digest=playlist_pair_digest(source_pair),
+            ),
+        ),
+    )
+    plan = make_full_sync_plan(deletion_plan=deletion, plan_id="d" * 32)
+
+    class Catalog:
+        async def prepare(self, left, right, *, slot, pair_id, plan_id):
+            del left, right, slot, pair_id, plan_id
+            return SimpleNamespace(config_fingerprint=plan.catalog_plan.config_fingerprint)
+
+    class Playlists:
+        async def prepare(self, left, right, pair_id, *, pair_ids=None, missing_entries_mode=None):
+            del left, right, pair_id, pair_ids, missing_entries_mode
+            return SimpleNamespace(config_fingerprint=plan.playlist_plan.config_fingerprint)
+
+    service = object.__new__(FullSyncTaskService)
+    service._catalog = Catalog()
+    service._playlist_service = Playlists()
+    service._playlist_pairs = PlaylistPairsConfig(schema_version=1, pairs=(source_pair,))
+    service._deletion_policy = None
+    service._playlist_create_missing = False
+    service._pair_store = None
+    service._settings = None
+    context = FullSyncTaskContext(
+        left_device_id=PC.device_id,
+        right_device_id=PHONE.device_id,
+        plan_id=plan.plan_id,
+        catalog_plan_id=plan.catalog_plan.plan_id,
+        playlist_plan_id=plan.playlist_plan.plan_id,
+        topology=plan.topology.value,
+        scope_policy=plan.scope_policy.value,
+    )
+    await service._validate_live_scope(
+        plan,
+        SimpleNamespace(device_id=PC.device_id, device=PC),
+        SimpleNamespace(device_id=PHONE.device_id, device=PHONE),
+        context,
+    )
+
+    changed = replace(
+        plan,
+        deletion_plan=replace(
+            plan.deletion_plan,
+            playlist_deletes=(replace(deletion.playlist_deletes[0], expected_pair_digest="f" * 64),),
+        ),
+    )
+    with pytest.raises(FullSyncApplyError) as error:
+        await service._validate_live_scope(
+            changed,
+            SimpleNamespace(device_id=PC.device_id, device=PC),
+            SimpleNamespace(device_id=PHONE.device_id, device=PHONE),
+            context,
+        )
+    assert error.value.code == "full_sync_playlist_config_conflict"
+
+
+async def test_changed_missing_playlists_mode_makes_the_plan_stale() -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import pytest
+
+    from factories.full_sync_plans import PC, PHONE, make_deletion_plan, make_full_sync_plan
+    from syncope.application.dto.tasks import FullSyncTaskContext
+    from syncope.application.full_sync.deletion_planner import (
+        deletion_config_fingerprint,
+        select_playlist_pairs,
+    )
+    from syncope.application.full_sync.errors import FullSyncApplyError
+    from syncope.application.full_sync.service import FullSyncTaskService
+    from syncope.application.settings.policies import DeletionPlaylistsPolicy, FullSyncSettings
+    from syncope.config.models import (
+        DeletionPlaylistsConfig,
+        MissingEntriesMode,
+        MissingPlaylistsMode,
+        ScopePolicy,
+    )
+    from syncope.config.pairs import PlaylistPairsConfig
+
+    plan = make_full_sync_plan(plan_id="a" * 32)
+    selected = select_playlist_pairs(
+        PlaylistPairsConfig(schema_version=1),
+        {PC.device_id: PC, PHONE.device_id: PHONE},
+        PC.device_id,
+        PHONE.device_id,
+        None,
+    )
+    fingerprint = deletion_config_fingerprint(
+        plan=plan.catalog_plan,
+        selected=selected,
+        policy=DeletionPlaylistsConfig(),
+        scope_policy=ScopePolicy.DEVICE,
+        missing_playlists=MissingPlaylistsMode.KEEP,
+    )
+    plan = make_full_sync_plan(
+        catalog_plan=plan.catalog_plan,
+        playlist_plan=plan.playlist_plan,
+        deletion_plan=replace(make_deletion_plan(), config_fingerprint=fingerprint),
+    )
+
+    class Catalog:
+        async def prepare(self, left, right, *, slot, pair_id, plan_id):
+            del left, right, slot, pair_id, plan_id
+            return SimpleNamespace(config_fingerprint=plan.catalog_plan.config_fingerprint)
+
+    class Playlists:
+        async def prepare(self, left, right, pair_id, *, pair_ids=None, missing_entries_mode=None):
+            del left, right, pair_id, pair_ids, missing_entries_mode
+            return SimpleNamespace(config_fingerprint=plan.playlist_plan.config_fingerprint)
+
+    service = object.__new__(FullSyncTaskService)
+    service._catalog = Catalog()
+    service._playlist_service = Playlists()
+    service._playlist_pairs = PlaylistPairsConfig(schema_version=1)
+    service._deletion_policy = DeletionPlaylistsConfig()
+    service._playlist_create_missing = False
+    service._pair_store = None
+    service._settings = FullSyncSettings(
+        scope_policy=ScopePolicy.DEVICE,
+        missing_entries=MissingEntriesMode.OFF,
+        missing_playlists=MissingPlaylistsMode.DELETE,
+        playlists_create_missing=False,
+        deletion_playlists=DeletionPlaylistsPolicy(purge=False, unsupported="block"),
+    )
+    context = FullSyncTaskContext(
+        left_device_id=PC.device_id,
+        right_device_id=PHONE.device_id,
+        plan_id=plan.plan_id,
+        catalog_plan_id=plan.catalog_plan.plan_id,
+        playlist_plan_id=plan.playlist_plan.plan_id,
+        topology=plan.topology.value,
+        scope_policy=plan.scope_policy.value,
+    )
+    with pytest.raises(FullSyncApplyError) as error:
+        await service._validate_live_scope(
+            plan,
+            SimpleNamespace(device_id=PC.device_id, device=PC),
+            SimpleNamespace(device_id=PHONE.device_id, device=PHONE),
+            context,
+        )
+    assert error.value.code == "full_sync_stale_plan"
+
+
 async def test_full_sync_service_completes_the_ledger(database) -> None:
     from types import SimpleNamespace
 

@@ -32,6 +32,7 @@ from syncope.application.playlists.sync.reads import PlaylistSyncReads
 from syncope.application.playlists.sync.writer import ApplyStepOutcome
 from syncope.domain.devices.models import DeviceId, DeviceRoot
 from syncope.domain.sync.models import FileEvidence
+from syncope.infra.fs.backup_export import LocalPlaylistBackupExporter
 
 
 class FakeRepo:
@@ -139,7 +140,12 @@ def test_apply_claims_once_and_persists_backup_and_terminal_state() -> None:
     plan = plan_with_write()
     repo = FakeRepo(plan)
     writer = FakeWriter()
-    executor = PlaylistSyncExecutor(lambda: FakeUoW(repo), cast(PlaylistSyncReads, None), writer)
+    executor = PlaylistSyncExecutor(
+        lambda: FakeUoW(repo),
+        cast(PlaylistSyncReads, None),
+        writer,
+        backup_exporter=LocalPlaylistBackupExporter(),
+    )
     report = asyncio.run(executor.apply(plan.plan_id, TaskId("apply-task"), devices()))
     assert report.complete is True
     assert writer.calls == 1
@@ -159,7 +165,12 @@ def test_apply_rejects_backup_budget_before_claim() -> None:
     write = make_write(pair_id="pair-1", target=big, output="#EXTM3U\n")
     plan = make_plan(pairs=(make_pair(mode="master", leader_device_id=DeviceId("pc"), left=big),), writes=(write,))
     repo = FakeRepo(plan)
-    executor = PlaylistSyncExecutor(lambda: FakeUoW(repo), cast(PlaylistSyncReads, None), FakeWriter())
+    executor = PlaylistSyncExecutor(
+        lambda: FakeUoW(repo),
+        cast(PlaylistSyncReads, None),
+        FakeWriter(),
+        backup_exporter=LocalPlaylistBackupExporter(),
+    )
     with pytest.raises(PlaylistPlanLimitError):
         asyncio.run(executor.apply(plan.plan_id, TaskId("apply-task"), devices()))
     assert repo.claimed == 0
@@ -171,7 +182,12 @@ def test_inspect_observes_without_publishing_and_exports_exclusive_backup(
     plan = plan_with_write()
     repo = FakeRepo(plan)
     repo.backups[0] = b"audio"
-    executor = PlaylistSyncExecutor(lambda: FakeUoW(repo), cast(PlaylistSyncReads, FakeReads()), FakeWriter())
+    executor = PlaylistSyncExecutor(
+        lambda: FakeUoW(repo),
+        cast(PlaylistSyncReads, FakeReads()),
+        FakeWriter(),
+        backup_exporter=LocalPlaylistBackupExporter(),
+    )
 
     async def fake_hash(transport, device, location, *, size, modified_at, budget):
         return plan.writes[0].output_sha256
@@ -192,7 +208,12 @@ def test_inspect_observes_without_publishing_and_exports_exclusive_backup(
 def test_apply_create_starts_without_backup() -> None:
     plan = create_plan()
     repo = FakeRepo(plan)
-    executor = PlaylistSyncExecutor(lambda: FakeUoW(repo), cast(PlaylistSyncReads, FakeReads()), FakeWriter())
+    executor = PlaylistSyncExecutor(
+        lambda: FakeUoW(repo),
+        cast(PlaylistSyncReads, FakeReads()),
+        FakeWriter(),
+        backup_exporter=LocalPlaylistBackupExporter(),
+    )
 
     report = asyncio.run(executor.apply(plan.plan_id, TaskId("apply-task"), devices()))
 
@@ -205,7 +226,12 @@ def test_apply_create_starts_without_backup() -> None:
 def test_inspect_create_reports_link_not_required_and_no_backup() -> None:
     plan = create_plan()
     repo = FakeRepo(plan)
-    executor = PlaylistSyncExecutor(lambda: FakeUoW(repo), cast(PlaylistSyncReads, FakeReads()), FakeWriter())
+    executor = PlaylistSyncExecutor(
+        lambda: FakeUoW(repo),
+        cast(PlaylistSyncReads, FakeReads()),
+        FakeWriter(),
+        backup_exporter=LocalPlaylistBackupExporter(),
+    )
 
     report = asyncio.run(executor.inspect(plan.plan_id, devices()))
 
@@ -216,7 +242,12 @@ def test_inspect_create_reports_link_not_required_and_no_backup() -> None:
 def test_apply_rejects_schema_v1_plan() -> None:
     plan = replace(plan_with_write(), schema_version=1, algorithm_version=1)
     repo = FakeRepo(plan)
-    executor = PlaylistSyncExecutor(lambda: FakeUoW(repo), cast(PlaylistSyncReads, FakeReads()), FakeWriter())
+    executor = PlaylistSyncExecutor(
+        lambda: FakeUoW(repo),
+        cast(PlaylistSyncReads, FakeReads()),
+        FakeWriter(),
+        backup_exporter=LocalPlaylistBackupExporter(),
+    )
 
     with pytest.raises(PlaylistPlanStaleError):
         asyncio.run(executor.apply(plan.plan_id, TaskId("apply-task"), devices()))

@@ -30,8 +30,10 @@ from syncope.application.playlists.sync.models import (
     PlaylistWrite,
     PlaylistWriteKind,
 )
+from syncope.application.playlists.sync.ports import PlaylistBackupExportProtocol
 from syncope.application.playlists.sync.reads import PlaylistSyncReads
 from syncope.application.playlists.sync.writer import ApplyStepOutcome, PlaylistSyncWriter
+from syncope.application.settings.pairs import PlaylistPairs
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.sync.models import FileEvidence
@@ -67,7 +69,7 @@ class InspectObservation:
 
 
 class PlaylistPairReaderProtocol(Protocol):
-    async def load_or_empty(self) -> object: ...
+    async def load_or_empty(self) -> PlaylistPairs: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,11 +99,13 @@ class PlaylistSyncExecutor:
         reads: PlaylistSyncReads,
         writer: PlaylistSyncWriter,
         *,
+        backup_exporter: PlaylistBackupExportProtocol,
         pairs_store: PlaylistPairReaderProtocol | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._reads = reads
         self._writer = writer
+        self._backup_exporter = backup_exporter
         self._pairs_store = pairs_store
 
     async def apply(
@@ -186,8 +190,9 @@ class PlaylistSyncExecutor:
         hashing: HashingBudget | None = None,
     ) -> InspectReport:
         """Compare current targets with original/published digests; no writes to devices."""
+        managed_roots = self._managed_windows_roots(devices)
         if backup_dir is not None:
-            self._validate_backup_dir(backup_dir, devices)
+            self._backup_exporter.validate(backup_dir, managed_roots)
         budget = hashing if hashing is not None else HashingBudget()
         async with self._uow_factory() as uow:
             repository = uow.playlist_sync
@@ -210,7 +215,7 @@ class PlaylistSyncExecutor:
                 await repository.record_observation(plan_id, index, observation)
                 backup = await repository.get_backup(plan_id, index)
                 if backup_dir is not None and backup is not None:
-                    exported.append(self._export_backup(backup_dir, plan_id, index, backup))
+                    exported.append(self._backup_exporter.export(backup_dir, managed_roots, plan_id, index, backup))
                 link_state: str | None = None
                 if write.kind is PlaylistWriteKind.CREATE:
                     if write.link is None:
@@ -218,9 +223,11 @@ class PlaylistSyncExecutor:
                     elif pair_snapshot is None:
                         link_state = "unknown"
                     else:
-                        refs = getattr(pair_snapshot, "pairs", ())
-                        found = next((pair for pair in refs if pair.id == write.link.desired.id), None)
-                        link_state = "saved" if found == write.link.desired else "missing"
+                        saved_pair = next(
+                            (pair for pair in pair_snapshot.pairs if pair.id == write.link.desired.id),
+                            None,
+                        )
+                        link_state = "saved" if saved_pair == write.link.desired else "missing"
                 observations.append(
                     InspectObservation(
                         action_index=index,
@@ -262,34 +269,16 @@ class PlaylistSyncExecutor:
         return PlaylistSyncObservation.DIVERGENT
 
     @staticmethod
-    def _validate_backup_dir(backup_dir: Path, devices: Mapping[DeviceId, tuple[DeviceEntry, BaseDevice]]) -> None:
-        if not backup_dir.is_absolute() or not backup_dir.is_dir() or backup_dir.is_symlink():
-            raise PlaylistPlanInvalidError("backup directory must be an existing absolute directory")
-        resolved = backup_dir.resolve()
+    def _managed_windows_roots(
+        devices: Mapping[DeviceId, tuple[DeviceEntry, BaseDevice]],
+    ) -> tuple[Path, ...]:
+        roots: list[Path] = []
         for entry, _transport in devices.values():
             device = entry.device
             if device is None or device.kind is not DeviceKind.WINDOWS:
                 continue
-            for root in device.roots:
-                try:
-                    root_path = Path(root.raw).resolve()
-                except OSError:
-                    continue
-                if resolved == root_path or root_path in resolved.parents:
-                    raise PlaylistPlanInvalidError("backup directory must be outside every managed Windows root")
-
-    @staticmethod
-    def _export_backup(backup_dir: Path, plan_id: str, index: int, backup: bytes) -> str:
-        target = backup_dir / f"{plan_id}-{index}.m3u8"
-        try:
-            with target.open("xb") as stream:
-                stream.write(backup)
-                stream.flush()
-        except FileExistsError as exc:
-            raise PlaylistPlanInvalidError(f"backup export already exists: {target.name}") from exc
-        except OSError as exc:
-            raise PlaylistPlanInvalidError(f"backup export failed: {exc}") from exc
-        return str(target)
+            roots.extend(Path(root.raw) for root in device.roots)
+        return tuple(roots)
 
 
 __all__ = [

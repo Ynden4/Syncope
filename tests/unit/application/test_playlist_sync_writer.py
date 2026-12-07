@@ -29,6 +29,7 @@ from syncope.application.playlists.sync.models import (
 )
 from syncope.application.playlists.sync.reads import PlaylistSyncReads, PlaylistTargetProbe, PlaylistTargetState
 from syncope.application.playlists.sync.writer import PlaylistSyncWriter
+from syncope.config.converters import to_playlist_pairs
 from syncope.config.pairs import PlaylistPairsConfig
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.devices.scan import FilePrecondition
@@ -370,25 +371,27 @@ def test_writer_persists_created_link_after_verified_publication() -> None:
     target = make_location("phone", "/storage/emulated/0/Music/Lists/Mix.m3u8")
     root = make_root("/storage/emulated/0/Music")
     output = "#EXTM3U\n/storage/emulated/0/Music/A.flac\n"
-    desired = PlaylistPairsConfig.model_validate(
-        {
-            "schema_version": 1,
-            "pairs": [
-                {
-                    "id": "pair-1",
-                    "name": "Mix",
-                    "source": "auto",
-                    "confidence": None,
-                    "matched_by": "created",
-                    "master": None,
-                    "enabled": True,
-                    "refs": {
-                        "pc": {"path": source.location.raw_path, "name": "Mix"},
-                        "phone": {"path": target.raw_path, "name": "Mix"},
-                    },
-                }
-            ],
-        }
+    desired = to_playlist_pairs(
+        PlaylistPairsConfig.model_validate(
+            {
+                "schema_version": 1,
+                "pairs": [
+                    {
+                        "id": "pair-1",
+                        "name": "Mix",
+                        "source": "auto",
+                        "confidence": None,
+                        "matched_by": "created",
+                        "master": None,
+                        "enabled": True,
+                        "refs": {
+                            "pc": {"path": source.location.raw_path, "name": "Mix"},
+                            "phone": {"path": target.raw_path, "name": "Mix"},
+                        },
+                    }
+                ],
+            }
+        )
     ).pairs[0]
     pair = FrozenPairPlan(
         pair_id="pair-1",

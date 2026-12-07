@@ -15,7 +15,7 @@ from syncope.domain.playlists.errors import (
     PlaylistPublishRejected,
     PlaylistPublishUncertain,
 )
-from syncope.domain.playlists.publish import PlaylistReplaceRequest
+from syncope.domain.playlists.publish import PlaylistReplaceRequest, claim_bytes, parse_claim
 from syncope.exceptions import DomainError
 
 
@@ -46,3 +46,30 @@ def test_rejects_empty_output() -> None:
 def test_publish_errors_are_domain_errors() -> None:
     assert issubclass(PlaylistPublishRejected, DomainError)
     assert issubclass(PlaylistPublishUncertain, DomainError)
+
+
+def test_claim_marker_roundtrips_its_exact_token() -> None:
+    token = "0123456789abcdef0123456789abcdef"
+    marker = claim_bytes(token)
+    assert marker == b"#SYNCOPE-CLAIM " + token.encode("ascii") + b"\n"
+    assert parse_claim(marker) == token
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"",
+        b"#SYNCOPE-CLAIM 0123456789abcdef0123456789abcdef",
+        b"#SYNCOPE-CLAIM 0123456789abcdef0123456789abcdef\r\n",
+        b"#SYNCOPE-CLAIM 0123456789abcdef0123456789abcdeF\n",
+        b"#SYNCOPE-CLAIM 0123456789abcdef0123456789abcdef\nextra\n",
+        b"#EXTM3U\n#SYNCOPE-CLAIM 0123456789abcdef0123456789abcdef\n",
+    ],
+)
+def test_claim_parser_rejects_partial_or_foreign_markers(data: bytes) -> None:
+    assert parse_claim(data) is None
+
+
+def test_claim_bytes_requires_a_hex_token() -> None:
+    with pytest.raises(InvalidPlaylistPublishRequestError):
+        claim_bytes("not-a-token")

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, cast
 
-from sqlalchemy import Table, bindparam, delete, insert, select, tuple_, update
+from sqlalchemy import Table, and_, bindparam, delete, insert, or_, select, tuple_, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,7 +43,7 @@ from syncope.db.repositories._playlist_query import (
 )
 from syncope.db.repositories._regex import REGEX_IDS_TABLE, SubprocessRegexExecutor, replace_regex_ids
 from syncope.db.repositories.protocols import RegexExecutorProtocol
-from syncope.domain.devices.models import DeviceId
+from syncope.domain.devices.models import DeviceId, android_path_forms
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.playlists.filters import PlaylistQuery, RegexPlaylistFilter
 from syncope.domain.playlists.models import Playlist, PlaylistFormat, PlaylistId
@@ -350,6 +350,33 @@ class SqlPlaylistRepository:
             await self._session.flush()
         except SQLAlchemyError as exc:
             raise_mapped(exc, operation="remove playlists")
+
+    async def remove_playlist_locations(self, locations: Sequence[DeviceLocation]) -> int:
+        """Delete catalog playlists whose copy occupied any sealed location.
+
+        Android primary-storage aliases are matched as one physical identity.
+        """
+        if not locations:
+            return 0
+        predicates = []
+        for location in locations:
+            keys = {
+                location_keys(DeviceLocation(location.device_id, form)).path_key
+                for form in android_path_forms(location.raw_path)
+            }
+            predicates.append(
+                and_(
+                    PlaylistRow.device_id == location.device_id.value,
+                    PlaylistRow.location_key.in_(list(keys)),
+                )
+            )
+        try:
+            await self._session.flush()
+            result = cast(CursorResult[Any], await self._session.execute(delete(_PLAYLISTS).where(or_(*predicates))))
+            await self._session.flush()
+        except SQLAlchemyError as exc:
+            raise_mapped(exc, operation="remove playlist locations")
+        return max(int(result.rowcount or 0), 0)
 
     async def _apply_regex_filters(
         self,

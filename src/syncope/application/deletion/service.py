@@ -12,7 +12,7 @@ import contextlib
 import hashlib
 import logging
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import TYPE_CHECKING
 
 from syncope.application.deletion.errors import (
     DeletionConfirmationRequiredError,
@@ -34,21 +34,28 @@ from syncope.application.deletion.models import (
     DeletionStepState,
     DeletionStepView,
 )
-from syncope.application.deletion.planner import DeletionPlanner
+from syncope.application.deletion.ports import (
+    DeletionPlannerProtocol,
+    DeletionUnitOfWorkFactory,
+    DeletionUnitOfWorkProtocol,
+)
 from syncope.application.devices.ports import (
     DeviceRegistryProtocol,
     DeviceTransportProviderProtocol,
+    TransportLeaseProtocol,
 )
 from syncope.application.dto.devices import DeviceEntry
 from syncope.application.playlists.ports import PlaylistReaderFactory
 from syncope.application.playlists.sync.writer import PublisherFactory
-from syncope.db.unit_of_work import SqlUnitOfWork
 from syncope.domain.devices.models import DeviceId
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.playlists.models import PlaylistId
 from syncope.domain.tracks.filters import TrackIdFilter, TrackQuery
 from syncope.domain.tracks.models import Track, TrackId
+
+if TYPE_CHECKING:
+    from syncope.application.evidence import HashingBudget
 
 _BLOCKING_WARNINGS = frozenset({"playlist_scope_incomplete", "unsupported_lines_preserved"})
 
@@ -67,14 +74,14 @@ class DeletionService:
 
     def __init__(
         self,
-        uow_factory: Any,
-        planner: DeletionPlanner,
+        uow_factory: DeletionUnitOfWorkFactory,
+        planner: DeletionPlannerProtocol,
         registry: DeviceRegistryProtocol,
         transports: DeviceTransportProviderProtocol,
         reader_factory: PlaylistReaderFactory | None,
         publisher_factory: PublisherFactory | None,
         *,
-        hashing: Any = None,
+        hashing: HashingBudget | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._planner = planner
@@ -95,15 +102,12 @@ class DeletionService:
         playlist_unsupported: str | None = None,
         allow_offline_playlists: bool = False,
     ) -> DeletionArtifact:
-        artifact = cast(
-            DeletionArtifact,
-            await self._planner.plan_omni_track(
-                track_id,
-                matched_copies=matched_copies,
-                matching_min_score=matching_min_score,
-                playlist_unsupported=playlist_unsupported,
-                allow_offline_playlists=allow_offline_playlists,
-            ),
+        artifact = await self._planner.plan_omni_track(
+            track_id,
+            matched_copies=matched_copies,
+            matching_min_score=matching_min_score,
+            playlist_unsupported=playlist_unsupported,
+            allow_offline_playlists=allow_offline_playlists,
         )
         await self._save(artifact)
         return artifact
@@ -114,12 +118,12 @@ class DeletionService:
         device_id: DeviceId,
         raw_path: str | None = None,
     ) -> DeletionArtifact:
-        artifact = cast(DeletionArtifact, await self._planner.plan_track_device(track_id, device_id, raw_path))
+        artifact = await self._planner.plan_track_device(track_id, device_id, raw_path)
         await self._save(artifact)
         return artifact
 
     async def plan_playlist_device(self, playlist_id: PlaylistId) -> DeletionArtifact:
-        artifact = cast(DeletionArtifact, await self._planner.plan_playlist_device(playlist_id))
+        artifact = await self._planner.plan_playlist_device(playlist_id)
         await self._save(artifact)
         return artifact
 
@@ -203,18 +207,18 @@ class DeletionService:
 
     async def _load(self, plan_id: str) -> DeletionArtifact:
         async with self._uow_factory() as uow:
-            artifact = cast(DeletionArtifact | None, await uow.deletion.load(plan_id))
+            artifact = await uow.deletion.load(plan_id)
         if artifact is None:
             raise DeletionPlanNotFoundError(f"unknown deletion plan: {plan_id}")
         return artifact
 
     async def _is_started(self, plan_id: str) -> bool:
         async with self._uow_factory() as uow:
-            return cast(bool, await uow.deletion.is_started(plan_id))
+            return await uow.deletion.is_started(plan_id)
 
     async def _start(self, plan_id: str) -> bool:
         async with self._uow_factory() as uow:
-            started = cast(bool, await uow.deletion.start(plan_id))
+            started = await uow.deletion.start(plan_id)
             await uow.commit()
             return started
 
@@ -225,7 +229,7 @@ class DeletionService:
 
     async def _records(self, plan_id: str) -> tuple[DeletionStepRecord, ...]:
         async with self._uow_factory() as uow:
-            return cast(tuple[DeletionStepRecord, ...], await uow.deletion.list_steps(plan_id))
+            return await uow.deletion.list_steps(plan_id)
 
     async def _transition(
         self,
@@ -270,7 +274,7 @@ class DeletionService:
         else:
             copy_candidates = ("off", "accepted", "sha256")
         offline_candidates = (True,) if "playlist_scope_incomplete" in warnings else (False, True)
-        base_minimum = getattr(getattr(self._planner, "_policy", None), "matching_min_score", None)
+        base_minimum = self._planner.policy_matching_min_score
         if base_minimum is None:
             minimum_candidates: tuple[float | None, ...] = (
                 None,
@@ -606,7 +610,7 @@ class DeletionService:
         }
 
     @staticmethod
-    async def _find_track(uow: SqlUnitOfWork, track_id: TrackId) -> Track | None:
+    async def _find_track(uow: DeletionUnitOfWorkProtocol, track_id: TrackId) -> Track | None:
         tracks = await uow.tracks.find(TrackQuery(filters=(TrackIdFilter(track_id),)))
         return next((track for track in tracks.tracks if track.track_id == track_id), None)
 
@@ -631,7 +635,7 @@ class _GuardScope:
         transports: DeviceTransportProviderProtocol,
         reader_factory: PlaylistReaderFactory | None,
         publisher_factory: PublisherFactory | None,
-        hashing: Any,
+        hashing: HashingBudget | None,
     ) -> None:
         self._device_ids = device_ids
         self._registry = registry
@@ -639,7 +643,7 @@ class _GuardScope:
         self._reader_factory = reader_factory
         self._publisher_factory = publisher_factory
         self._hashing = hashing
-        self._leases: list[Any] = []
+        self._leases: list[TransportLeaseProtocol] = []
         self.guards: DeletionGuards | None = None
 
     async def __aenter__(self) -> DeletionGuards:

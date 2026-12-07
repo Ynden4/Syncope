@@ -10,7 +10,7 @@ the slot has no target and a copy that needs it is refused with a typed reason.
 from __future__ import annotations
 
 from syncope.application.errors import InvalidRequestError
-from syncope.config.pairs import DirectoryPairsConfig
+from syncope.application.settings.pairs import DirectoryPairs
 from syncope.domain.devices.models import Device, DeviceRoot, RootRole, path_key, track_roots
 from syncope.domain.sync.models import ResolvedSyncScope, SyncSlotScope
 
@@ -55,7 +55,7 @@ def _configured_root(device: Device, slot: str, raw: str) -> DeviceRoot:
 def resolve_sync_scope(
     left: Device,
     right: Device,
-    pairs: DirectoryPairsConfig,
+    pairs: DirectoryPairs,
     *,
     slot: str | None,
     pair_id: str | None,

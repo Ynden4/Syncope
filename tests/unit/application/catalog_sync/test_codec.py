@@ -85,6 +85,24 @@ def test_round_trip_is_canonical_and_preserves_unicode() -> None:
     assert json.loads(encoded)["actions"][0]["path"]["relative_path"] == "Artist/unicode song.mp3"
 
 
+def test_ascii_encoding_escapes_non_ascii_payload_bytes() -> None:
+    plan = _plan()
+    action = replace(
+        plan.actions[0],
+        path=make_canonical("music", "Artist/Дорожка.mp3"),
+        source=make_location("pc", r"C:\Music\Artist\Дорожка.mp3"),
+        target=make_location("phone", "/storage/emulated/0/Music/Artist/Дорожка.mp3"),
+    )
+    cyrillic = replace(plan, actions=(action,))
+    cyrillic = replace(cyrillic, plan_fingerprint=compute_plan_fingerprint(cyrillic))
+
+    encoded = encode_plan(cyrillic)
+
+    assert "Дорожка" not in encoded
+    assert "\\u0414\\u043e\\u0440\\u043e\\u0436\\u043a\\u0430" in encoded
+    assert decode_plan(encoded) == cyrillic
+
+
 def test_plan_id_and_creation_time_are_not_part_of_the_digest() -> None:
     plan = _plan()
     changed = replace(plan, plan_id="d" * 32, created_at=datetime(2027, 2, 2, tzinfo=UTC))

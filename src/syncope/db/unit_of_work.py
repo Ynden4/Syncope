@@ -26,6 +26,8 @@ from syncope.domain.tracks.protocols import TrackRepositoryProtocol
 if TYPE_CHECKING:
     from syncope.application.catalog.ports import CatalogRepositoryProtocol
     from syncope.application.catalog_sync.ports import SyncPlanRepositoryProtocol
+    from syncope.application.deletion.ports import DeletionRepositoryProtocol
+    from syncope.application.full_sync.ports import FullSyncRepositoryProtocol
     from syncope.application.matching.ports import MatchingReadRepositoryProtocol
     from syncope.application.playlists.ports import PlaylistReadRepositoryProtocol
     from syncope.application.playlists.sync.models import PlaylistSyncRepositoryProtocol
@@ -42,11 +44,11 @@ class SqlUnitOfWork:
     matching_reads: MatchingReadRepositoryProtocol
     tasks: TaskJournalProtocol
     sync: SyncPlanRepositoryProtocol
-    deletion: SqlDeletionRepository
+    deletion: DeletionRepositoryProtocol
     playlist_sync: PlaylistSyncRepositoryProtocol
     playlist_discovery: PlaylistDiscoveryRepositoryProtocol
     catalog: CatalogRepositoryProtocol
-    full_sync: SqlFullSyncRepository
+    full_sync: FullSyncRepositoryProtocol
 
     def __init__(
         self,

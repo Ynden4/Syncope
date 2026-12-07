@@ -6,12 +6,13 @@ manual records, updates auto records and removes stale auto records.
 """
 
 import asyncio
-import re
 from collections.abc import Sequence
 from pathlib import Path
+from typing import cast
 
 from pydantic import ValidationError
 
+from syncope.application.settings.pairs import PlaylistPair, playlist_pair_digest
 from syncope.config import defaults
 from syncope.config.errors import ConfigConflictError, ConfigNotFoundError, ConfigValidationError
 from syncope.config.pairs import (
@@ -22,31 +23,7 @@ from syncope.config.pairs import (
     infer_device_kind,
 )
 from syncope.config.store import YamlConfigStore
-from syncope.domain.devices.models import path_key
-
-_ANDROID_EMULATED = re.compile(r"^/storage/emulated/(\d+)(?=/|$)")
-_ANDROID_PRIMARY_ALIASES = (
-    "/sdcard",
-    "/storage/self/primary",
-    "/mnt/sdcard",
-    "/storage/emulated/legacy",
-)
-
-
-def _android_path_forms(raw: str) -> set[str]:
-    """Equivalent primary-storage spellings for one Android path."""
-    match = _ANDROID_EMULATED.match(raw)
-    if match is not None:
-        user = match.group(1)
-        rest = raw[len(match.group(0)) :]
-        if user != "0":
-            return {f"/storage/emulated/{user}{rest}"}
-        return {f"/storage/emulated/0{rest}", *(f"{alias}{rest}" for alias in _ANDROID_PRIMARY_ALIASES)}
-    for alias in _ANDROID_PRIMARY_ALIASES:
-        if raw == alias or raw.startswith(alias + "/"):
-            rest = raw[len(alias) :]
-            return {f"/storage/emulated/0{rest}", *(f"{item}{rest}" for item in _ANDROID_PRIMARY_ALIASES)}
-    return {raw}
+from syncope.domain.devices.models import android_path_forms, path_key
 
 
 def _side_keys(pair: PlaylistPairConfig) -> set[tuple[str, str]]:
@@ -54,7 +31,7 @@ def _side_keys(pair: PlaylistPairConfig) -> set[tuple[str, str]]:
     for device_id, ref in pair.refs.items():
         kind = infer_device_kind(ref.path)
         if kind.value == "android":
-            keys.update((device_id, path_key(kind, form)) for form in _android_path_forms(ref.path))
+            keys.update((device_id, path_key(kind, form)) for form in android_path_forms(ref.path))
         else:
             keys.add((device_id, path_key(kind, ref.path)))
     return keys
@@ -65,6 +42,18 @@ def _plain_pair(pair: PlaylistPairConfig) -> PlaylistPairConfig:
     payload = pair.model_dump(mode="json", exclude={"refs"})
     payload["refs"] = {device_id: ref.model_dump(mode="json") for device_id, ref in pair.refs.items()}
     return PlaylistPairConfig.model_validate(payload)
+
+
+def _require_only_added_refs(expected: PlaylistPairConfig, desired: PlaylistPairConfig) -> None:
+    """A completed pair may only gain refs; every existing field stays sealed."""
+    stable = ("id", "name", "source", "confidence", "matched_by", "master", "enabled")
+    if any(getattr(expected, field) != getattr(desired, field) for field in stable):
+        raise ConfigValidationError("a completed playlist pair may only add missing refs")
+    if not set(expected.refs) < set(desired.refs):
+        raise ConfigValidationError("a completed playlist pair must add at least one ref")
+    for device_id, ref in expected.refs.items():
+        if desired.refs.get(device_id) != ref:
+            raise ConfigValidationError("a completed playlist pair cannot change an existing ref")
 
 
 class PlaylistPairStore(YamlConfigStore[PlaylistPairsConfig]):
@@ -171,10 +160,11 @@ class PlaylistPairStore(YamlConfigStore[PlaylistPairsConfig]):
         """
         expected = None if expected is None else _plain_pair(expected)
         desired = _plain_pair(desired)
-        if desired.source is not PlaylistPairSource.AUTO:
-            raise ConfigValidationError("created playlist refs must be auto pairs")
-        if expected is None and desired.matched_by is not PlaylistMatchKind.CREATED:
-            raise ConfigValidationError("a new created playlist pair must use matched_by=created")
+        if expected is None:
+            if desired.source is not PlaylistPairSource.AUTO:
+                raise ConfigValidationError("newly created playlist refs must use auto pairs")
+            if desired.matched_by is not PlaylistMatchKind.CREATED:
+                raise ConfigValidationError("a new created playlist pair must use matched_by=created")
         async with self._lock:
             current = await self._load_actual_locked()
             existing = next((pair for pair in current.pairs if pair.id == desired.id), None)
@@ -187,6 +177,7 @@ class PlaylistPairStore(YamlConfigStore[PlaylistPairsConfig]):
             else:
                 if existing != expected:
                     raise ConfigConflictError(f"playlist pair {desired.id!r} no longer matches the expected state")
+                _require_only_added_refs(expected, desired)
                 candidate = tuple(desired if pair.id == expected.id else pair for pair in current.pairs)
             desired_keys = _side_keys(desired)
             for pair in candidate:
@@ -204,6 +195,56 @@ class PlaylistPairStore(YamlConfigStore[PlaylistPairsConfig]):
                     "created playlist pair is invalid",
                     [f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()],
                 ) from exc
+            updated = await self._replace_pairs_locked(updated_config)
+            subscribers = list(self._subscribers)
+        await self._notify(subscribers, updated)
+        return updated
+
+    async def pair_digest(self, pair_id: str) -> str | None:
+        """Current canonical digest of one pair, or `None` when it is absent."""
+        if not isinstance(pair_id, str) or not pair_id.strip():
+            raise ConfigValidationError("a playlist pair digest requires a non-empty id")
+        async with self._lock:
+            current = await self._load_actual_locked()
+        pair = next((item for item in current.pairs if item.id == pair_id), None)
+        return None if pair is None else playlist_pair_digest(cast(PlaylistPair, pair))
+
+    async def cleanup_playlist_pair(
+        self,
+        pair_id: str,
+        expected_pair_digest: str,
+        *,
+        manual: bool,
+    ) -> PlaylistPairsConfig:
+        """Remove an auto pair or disable a manual one after a sealed deletion.
+
+        The current file is re-read under the store lock and compared with the
+        digest sealed at planning. A missing pair is already cleaned; every
+        other mismatch is a conflict and leaves the file untouched.
+        """
+        if not isinstance(pair_id, str) or not pair_id.strip():
+            raise ConfigValidationError("a playlist pair cleanup requires a non-empty id")
+        if not isinstance(expected_pair_digest, str) or len(expected_pair_digest) != 64:
+            raise ConfigValidationError("a playlist pair cleanup requires a sealed digest")
+        if type(manual) is not bool:
+            raise ConfigValidationError("a playlist pair cleanup requires a manual flag")
+        async with self._lock:
+            current = await self._load_actual_locked()
+            pairs = list(current.pairs)
+            index = next((position for position, pair in enumerate(pairs) if pair.id == pair_id), None)
+            if index is None:
+                return current
+            existing = pairs[index]
+            if playlist_pair_digest(cast(PlaylistPair, existing)) != expected_pair_digest:
+                raise ConfigConflictError(f"playlist pair {pair_id!r} changed after planning")
+            if manual:
+                pairs[index] = existing.model_copy(update={"enabled": False})
+            else:
+                del pairs[index]
+            updated_config = PlaylistPairsConfig(
+                schema_version=current.schema_version,
+                pairs=tuple(pairs),
+            )
             updated = await self._replace_pairs_locked(updated_config)
             subscribers = list(self._subscribers)
         await self._notify(subscribers, updated)
@@ -250,4 +291,4 @@ class PlaylistPairStore(YamlConfigStore[PlaylistPairsConfig]):
         raise ConfigValidationError(f"unknown playlist pair id: {pair_id!r}")
 
 
-__all__ = ["PlaylistPairStore"]
+__all__ = ["PlaylistPairStore", "playlist_pair_digest"]

@@ -63,6 +63,7 @@ class FullSyncTaskProgress:
     catalog_copies_done: int = 0
     playlist_writes_done: int = 0
     purges_done: int = 0
+    playlist_deletes_done: int = 0
     unlinks_done: int = 0
     deleted_tracks: int = 0
 
@@ -75,6 +76,7 @@ class FullSyncTaskProgress:
             self.catalog_copies_done,
             self.playlist_writes_done,
             self.purges_done,
+            self.playlist_deletes_done,
             self.unlinks_done,
             self.deleted_tracks,
         )
@@ -82,7 +84,7 @@ class FullSyncTaskProgress:
             raise InvalidTaskDataError("full-sync progress counters must be non-negative integers")
         if self.completed + self.failed + self.uncertain > self.actions_total:
             raise InvalidTaskDataError("full-sync action counters exceed the total")
-        if self.purges_done + self.unlinks_done > self.completed:
+        if self.purges_done + self.playlist_deletes_done + self.unlinks_done > self.completed:
             raise InvalidTaskDataError("full-sync deletion counters exceed completed actions")
 
     def merged(self, other: FullSyncTaskProgress) -> FullSyncTaskProgress:
@@ -95,6 +97,7 @@ class FullSyncTaskProgress:
             catalog_copies_done=max(self.catalog_copies_done, other.catalog_copies_done),
             playlist_writes_done=max(self.playlist_writes_done, other.playlist_writes_done),
             purges_done=max(self.purges_done, other.purges_done),
+            playlist_deletes_done=max(self.playlist_deletes_done, other.playlist_deletes_done),
             unlinks_done=max(self.unlinks_done, other.unlinks_done),
             deleted_tracks=max(self.deleted_tracks, other.deleted_tracks),
         )
@@ -131,6 +134,7 @@ class FullSyncTaskSummary:
     catalog_copies_done: int = 0
     playlist_writes_done: int = 0
     purges_done: int = 0
+    playlist_deletes_done: int = 0
     unlinks_done: int = 0
     deleted_tracks: int = 0
     merged_tracks: int = 0
@@ -157,6 +161,7 @@ class FullSyncTaskSummary:
             self.catalog_copies_done,
             self.playlist_writes_done,
             self.purges_done,
+            self.playlist_deletes_done,
             self.unlinks_done,
             self.deleted_tracks,
             self.merged_tracks,
@@ -166,6 +171,8 @@ class FullSyncTaskSummary:
             raise InvalidTaskDataError("full-sync summary counters must be non-negative integers")
         if self.completed + self.failed + self.uncertain > self.actions_total:
             raise InvalidTaskDataError("full-sync action counters exceed the total")
+        if self.purges_done + self.playlist_deletes_done + self.unlinks_done > self.completed:
+            raise InvalidTaskDataError("full-sync deletion counters exceed completed actions")
         if not isinstance(self.complete, bool) or not isinstance(self.partial, bool):
             raise InvalidTaskDataError("full-sync summary flags must be booleans")
         if self.partial and self.complete:

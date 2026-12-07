@@ -8,7 +8,7 @@ import pytest
 
 from syncope.config.errors import ConfigConflictError, ConfigValidationError
 from syncope.config.pairs import PlaylistPairConfig, PlaylistPairSource
-from syncope.config.pairs_store import PlaylistPairStore
+from syncope.config.pairs_store import PlaylistPairStore, playlist_pair_digest
 from unit.config.helpers import write_text
 
 
@@ -287,3 +287,135 @@ async def test_detected_manual_pairs_are_rejected(tmp_path: Path) -> None:
     )
     with pytest.raises(ConfigValidationError):
         await store.merge_auto([manual])
+
+
+async def test_cleanup_playlist_pair_removes_auto_rows_with_cas(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+    await store.merge_auto(
+        [detected("auto-1", "C:\\Music\\Playlists\\One.m3u8", "/storage/emulated/0/Music/Playlists/One.m3u8")]
+    )
+    sealed = store.current.pairs[0]
+
+    updated = await store.cleanup_playlist_pair(
+        "auto-1",
+        playlist_pair_digest(sealed),
+        manual=False,
+    )
+    assert updated.pairs == ()
+    assert "pairs: []" in store.path.read_text(encoding="utf-8")
+
+
+async def test_cleanup_playlist_pair_disables_manual_rows(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    write_pairs(
+        store.path,
+        [manual_pair("manual-1", "C:\\Music\\Playlists\\Mix.m3u8", "/storage/emulated/0/Music/Playlists/Mix.m3u8")],
+    )
+    await store.load()
+    sealed = store.current.pairs[0]
+
+    updated = await store.cleanup_playlist_pair(
+        "manual-1",
+        playlist_pair_digest(sealed),
+        manual=True,
+    )
+    assert len(updated.pairs) == 1
+    assert updated.pairs[0].enabled is False
+    assert updated.pairs[0].source is PlaylistPairSource.MANUAL
+
+
+async def test_cleanup_playlist_pair_rejects_a_changed_row(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+    await store.merge_auto(
+        [detected("auto-1", "C:\\Music\\Playlists\\One.m3u8", "/storage/emulated/0/Music/Playlists/One.m3u8")]
+    )
+    before = store.path.read_text(encoding="utf-8")
+
+    with pytest.raises(ConfigConflictError):
+        await store.cleanup_playlist_pair("auto-1", "f" * 64, manual=False)
+    assert store.path.read_text(encoding="utf-8") == before
+
+
+async def test_cleanup_playlist_pair_accepts_an_already_removed_row(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+    updated = await store.cleanup_playlist_pair("missing", "f" * 64, manual=False)
+    assert updated.pairs == ()
+
+
+async def test_pair_digest_reads_the_current_row(tmp_path: Path) -> None:
+    store = make_store(tmp_path)
+    await store.load_or_empty()
+    await store.merge_auto(
+        [detected("auto-1", "C:\\Music\\Playlists\\One.m3u8", "/storage/emulated/0/Music/Playlists/One.m3u8")]
+    )
+    pair = store.current.pairs[0]
+    assert await store.pair_digest("auto-1") == playlist_pair_digest(pair)
+    assert await store.pair_digest("missing") is None
+
+
+async def test_persist_created_ref_completes_an_incomplete_manual_pair(tmp_path: Path) -> None:
+    pc_path = "C:\\Music\\Playlists\\Create.m3u8"
+    phone_path = "/storage/emulated/0/Music/Playlists/Create.m3u8"
+    row = {
+        "id": "manual-1",
+        "name": "Manual",
+        "source": "manual",
+        "confidence": None,
+        "matched_by": "manual",
+        "master": "bidirectional",
+        "enabled": True,
+        "refs": {"phone": {"playlist_id": None, "path": phone_path, "name": "Manual"}},
+    }
+    store = make_store(tmp_path)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    write_pairs(store.path, [row])
+    await store.load()
+    expected = store.current.pairs[0]
+    desired = expected.model_copy(
+        update={
+            "refs": {
+                **expected.refs,
+                "pc": expected.refs["phone"].model_copy(update={"path": pc_path}),
+            }
+        }
+    )
+    updated = await store.persist_created_ref(expected, desired)
+    assert len(updated.pairs) == 1
+    assert set(updated.pairs[0].refs) == {"pc", "phone"}
+    assert updated.pairs[0].source is PlaylistPairSource.MANUAL
+    assert pc_path in store.path.read_text(encoding="utf-8")
+
+
+async def test_persist_created_ref_rejects_changes_beyond_added_refs(tmp_path: Path) -> None:
+    row = {
+        "id": "manual-1",
+        "name": "Manual",
+        "source": "manual",
+        "confidence": None,
+        "matched_by": "manual",
+        "master": "pc",
+        "enabled": True,
+        "refs": {"pc": {"playlist_id": None, "path": "C:\\Music\\Playlists\\Create.m3u8", "name": "Manual"}},
+    }
+    store = make_store(tmp_path)
+    store.path.parent.mkdir(parents=True, exist_ok=True)
+    write_pairs(store.path, [row])
+    await store.load()
+    expected = store.current.pairs[0]
+    desired = expected.model_copy(
+        update={
+            "name": "Renamed",
+            "refs": {
+                **expected.refs,
+                "phone": expected.refs["pc"].model_copy(
+                    update={"path": "/storage/emulated/0/Music/Playlists/Create.m3u8"}
+                ),
+            },
+        }
+    )
+    with pytest.raises(ConfigValidationError):
+        await store.persist_created_ref(expected, desired)

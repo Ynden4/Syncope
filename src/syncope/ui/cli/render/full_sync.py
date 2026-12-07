@@ -13,7 +13,8 @@ def format_full_sync_plan(plan: FullSyncPlan) -> str:
         f"plan={plan.plan_id} topology={plan.topology.value} scope_policy={plan.scope_policy.value} "
         f"left={plan.left_device_id.value} right={plan.right_device_id.value}",
         f"catalog_actions={len(plan.catalog_plan.actions)} playlist_writes={len(plan.playlist_plan.writes)} "
-        f"purges={len(deletion.playlist_purges)} unlinks={len(deletion.unlinks)} "
+        f"purges={len(deletion.playlist_purges)} playlist_deletes={len(deletion.playlist_deletes)} "
+        f"unlinks={len(deletion.unlinks)} "
         f"catalog_deletes={len(deletion.catalog_delete_track_ids)} "
         f"merged_tracks={len(deletion.merged_track_ids)} "
         f"preserved={len(deletion.preserved_tracks)} partial={str(deletion.partial).lower()}",
@@ -25,6 +26,12 @@ def format_full_sync_plan(plan: FullSyncPlan) -> str:
     for guard in deletion.playlist_purges:
         lines.append(
             f"purge {escape_control(guard.original.location.raw_path)} removed_lines={len(guard.removed_lines)}"
+        )
+    for deletion_item in deletion.playlist_deletes:
+        lines.append(
+            f"delete-playlist {escape_control(deletion_item.target.location.raw_path)} "
+            f"pair={escape_control(deletion_item.pair_id)} "
+            f"cleanup_only={str(deletion_item.cleanup_only).lower()}"
         )
     for unlink in deletion.unlinks:
         lines.append(f"unlink {unlink.track_id.value} {escape_control(unlink.target.location.raw_path)}")
@@ -56,7 +63,8 @@ def format_full_sync_result(record: TaskRecord) -> str:
         f"uncertain={summary.uncertain} partial={str(summary.partial).lower()} "
         f"complete={str(summary.complete).lower()} duration={summary.duration_seconds:.3f}s",
         f"catalog_copies={summary.catalog_copies_done} playlist_writes={summary.playlist_writes_done} "
-        f"purges={summary.purges_done} unlinks={summary.unlinks_done} "
+        f"purges={summary.purges_done} playlist_deletes={summary.playlist_deletes_done} "
+        f"unlinks={summary.unlinks_done} "
         f"deleted_tracks={summary.deleted_tracks} merged_tracks={summary.merged_tracks} "
         f"preserved_tracks={summary.preserved_tracks}",
     ]
@@ -82,6 +90,14 @@ def full_sync_plan_json(plan: FullSyncPlan) -> dict[str, object]:
         "catalog_actions": len(plan.catalog_plan.actions),
         "playlist_writes": len(plan.playlist_plan.writes),
         "purges": [guard.original.location.raw_path for guard in deletion.playlist_purges],
+        "playlist_deletes": [
+            {
+                "pair_id": deletion_item.pair_id,
+                "path": deletion_item.target.location.raw_path,
+                "cleanup_only": deletion_item.cleanup_only,
+            }
+            for deletion_item in deletion.playlist_deletes
+        ],
         "unlinks": [
             {"track_id": unlink.track_id.value, "path": unlink.target.location.raw_path} for unlink in deletion.unlinks
         ],

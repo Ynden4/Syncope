@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from syncope.application.dto.devices import DeviceEntry
@@ -176,6 +177,32 @@ class SyncPlanRepositoryProtocol(Protocol):
         ...
 
 
+class SyncWorkspaceProtocol(Protocol):
+    """Staging workspace lifecycle and quota owned outside application code."""
+
+    @property
+    def max_cache_bytes(self) -> int: ...
+
+    async def start(self) -> None: ...
+
+    def new_staging_path(self, raw_path: str) -> Path: ...
+
+    async def reserve(self, size: int) -> None: ...
+
+    async def release(self, size: int) -> None: ...
+
+    def discard(self, path: Path) -> None: ...
+
+    async def close(self) -> None: ...
+
+    async def cleanup_orphan_runs(self) -> int: ...
+
+    def ensure_outside_roots(self, managed_roots: tuple[Path, ...]) -> None: ...
+
+
+type SyncWorkspaceFactory = Callable[[], SyncWorkspaceProtocol]
+
+
 class SyncTaskExecutorProtocol(Protocol):
     """Typed boundary between the task manager and the sync executor.
 
@@ -238,4 +265,6 @@ __all__ = [
     "SyncPlanRepositoryProtocol",
     "SyncPlannerProtocol",
     "SyncSnapshotProviderProtocol",
+    "SyncWorkspaceFactory",
+    "SyncWorkspaceProtocol",
 ]

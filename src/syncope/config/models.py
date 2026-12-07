@@ -20,6 +20,7 @@ from pydantic import (
 )
 from sqlalchemy.engine import make_url
 
+from syncope.application.settings.enums import MissingEntriesMode, MissingPlaylistsMode, ScopePolicy
 from syncope.config import defaults
 from syncope.domain.catalog.models import AndroidMetadataMode, TagMode
 from syncope.domain.playlists.models import PlaylistFormat
@@ -398,6 +399,7 @@ class PlaylistsConfig(ConfigModel):
     auto_purge_on_delete: StrictBool = True
     duplicates: PlaylistDuplicateMode = "off"
     create_missing: StrictBool = False
+    missing_entries: MissingEntriesMode = MissingEntriesMode.OFF
 
 
 class DeletionOmniConfig(ConfigModel):
@@ -421,17 +423,12 @@ class DeletionConfig(ConfigModel):
     playlists: DeletionPlaylistsConfig = Field(default_factory=DeletionPlaylistsConfig)
 
 
-class ScopePolicy(StrEnum):
-    """Reach of a full-sync deletion decision across known catalog locations."""
-
-    DEVICE = "device"
-    CATALOG_SCOPE = "catalog_scope"
-
-
 class FullSyncConfig(ConfigModel):
     """Optional full-sync policy; the default keeps deletions pair-scoped."""
 
     scope_policy: ScopePolicy = ScopePolicy.DEVICE
+    missing_entries: MissingEntriesMode = MissingEntriesMode.OFF
+    missing_playlists: MissingPlaylistsMode = MissingPlaylistsMode.KEEP
 
 
 class AppConfig(ConfigModel):
@@ -493,6 +490,8 @@ __all__ = [
     "MatchRuleBase",
     "MatchRuleConfig",
     "MatchingConfig",
+    "MissingEntriesMode",
+    "MissingPlaylistsMode",
     "PathsConfig",
     "PlaylistsConfig",
     "SchemaVersion",

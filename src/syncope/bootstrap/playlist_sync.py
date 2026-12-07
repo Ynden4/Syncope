@@ -20,15 +20,18 @@ from syncope.application.playlists.sync.planner import PlaylistSyncPlanner
 from syncope.application.playlists.sync.reads import PlaylistSyncReads, PlaylistSyncUnitOfWorkFactory
 from syncope.application.playlists.sync.service import PlaylistSyncService
 from syncope.application.playlists.sync.writer import (
+    LinkPersister,
     PlaylistReplacePublisherProtocol,
     PlaylistSyncWriter,
     PublisherFactory,
 )
-from syncope.config.models import AppConfig
-from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig
+from syncope.application.settings.pairs import DirectoryPairs, PlaylistPairs
+from syncope.application.settings.policies import PlaylistSyncSettings
+from syncope.config.pair_adapters import ConfigPlaylistPairStore
 from syncope.config.pairs_store import PlaylistPairStore
 from syncope.domain.devices.models import Device, DeviceKind
 from syncope.domain.devices.ports import BaseDevice
+from syncope.infra.fs.backup_export import LocalPlaylistBackupExporter
 
 
 def publisher_factory(device: Device, transport: BaseDevice) -> PlaylistReplacePublisherProtocol:
@@ -51,8 +54,10 @@ class PlaylistSyncStack:
     service: PlaylistSyncService
     planner: PlaylistSyncPlanner
     reads: PlaylistSyncReads
-    pairs: PlaylistPairsConfig
+    pairs: PlaylistPairs
     publisher_factory: PublisherFactory
+    pair_store: ConfigPlaylistPairStore
+    link_persister: LinkPersister
 
 
 async def build_playlist_sync_stack(
@@ -63,33 +68,34 @@ async def build_playlist_sync_stack(
     playlist_reader_factory: PlaylistReaderFactory,
     playlist_policy: PlaylistScanPolicy,
     pair_store: PlaylistPairStore,
-    config: AppConfig,
+    settings: PlaylistSyncSettings,
     matching: MatchingService,
-    directory_pairs: DirectoryPairsConfig,
+    directory_pairs: DirectoryPairs,
     playlist_publisher_factory: PublisherFactory | None = None,
 ) -> PlaylistSyncStack:
     """Assemble reads, discovery, planning, execution and the application facade."""
-    pair_config = await pair_store.load_or_empty()
+    adapter = ConfigPlaylistPairStore(pair_store)
+    pair_config = await adapter.load_or_empty()
     sync_reads = PlaylistSyncReads(
         uow_factory,
         playlist_reader_factory,
         max_file_bytes=playlist_policy.max_file_bytes,
         max_entries=playlist_policy.max_entries,
     )
-    discovery = PlaylistPairDiscovery(sync_reads, registry, provider, pair_store)
+    discovery = PlaylistPairDiscovery(sync_reads, registry, provider, adapter)
     planner = PlaylistSyncPlanner(
         sync_reads,
         registry,
         provider,
-        config,
+        settings,
         pair_config,
         directory_pairs=directory_pairs,
-        pairs_store=pair_store,
+        pairs_store=adapter,
         matching=matching,
     )
 
     async def persist_link(link: CreatedPairLink) -> None:
-        await pair_store.persist_created_ref(link.expected, link.desired)
+        await adapter.persist_created_ref(link.expected, link.desired)
 
     selected_publisher_factory = (
         playlist_publisher_factory if playlist_publisher_factory is not None else publisher_factory
@@ -103,7 +109,8 @@ async def build_playlist_sync_stack(
         cast(Any, uow_factory),
         sync_reads,
         writer,
-        pairs_store=pair_store,
+        backup_exporter=LocalPlaylistBackupExporter(),
+        pairs_store=adapter,
     )
     return PlaylistSyncStack(
         service=PlaylistSyncService(discovery, planner, executor, provider),
@@ -111,6 +118,8 @@ async def build_playlist_sync_stack(
         reads=sync_reads,
         pairs=pair_config,
         publisher_factory=selected_publisher_factory,
+        pair_store=adapter,
+        link_persister=persist_link,
     )
 
 
@@ -122,9 +131,9 @@ async def build_playlist_sync_service(
     playlist_reader_factory: PlaylistReaderFactory,
     playlist_policy: PlaylistScanPolicy,
     pair_store: PlaylistPairStore,
-    config: AppConfig,
+    settings: PlaylistSyncSettings,
     matching: MatchingService,
-    directory_pairs: DirectoryPairsConfig,
+    directory_pairs: DirectoryPairs,
     playlist_publisher_factory: PublisherFactory | None = None,
 ) -> PlaylistSyncService:
     stack = await build_playlist_sync_stack(
@@ -134,7 +143,7 @@ async def build_playlist_sync_service(
         playlist_reader_factory=playlist_reader_factory,
         playlist_policy=playlist_policy,
         pair_store=pair_store,
-        config=config,
+        settings=settings,
         matching=matching,
         directory_pairs=directory_pairs,
         playlist_publisher_factory=playlist_publisher_factory,

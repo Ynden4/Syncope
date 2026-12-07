@@ -108,3 +108,33 @@ def _precondition_value(size: int, modified_at: datetime):
     from syncope.domain.devices.scan import FilePrecondition
 
     return FilePrecondition(size=size, modified_at=modified_at)
+
+
+def test_create_missing_playlist_or_reports_unavailable(tmp_path: Path) -> None:
+    adapter = make_adapter()
+    root = os.environ["SYNCOPE_ANDROID_ROOT"].rstrip("/")
+    token = uuid.uuid4().hex
+    remote_dir = f"{root}/.syncope-create-{token}"
+    remote_playlist = f"{remote_dir}/New.m3u8"
+    location = DeviceLocation(DeviceId("hardware"), remote_playlist)
+    content = b"#EXTM3U\nA.flac\n"
+
+    async def scenario() -> None:
+        publisher = adapter.playlist_publisher()
+        try:
+            await adapter._gateway.shell(f"mkdir -p {quote(remote_dir)} 2>/dev/null")
+            supported = await publisher.supports_create(location)
+            if supported:
+                await publisher.create(location, content)
+                published = await adapter.read_slice(location, 0, len(content))
+                assert published == content
+            else:
+                with pytest.raises(PlaylistPublishRejected):
+                    await publisher.create(location, content)
+                assert await adapter._gateway.stat(remote_playlist) is None
+        finally:
+            await adapter._gateway.shell(f"rm -f {quote(remote_playlist)} 2>/dev/null")
+            await adapter._gateway.shell(f"rmdir {quote(remote_dir)} 2>/dev/null")
+            await adapter.close()
+
+    asyncio.run(scenario())

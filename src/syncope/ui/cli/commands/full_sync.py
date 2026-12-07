@@ -9,7 +9,7 @@ from syncope.application.dto.devices import DeviceEntry
 from syncope.application.dto.tasks import FullSyncTaskSummary, TaskState
 from syncope.application.errors import InvalidRequestError
 from syncope.application.full_sync.models import FullSyncPlan
-from syncope.config.models import ScopePolicy
+from syncope.application.settings.enums import ScopePolicy
 from syncope.domain.devices.models import DeviceId
 from syncope.ui.cli import render
 from syncope.ui.cli.commands.common import open_runtime
@@ -17,7 +17,9 @@ from syncope.ui.cli.commands.common import open_runtime
 
 def _has_deletion_targets(plan: FullSyncPlan) -> bool:
     deletion = plan.deletion_plan
-    return bool(deletion.unlinks or deletion.catalog_delete_track_ids or deletion.playlist_purges)
+    return bool(
+        deletion.unlinks or deletion.catalog_delete_track_ids or deletion.playlist_purges or deletion.playlist_deletes
+    )
 
 
 def _full_sync_exit_code(record: object) -> int:

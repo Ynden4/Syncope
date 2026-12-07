@@ -65,6 +65,23 @@ def path_key(kind: DeviceKind, raw: str) -> str:
     return str(path).lower() if kind is DeviceKind.WINDOWS else str(path)
 
 
+def android_path_forms(raw: str) -> frozenset[str]:
+    """Equivalent primary-storage spellings of one Android path."""
+    match = _ANDROID_EMULATED.match(raw)
+    if match is not None:
+        prefix = match.group(0)
+        user = prefix.rsplit("/", 1)[-1]
+        rest = raw[len(prefix) :]
+        if user != "0":
+            return frozenset({f"/storage/emulated/{user}{rest}"})
+        return frozenset({f"/storage/emulated/0{rest}", *(f"{alias}{rest}" for alias in _ANDROID_STORAGE_ALIASES)})
+    for alias in _ANDROID_STORAGE_ALIASES:
+        if raw == alias or raw.startswith(alias + "/"):
+            rest = raw[len(alias) :]
+            return frozenset({f"/storage/emulated/0{rest}", *(f"{item}{rest}" for item in _ANDROID_STORAGE_ALIASES)})
+    return frozenset({raw})
+
+
 @dataclass(frozen=True, slots=True)
 class DeviceId:
     """Stable identifier of a device within the system."""

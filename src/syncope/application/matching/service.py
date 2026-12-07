@@ -16,9 +16,6 @@ from syncope.application.matching.fingerprint import policy_fingerprint, scope_f
 from syncope.application.matching.paths import scope_path_key
 from syncope.application.matching.ports import (
     DEFAULT_MATCHING_LIMITS,
-    FastHashRuleSpec,
-    FilenameRuleSpec,
-    FullHashRuleSpec,
     MatchingLimits,
     MatchingOutcome,
     MatchingPolicy,
@@ -29,17 +26,9 @@ from syncope.application.matching.ports import (
     MatchingUnitOfWorkFactory,
     MatchSide,
     ScoredCandidate,
-    TagsRuleSpec,
 )
-from syncope.config.converters import effective_matching_rules
-from syncope.config.models import (
-    FastHashRuleConfig,
-    FilenameRuleConfig,
-    FullHashRuleConfig,
-    MatchingConfig,
-    TagsRuleConfig,
-)
-from syncope.config.pairs import DirectoryPairConfig, DirectoryPairsConfig
+from syncope.application.settings.pairs import DirectoryPair, DirectoryPairs
+from syncope.application.settings.policies import MatchingSettings
 from syncope.domain.devices.models import (
     DeviceKind,
     RootRole,
@@ -73,15 +62,20 @@ class MatchingService:
     def __init__(
         self,
         uow_factory: MatchingUnitOfWorkFactory,
-        config: MatchingConfig,
-        pairs: DirectoryPairsConfig | None = None,
+        settings: MatchingSettings,
+        pairs: DirectoryPairs | None = None,
         *,
         limits: MatchingLimits = DEFAULT_MATCHING_LIMITS,
     ) -> None:
         self._uow_factory = uow_factory
-        self._config = config
+        self._settings = settings
         self._pairs = pairs
         self._limits = limits
+
+    @property
+    def policy_fingerprint(self) -> str:
+        """Fingerprint of the current rule policy without a device pair."""
+        return self._build_policy().fingerprint
 
     # ----------------------------------------------------------------- prepare
 
@@ -208,10 +202,10 @@ class MatchingService:
                 denied.append(raw)
         excluded: list[str] = []
         for pair in self._pairs.pairs:
-            excluded.extend(pair.excluded.root.get(entry.device_id.value, ()))
+            excluded.extend(pair.excluded.get(entry.device_id.value, ()))
         return tuple(allowed), tuple(denied), tuple(excluded)
 
-    def _find_pair(self, pair_id: str) -> DirectoryPairConfig:
+    def _find_pair(self, pair_id: str) -> DirectoryPair:
         if self._pairs is None:
             raise InvalidRequestError("directory pairs are unavailable in this runtime")
         pair = next((item for item in self._pairs.pairs if item.id == pair_id), None)
@@ -228,36 +222,13 @@ class MatchingService:
             raise InvalidRequestError("directory pair contains an invalid path scope") from exc
 
     def _build_policy(self) -> MatchingPolicy:
-        specs: list[TagsRuleSpec | FilenameRuleSpec | FastHashRuleSpec | FullHashRuleSpec] = []
-        for rule in effective_matching_rules(self._config):
-            if isinstance(rule, TagsRuleConfig):
-                specs.append(
-                    TagsRuleSpec(
-                        id=rule.id,
-                        priority=rule.priority,
-                        weight=rule.weight,
-                        duration_tolerance_seconds=rule.duration_tolerance_seconds,
-                        fuzzy=rule.fuzzy,
-                        min_similarity=rule.min_similarity,
-                    )
-                )
-            elif isinstance(rule, FilenameRuleConfig):
-                specs.append(
-                    FilenameRuleSpec(
-                        id=rule.id,
-                        priority=rule.priority,
-                        weight=rule.weight,
-                        case_sensitive=rule.case_sensitive,
-                        strip_extension=rule.strip_extension,
-                    )
-                )
-            elif isinstance(rule, FastHashRuleConfig):
-                specs.append(FastHashRuleSpec(id=rule.id, priority=rule.priority, weight=rule.weight))
-            elif isinstance(rule, FullHashRuleConfig):
-                specs.append(FullHashRuleSpec(id=rule.id, priority=rule.priority, weight=rule.weight))
-        if not specs:
+        if not self._settings.rules:
             raise InvalidRequestError("matching requires at least one enabled rule with a positive weight")
-        policy = MatchingPolicy(rules=tuple(specs), accept_score=self._config.accept_score, limits=self._limits)
+        policy = MatchingPolicy(
+            rules=tuple(self._settings.rules),
+            accept_score=self._settings.accept_score,
+            limits=self._limits,
+        )
         return replace(policy, fingerprint=policy_fingerprint(policy))
 
     # ----------------------------------------------------------------- execute

@@ -106,9 +106,31 @@ def test_create_never_replaces_an_occupied_target() -> None:
     assert gateway.node(PHYSICAL + "/Playlists/Mix.m3u8").data == b"foreign"
 
 
-def test_create_is_unavailable_when_hardlink_probe_fails() -> None:
+def test_create_falls_back_to_exclusive_claim_when_hardlink_is_unavailable() -> None:
     gateway = make_gateway()
     gateway.hardlink_supported = False
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
+    publisher = adapter.playlist_publisher()
+    target = make_location(f"{CONFIGURED}/New/Mix.m3u8")
+    content = b"#EXTM3U\nnew\n"
+
+    assert asyncio.run(publisher.supports_create(target)) is True
+    asyncio.run(publisher.create(target, content))
+
+    created = gateway.node(f"{PHYSICAL}/New/Mix.m3u8")
+    assert created is not None and created.data == content
+    assert any(
+        command.startswith("mv -fT -- ") or command.startswith("mv --no-copy -fT -- ")
+        for command in gateway.shell_calls
+    )
+    assert not any(".syncope-playlist-stage-" in path for path in gateway.nodes)
+    assert not any(".syncope-probe-claim-" in path for path in gateway.nodes)
+
+
+def test_create_is_unavailable_when_exclusive_claim_and_rename_fail() -> None:
+    gateway = make_gateway()
+    gateway.hardlink_supported = False
+    gateway.rename_supported = False
     adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
     publisher = adapter.playlist_publisher()
     target = make_location(f"{CONFIGURED}/New/Mix.m3u8")
@@ -116,6 +138,53 @@ def test_create_is_unavailable_when_hardlink_probe_fails() -> None:
     assert asyncio.run(publisher.supports_create(target)) is False
     with pytest.raises(PlaylistPublishRejected):
         asyncio.run(publisher.create(target, b"#EXTM3U\n"))
+    assert gateway.node(f"{PHYSICAL}/New/Mix.m3u8") is None
+
+
+def test_claim_create_never_replaces_an_occupied_target() -> None:
+    gateway = make_gateway()
+    gateway.hardlink_supported = False
+    gateway.mkdirs(PHYSICAL + "/New")
+    gateway.put_file(PHYSICAL + "/New/Mix.m3u8", b"foreign", mtime=1_700_000_000)
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
+    publisher = adapter.playlist_publisher()
+    target = make_location(f"{CONFIGURED}/New/Mix.m3u8")
+
+    with pytest.raises(PlaylistPublishRejected):
+        asyncio.run(publisher.create(target, b"#EXTM3U\n"))
+    assert gateway.node(PHYSICAL + "/New/Mix.m3u8").data == b"foreign"
+
+
+def test_claim_create_cleans_a_partial_exclusive_claim() -> None:
+    gateway = make_gateway()
+    gateway.hardlink_supported = False
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
+    publisher = adapter.playlist_publisher()
+    target = make_location(f"{CONFIGURED}/New/Mix.m3u8")
+    assert asyncio.run(publisher.supports_create(target)) is True
+
+    gateway.publish_failure_code = 2
+    with pytest.raises(PlaylistPublishRejected):
+        asyncio.run(publisher.create(target, b"#EXTM3U\n"))
+    assert gateway.node(f"{PHYSICAL}/New/Mix.m3u8") is None
+
+
+def test_claim_create_cancellation_after_claim_leaves_a_marker() -> None:
+    gateway = make_gateway()
+    gateway.hardlink_supported = False
+    adapter = AndroidDevice(make_device(), serial="SERIAL", gateway=gateway)
+    publisher = adapter.playlist_publisher()
+    target = make_location(f"{CONFIGURED}/New/Mix.m3u8")
+    assert asyncio.run(publisher.supports_create(target)) is True
+
+    def cancel() -> None:
+        raise asyncio.CancelledError
+
+    gateway.before_rename_hook = cancel
+    with pytest.raises(PlaylistPublishUncertain):
+        asyncio.run(publisher.create(target, b"#EXTM3U\n"))
+    node = gateway.node(f"{PHYSICAL}/New/Mix.m3u8")
+    assert node is not None and node.data.startswith(b"#SYNCOPE-CLAIM ")
 
 
 def test_toybox_rename_fallback_preserves_inode_and_replaces_target() -> None:

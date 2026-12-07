@@ -28,6 +28,7 @@ from syncope.domain.devices.models import DeviceId, DeviceKind
 from syncope.domain.devices.scan import FilePrecondition, ScanIssue, ScanIssueKind
 from syncope.domain.paths.models import DeviceLocation
 from syncope.domain.playlists.models import PlaylistDiagnosticKind
+from syncope.domain.playlists.publish import claim_bytes
 from syncope.domain.snapshots.models import DeviceSnapshot, SnapshotResult, SnapshotScopeKind, TrackSnapshot
 from syncope.domain.tracks.models import TrackId
 
@@ -470,3 +471,16 @@ async def test_control_character_in_a_path_line_is_a_file_diagnostic(database: D
     outcome, reader, _, _ = await run_scan(database, {PLAYLIST: b"song\x01.mp3\n"}, task_id=TaskId("control"))
     assert outcome.skipped == 1 and reader.calls == [PLAYLIST]
     assert any(item.code is PlaylistDiagnosticKind.INVALID_PATH for item in outcome.diagnostics)
+
+
+async def test_unfinished_create_claim_is_skipped_not_imported(database: Database) -> None:
+    outcome, _, _, _ = await run_scan(
+        database,
+        {PLAYLIST: claim_bytes("0123456789abcdef0123456789abcdef")},
+        task_id=TaskId("claim"),
+    )
+    assert outcome.skipped == 1 and outcome.created == 0
+    assert any(
+        item.code is PlaylistDiagnosticKind.SCAN_ISSUE and "claim" in item.message for item in outcome.diagnostics
+    )
+    assert (await page(database)).items == ()

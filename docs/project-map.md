@@ -74,6 +74,10 @@ flowchart TD
   without writing by default. `--save` persists only eligible proposals.
 - **`playlists sync plan`** stores a sealed schema-v2 plan for ordinary playlist
   sync; full-sync playlist subplans use schema v3 with projected COPY guards.
+  `playlists.missing_entries: off|report|remove` applies only inside mirrored
+  track roots of the selected directory pair and only after exact targeted
+  observations; `report` adds a non-blocking issue, `remove` rewrites through the
+  guarded path, and `off` keeps the current blocking behavior.
 - **`playlists sync apply`** claims a stored plan, rechecks applicability and
   destinations before each step, publishes through platform-specific guarded
   primitives, verifies bytes, then compare-and-swap persists the pair link.
@@ -81,7 +85,17 @@ flowchart TD
   one catalog plus playlist plan and a separate immutable deletion plan, refuses
   deletion targets without `--confirm-deletes`, then executes catalog COPY,
   playlist writes, OmniDelete and the final database transaction through
-  `full_sync_runs` / `full_sync_actions`. It is fail-stop and has no resume.
+  `full_sync_runs` / `full_sync_actions`. It is fail-stop and has no resume. It
+  applies `full_sync.missing_entries` over the selected slot roots, can complete
+  an absent copy of an incomplete pair when `playlists.create_missing` is true
+  and persist its CAS link, and treats two proven-absent copies as informational.
+  Android create uses a verified hard link or an exclusive `#SYNCOPE-CLAIM`
+  marker plus a proven no-copy rename; an interrupted claim blocks the pair as
+  `playlist_create_claim_present` until it is inspected and removed.
+  With `full_sync.missing_playlists: delete`, a proven-absent master playlist
+  plans a guarded follower-file `playlist_delete` (or a verify-absence
+  `cleanup_only` retry), then removes catalog playlist rows before the final
+  commit and removes/disables the pair configuration with compare-and-swap.
 
 Android library scans are intentionally considered partial: receiving a `DONE`
 frame does not prove that directory enumeration was complete. `preserve_tree`
@@ -100,7 +114,7 @@ issue/conflict, never absence.
 | `src/syncope/application/playlists/` | Playlist scan/read use cases plus discovery and scoped playlist sync planning, apply, inspect, schema v3 projection and their ports. |
 | `src/syncope/application/deletion/` | Direct OmniDelete planning, guarded playlist/audio steps, codec, service, and repository ports. |
 | `src/syncope/infra/` | Port implementations: safe Windows filesystem access, Android ADB, metadata/hashing, temporary workspaces, and process ownership locks. |
-| `src/syncope/db/` | SQLAlchemy models, mappers, repositories, Unit of Work, and Alembic migrations for catalog, playlists, task journal, catalog sync, playlist sync, deletion, and full-sync run/action ledgers (head: `0012_full_sync`). |
+| `src/syncope/db/` | SQLAlchemy models, mappers, repositories, Unit of Work, and Alembic migrations for catalog, playlists, task journal, catalog sync, playlist sync, deletion, and full-sync run/action ledgers (head: `0013_full_sync_playlist_delete`). |
 | `src/syncope/config/` | Pydantic schemas, YAML loading and atomic writing, pair configurations, environment secrets, and runtime settings conversion. |
 | `src/syncope/bootstrap/` | Composition root for configuration, registry, transports, services, database, sync executor, full-sync planner/service, and startup/shutdown order. |
 | `src/syncope/ui/cli/` | CLI/JSON rendering and commands. Entry points live in `src/syncope/main.py`; `src/syncope/__main__.py` supports `python -m syncope`. |
@@ -148,7 +162,9 @@ configurable rules; playlist-pair discovery; scoped playlist sync with guarded
 creation/replacement and persisted links; sealed catalog sync plan/apply/inspect
 with a step ledger and bounded flat proof; explicit OmniDelete, device-only and
 DB-only deletion; and the composed Full sync with `full_sync.scope_policy`,
-playlist suppression/projected guards, one durable run ledger and no resume.
+`full_sync.missing_entries`, `full_sync.missing_playlists`, create-missing
+completion, playlist suppression/projected guards, `playlist_delete` cleanup, one
+durable run ledger and no resume.
 
 **Deferred or placeholders:** change reconciliation beyond the sealed
 create/delete modes, a Telegram UI, source/downloader plugins, and reports.
@@ -163,4 +179,6 @@ create/delete modes, a Telegram UI, source/downloader plugins, and reports.
 - `docs/adr/0031-playlist-sync.md` — playlist discovery and scoped sync plans, guarded publication, step ledger.
 - `docs/adr/0032-explicit-deletion.md` — OmniDelete and explicit deletion paths.
 - `docs/adr/0033-full-sync.md` — full-sync composition, run ledger and fail-stop policy.
+- `docs/adr/0034-playlist-missing-cleanup.md` — missing-entry modes, create-missing completion and master playlist deletion.
+- `docs/adr/0035-playlist-exclusive-claim-create.md` — portable Android create via exclusive claim and no-copy rename.
 - `docs/базовая концепция.txt` — original specification. Keep this file unchanged; record updates in ADRs.

@@ -34,6 +34,7 @@ from syncope.domain.sync.models import (
     SyncTopology,
 )
 from syncope.infra.adb.errors import AdbUncertainMutationError
+from syncope.infra.cache.sync_workspace import CatalogSyncWorkspace
 
 _NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 _FP = "a" * 64
@@ -178,7 +179,12 @@ async def test_target_collision_fails_first_action_without_mutation(database: Da
     pc_device = _FakeDevice(pc.device, {r"C:\Music\a.mp3": (b"1234", _NOW)})
     phone_device = _FakeDevice(phone.device, {"/storage/emulated/0/Music/a.mp3": (b"1234", _NOW)})
     registry, provider = await _prepared(database, plan, pc_device, phone_device)
-    executor = SyncExecutor(registry, provider, database.unit_of_work, temp_root=tmp_path)
+    executor = SyncExecutor(
+        registry,
+        provider,
+        database.unit_of_work,
+        workspace_factory=lambda: CatalogSyncWorkspace(tmp_path, max_cache_bytes=1024 * 1024 * 1024),
+    )
 
     result = await executor.execute(plan, task_id=TaskId("apply-task"))
 
@@ -201,7 +207,12 @@ async def test_later_target_collision_does_not_undo_first_copy(database: Databas
     )
     phone_device = _FakeDevice(phone.device, {"/storage/emulated/0/Music/b.mp3": (b"1234", _NOW)})
     registry, provider = await _prepared(database, plan, pc_device, phone_device)
-    executor = SyncExecutor(registry, provider, database.unit_of_work, temp_root=tmp_path)
+    executor = SyncExecutor(
+        registry,
+        provider,
+        database.unit_of_work,
+        workspace_factory=lambda: CatalogSyncWorkspace(tmp_path, max_cache_bytes=1024 * 1024 * 1024),
+    )
 
     result = await executor.execute(plan, task_id=TaskId("apply-task"))
 
@@ -227,7 +238,12 @@ async def test_postcheck_checks_target_facts_without_source_hash(database: Datab
     phone_device = _FakeDevice(phone.device, {})
     phone_device.after_push = lambda: pc_device.files.__setitem__(r"C:\Music\a.mp3", (b"changed after copy", _NOW))
     registry, provider = await _prepared(database, plan, pc_device, phone_device)
-    executor = SyncExecutor(registry, provider, database.unit_of_work, temp_root=tmp_path)
+    executor = SyncExecutor(
+        registry,
+        provider,
+        database.unit_of_work,
+        workspace_factory=lambda: CatalogSyncWorkspace(tmp_path, max_cache_bytes=1024 * 1024 * 1024),
+    )
 
     result = await executor.execute(plan, task_id=TaskId("apply-task"))
 
@@ -273,7 +289,12 @@ async def test_successful_apply_transitions_done(database: Database, tmp_path) -
     pc_device = _FakeDevice(pc.device, {r"C:\Music\a.mp3": (b"1234", _NOW)})
     phone_device = _FakeDevice(phone.device, {})
     registry, provider = await _prepared(database, plan, pc_device, phone_device)
-    executor = SyncExecutor(registry, provider, database.unit_of_work, temp_root=tmp_path)
+    executor = SyncExecutor(
+        registry,
+        provider,
+        database.unit_of_work,
+        workspace_factory=lambda: CatalogSyncWorkspace(tmp_path, max_cache_bytes=1024 * 1024 * 1024),
+    )
 
     result = await executor.execute(plan, task_id=TaskId("apply-task"))
 
@@ -297,7 +318,12 @@ async def test_uncertain_push_stops_before_the_next_pending_step(database: Datab
         "write uncertain", operation="push", path="x", stage="publish"
     )
     registry, provider = await _prepared(database, plan, pc_device, phone_device)
-    executor = SyncExecutor(registry, provider, database.unit_of_work, temp_root=tmp_path)
+    executor = SyncExecutor(
+        registry,
+        provider,
+        database.unit_of_work,
+        workspace_factory=lambda: CatalogSyncWorkspace(tmp_path, max_cache_bytes=1024 * 1024 * 1024),
+    )
 
     result = await executor.execute(plan, task_id=TaskId("apply-task"))
 
@@ -316,7 +342,12 @@ async def test_source_change_blocks_before_any_mutation(database: Database, tmp_
     pc_device = _FakeDevice(pc.device, {r"C:\Music\a.mp3": (b"different", _NOW)})
     phone_device = _FakeDevice(phone.device, {})
     registry, provider = await _prepared(database, plan, pc_device, phone_device)
-    executor = SyncExecutor(registry, provider, database.unit_of_work, temp_root=tmp_path)
+    executor = SyncExecutor(
+        registry,
+        provider,
+        database.unit_of_work,
+        workspace_factory=lambda: CatalogSyncWorkspace(tmp_path, max_cache_bytes=1024 * 1024 * 1024),
+    )
 
     result = await executor.execute(plan, task_id=TaskId("apply-task"))
 
@@ -332,7 +363,12 @@ async def test_android_to_windows_pull_then_push(database: Database, tmp_path) -
     pc_device = _FakeDevice(pc.device, {})
     phone_device = _FakeDevice(phone.device, {"/storage/emulated/0/Music/a.mp3": (b"1234", _NOW)})
     registry, provider = await _prepared(database, plan, pc_device, phone_device)
-    executor = SyncExecutor(registry, provider, database.unit_of_work, temp_root=tmp_path)
+    executor = SyncExecutor(
+        registry,
+        provider,
+        database.unit_of_work,
+        workspace_factory=lambda: CatalogSyncWorkspace(tmp_path, max_cache_bytes=1024 * 1024 * 1024),
+    )
 
     # Reverse the plan direction: Android is the source and Windows the target.
     reverse = replace(
@@ -385,9 +421,109 @@ async def test_local_conflict_does_not_block_an_independent_copy(database: Datab
     pc_device = _FakeDevice(pc.device, {r"C:\Music\a.mp3": (b"1234", _NOW)})
     phone_device = _FakeDevice(phone.device, {})
     registry, provider = await _prepared(database, plan, pc_device, phone_device)
-    executor = SyncExecutor(registry, provider, database.unit_of_work, temp_root=tmp_path)
+    executor = SyncExecutor(
+        registry,
+        provider,
+        database.unit_of_work,
+        workspace_factory=lambda: CatalogSyncWorkspace(tmp_path, max_cache_bytes=1024 * 1024 * 1024),
+    )
 
     result = await executor.execute(plan, task_id=TaskId("apply-task"))
 
     assert result.error is None and result.completed == 1 and result.complete
     assert phone_device.push_calls == ["/storage/emulated/0/Music/a.mp3"]
+
+
+class _RecordingWorkspace:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.max_cache_bytes = 1024 * 1024 * 1024
+        self.starts = 0
+        self.cleanups = 0
+        self.closes = 0
+        self.staging: list[str] = []
+        self.reserved: list[int] = []
+        self.released: list[int] = []
+        self.discarded: list[Path] = []
+        self.validated: list[tuple[Path, ...]] = []
+
+    async def start(self) -> None:
+        self.starts += 1
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def new_staging_path(self, raw_path: str) -> Path:
+        self.staging.append(raw_path)
+        return self.root / f"stage-{len(self.staging)}"
+
+    async def reserve(self, size: int) -> None:
+        self.reserved.append(size)
+
+    async def release(self, size: int) -> None:
+        self.released.append(size)
+
+    def discard(self, path: Path) -> None:
+        self.discarded.append(path)
+        path.unlink(missing_ok=True)
+
+    async def close(self) -> None:
+        self.closes += 1
+
+    async def cleanup_orphan_runs(self) -> int:
+        self.cleanups += 1
+        return 0
+
+    def ensure_outside_roots(self, managed_roots: tuple[Path, ...]) -> None:
+        self.validated.append(managed_roots)
+
+
+async def test_executor_uses_only_the_workspace_port_on_success(database: Database, tmp_path) -> None:
+    plan = _plan()
+    pc = make_entry("pc")
+    phone = make_entry("phone", kind=DeviceKind.ANDROID)
+    assert pc.device is not None and phone.device is not None
+    pc_device = _FakeDevice(pc.device, {r"C:\Music\a.mp3": (b"1234", _NOW)})
+    phone_device = _FakeDevice(phone.device, {})
+    registry, provider = await _prepared(database, plan, pc_device, phone_device)
+    workspace = _RecordingWorkspace(tmp_path)
+    created: list[_RecordingWorkspace] = []
+
+    def factory() -> _RecordingWorkspace:
+        created.append(workspace)
+        return workspace
+
+    executor = SyncExecutor(registry, provider, database.unit_of_work, workspace_factory=factory)
+
+    result = await executor.execute(plan, task_id=TaskId("apply-task"))
+
+    assert result.error is None and result.completed == 1 and result.complete
+    assert created == [workspace]
+    assert (workspace.cleanups, workspace.starts, workspace.closes) == (1, 1, 1)
+    assert workspace.staging == ["a.mp3"]
+    assert workspace.reserved == [4] and workspace.released == [4]
+    assert len(workspace.discarded) == 1
+    assert len(workspace.validated) == 1
+    assert workspace.validated[0] == (Path(r"C:\Music"),)
+
+
+async def test_workspace_is_started_then_closed_when_stopping_before_dispatch(database: Database, tmp_path) -> None:
+    plan = _plan()
+    pc = make_entry("pc")
+    phone = make_entry("phone", kind=DeviceKind.ANDROID)
+    assert pc.device is not None and phone.device is not None
+    pc_device = _FakeDevice(pc.device, {r"C:\Music\a.mp3": (b"1234", _NOW)})
+    phone_device = _FakeDevice(phone.device, {})
+    registry, provider = await _prepared(database, plan, pc_device, phone_device)
+    workspace = _RecordingWorkspace(tmp_path)
+    executor = SyncExecutor(
+        registry,
+        provider,
+        database.unit_of_work,
+        workspace_factory=lambda: workspace,
+    )
+
+    result = await executor.execute(plan, task_id=TaskId("apply-task"), is_stopping=lambda: True)
+
+    assert result.requires_new_plan and result.pending == 1
+    assert phone_device.push_calls == []
+    assert (workspace.cleanups, workspace.starts, workspace.closes) == (1, 1, 1)
+    assert workspace.staging == [] and workspace.reserved == []

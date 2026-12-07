@@ -10,9 +10,31 @@ from syncope.application.dto.tasks import TaskId
 from syncope.application.errors import InvalidRequestError
 from syncope.application.matching.ports import MatchingOutcome, MatchSide
 from syncope.application.matching.service import MatchingService
-from syncope.config.models import FilenameRuleConfig, MatchingConfig, TagsRuleConfig
+from syncope.application.settings.pairs import DirectoryPairs
+from syncope.application.settings.policies import MatchingSettings
+from syncope.config.converters import to_directory_pairs, to_matching_settings
+from syncope.config.models import (
+    AppConfig,
+    DevicesConfig,
+    FilenameRuleConfig,
+    MatchingConfig,
+    TagsRuleConfig,
+    WindowsDeviceConfig,
+)
 from syncope.config.pairs import DirectoryPairsConfig
 from syncope.domain.devices.models import DeviceKind
+
+
+def settings(config: MatchingConfig) -> MatchingSettings:
+    app = AppConfig(
+        schema_version=1,
+        devices=DevicesConfig(
+            master="pc",
+            items=(WindowsDeviceConfig(kind="windows", id="pc", name="pc"),),
+        ),
+        matching=config,
+    )
+    return to_matching_settings(app)
 
 
 def tags_config(*, accept_score: float | None = None, rule_id: str = "tags", weight: float = 1.0) -> MatchingConfig:
@@ -36,10 +58,10 @@ async def run(
     local: tuple = (),
     remote: tuple = (),
     *,
-    pairs: DirectoryPairsConfig | None = None,
+    pairs: DirectoryPairs | None = None,
 ) -> tuple[MatchingOutcome, list]:
     reads = FakeMatchingReads({MatchSide.LOCAL: local, MatchSide.REMOTE: remote})
-    service = MatchingService(FakeMatchingUoWFactory(reads), config, pairs)
+    service = MatchingService(FakeMatchingUoWFactory(reads), settings(config), pairs)
     preparation = service.prepare(make_entry("pc"), make_entry("phone", kind=DeviceKind.ANDROID), None)
     progress: list = []
     outcome = await service.execute(
@@ -191,30 +213,32 @@ async def test_no_positive_weight_rule_is_rejected_before_execution() -> None:
     config = MatchingConfig(
         rules=(TagsRuleConfig(id="tags", kind="tags", priority=10, weight=0.0),),
     )
-    service = MatchingService(FakeMatchingUoWFactory(FakeMatchingReads({})), config)
+    service = MatchingService(FakeMatchingUoWFactory(FakeMatchingReads({})), settings(config))
 
     with pytest.raises(InvalidRequestError, match="positive weight"):
         service.prepare(make_entry("pc"), make_entry("phone", kind=DeviceKind.ANDROID), None)
 
 
 async def test_pair_scope_is_restricted_to_pair_roots_and_exclusions() -> None:
-    pairs = DirectoryPairsConfig.model_validate(
-        {
-            "schema_version": 1,
-            "pairs": [
-                {
-                    "id": "pair",
-                    "slot": "music",
-                    "paths": {
-                        "pc": r"C:\Music",
-                        "phone": "/storage/emulated/0/Music",
-                    },
-                    "excluded": {"pc": [r"C:\Music\Skip"]},
-                }
-            ],
-        }
+    pairs = to_directory_pairs(
+        DirectoryPairsConfig.model_validate(
+            {
+                "schema_version": 1,
+                "pairs": [
+                    {
+                        "id": "pair",
+                        "slot": "music",
+                        "paths": {
+                            "pc": r"C:\Music",
+                            "phone": "/storage/emulated/0/Music",
+                        },
+                        "excluded": {"pc": [r"C:\Music\Skip"]},
+                    }
+                ],
+            }
+        )
     )
-    service = MatchingService(FakeMatchingUoWFactory(FakeMatchingReads({})), tags_config(), pairs)
+    service = MatchingService(FakeMatchingUoWFactory(FakeMatchingReads({})), settings(tags_config()), pairs)
     preparation = service.prepare(
         make_entry("pc"),
         make_entry("phone", kind=DeviceKind.ANDROID),
@@ -232,19 +256,21 @@ async def test_pair_scope_is_restricted_to_pair_roots_and_exclusions() -> None:
 
 
 async def test_pair_requires_both_selected_sides() -> None:
-    pairs = DirectoryPairsConfig.model_validate(
-        {
-            "schema_version": 1,
-            "pairs": [
-                {
-                    "id": "pair",
-                    "slot": "music",
-                    "paths": {"pc": r"C:\Music", "phone": "/storage/emulated/0/Music"},
-                }
-            ],
-        }
+    pairs = to_directory_pairs(
+        DirectoryPairsConfig.model_validate(
+            {
+                "schema_version": 1,
+                "pairs": [
+                    {
+                        "id": "pair",
+                        "slot": "music",
+                        "paths": {"pc": r"C:\Music", "phone": "/storage/emulated/0/Music"},
+                    }
+                ],
+            }
+        )
     )
-    service = MatchingService(FakeMatchingUoWFactory(FakeMatchingReads({})), tags_config(), pairs)
+    service = MatchingService(FakeMatchingUoWFactory(FakeMatchingReads({})), settings(tags_config()), pairs)
 
     with pytest.raises(InvalidRequestError, match="no path"):
         service.prepare(make_entry("pc"), make_entry("tablet", kind=DeviceKind.ANDROID), "pair")
@@ -265,8 +291,8 @@ async def test_policy_fingerprint_ignores_yaml_rule_order() -> None:
     )
     local = make_entry("pc")
     remote = make_entry("phone", kind=DeviceKind.ANDROID)
-    first_service = MatchingService(FakeMatchingUoWFactory(FakeMatchingReads({})), first)
-    second_service = MatchingService(FakeMatchingUoWFactory(FakeMatchingReads({})), second)
+    first_service = MatchingService(FakeMatchingUoWFactory(FakeMatchingReads({})), settings(first))
+    second_service = MatchingService(FakeMatchingUoWFactory(FakeMatchingReads({})), settings(second))
 
     assert (
         first_service.prepare(local, remote, None).policy.fingerprint

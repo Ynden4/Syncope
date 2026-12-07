@@ -14,6 +14,7 @@ import re
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 
+from syncope.application.codec_support import dumps_json
 from syncope.application.playlists.sync.discovery import (
     PlaylistCandidate,
     PlaylistPairProposal,
@@ -40,7 +41,8 @@ from syncope.application.playlists.sync.models import (
     PlaylistWrite,
     PlaylistWriteKind,
 )
-from syncope.config.pairs import PlaylistPairConfig
+from syncope.application.settings.enums import PlaylistMatchKind, PlaylistPairSource
+from syncope.application.settings.pairs import PlaylistPair, PlaylistRef, playlist_pair_payload
 from syncope.domain.devices.models import DeviceId, DeviceRoot, RootRole
 from syncope.domain.paths.models import DeviceLocation, location_keys
 from syncope.domain.playlists.models import PlaylistId
@@ -102,6 +104,8 @@ _TARGET_KINDS = {"file", "missing"}
 _MISSING_KEYS = {"kind", "location", "root"}
 _ROOT_KEYS = {"raw", "slot", "roles"}
 _LINK_KEYS = {"expected", "desired"}
+_PAIR_CONFIG_KEYS = {"id", "name", "source", "confidence", "matched_by", "master", "enabled", "refs"}
+_PAIR_REF_KEYS = {"playlist_id", "path", "name", "duplicates"}
 _V2_ISSUE_CODES = frozenset(
     {
         "playlist_create_wrong_direction",
@@ -147,6 +151,18 @@ def _string(value: object, context: str) -> str:
     if not isinstance(value, str):
         _fail(f"{context} must be a string")
     return value
+
+
+def _optional_string(value: object, context: str) -> str | None:
+    return None if value is None else _string(value, context)
+
+
+def _optional_number(value: object, context: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _fail(f"{context} must be a number or null")
+    return float(value)
 
 
 def _integer(value: object, context: str, *, minimum: int = 0) -> int:
@@ -341,11 +357,42 @@ def _missing_target(value: object, context: str) -> MissingPlaylistTarget:
         raise PlaylistPlanInvalidError(str(exc)) from exc
 
 
-def _pair_config(value: object, context: str) -> PlaylistPairConfig:
-    if not isinstance(value, dict):
-        _fail(f"{context} must be a JSON object")
+def _pair_ref(value: object, context: str) -> PlaylistRef:
+    payload = _object(value, _PAIR_REF_KEYS, context)
+    duplicates = _optional_string(payload["duplicates"], f"{context}.duplicates")
+    if duplicates not in (None, "off", "report", "remove"):
+        _fail(f"{context}.duplicates must be off, report, remove or null")
     try:
-        return PlaylistPairConfig.model_validate(value)
+        return PlaylistRef(
+            playlist_id=_optional_string(payload["playlist_id"], f"{context}.playlist_id"),
+            path=_string(payload["path"], f"{context}.path"),
+            name=_string(payload["name"], f"{context}.name"),
+            duplicates=cast(DuplicateMode, duplicates),
+        )
+    except Exception as exc:
+        raise PlaylistPlanInvalidError(f"{context} is not a valid playlist ref: {exc}") from exc
+
+
+def _pair_config(value: object, context: str) -> PlaylistPair:
+    payload = _object(value, _PAIR_CONFIG_KEYS, context)
+    refs_raw = payload["refs"]
+    if not isinstance(refs_raw, dict):
+        _fail(f"{context}.refs must be a JSON object")
+    refs = {
+        _string(device_id, f"{context}.refs key"): _pair_ref(ref, f"{context}.refs.{device_id}")
+        for device_id, ref in refs_raw.items()
+    }
+    try:
+        return PlaylistPair(
+            id=_string(payload["id"], f"{context}.id"),
+            name=_string(payload["name"], f"{context}.name"),
+            source=PlaylistPairSource(_string(payload["source"], f"{context}.source")),
+            matched_by=PlaylistMatchKind(_string(payload["matched_by"], f"{context}.matched_by")),
+            enabled=_boolean(payload["enabled"], f"{context}.enabled"),
+            refs=refs,
+            confidence=_optional_number(payload["confidence"], f"{context}.confidence"),
+            master=_optional_string(payload["master"], f"{context}.master"),
+        )
     except Exception as exc:
         raise PlaylistPlanInvalidError(f"{context} is not a valid playlist pair: {exc}") from exc
 
@@ -484,10 +531,8 @@ def _missing_payload(target: MissingPlaylistTarget) -> dict[str, object]:
     }
 
 
-def _pair_config_payload(pair: PlaylistPairConfig) -> dict[str, object]:
-    payload = pair.model_dump(mode="json", exclude={"refs"})
-    payload["refs"] = {device_id: ref.model_dump(mode="json") for device_id, ref in pair.refs.items()}
-    return payload
+def _pair_config_payload(pair: PlaylistPair) -> dict[str, object]:
+    return playlist_pair_payload(pair)
 
 
 def _link_payload(link: CreatedPairLink) -> dict[str, object]:
@@ -535,7 +580,7 @@ def encode_plan(plan: FrozenPlaylistPlan) -> str:
         "pairs": [_pair_payload(pair, plan.schema_version) for pair in _pairs(plan)],
         "writes": [_write_payload(write, plan.schema_version) for write in _writes(plan)],
     }
-    artifact = json.dumps(
+    artifact = dumps_json(
         payload,
         ensure_ascii=False,
         sort_keys=True,
@@ -761,7 +806,7 @@ def encode_discovery_proposal(proposal: PlaylistPairProposal) -> str:
     """Encode one discovery proposal as canonical JSON for the report ledger."""
     if type(proposal) is not PlaylistPairProposal:
         raise DiscoveryReportInvalidError("only a PlaylistPairProposal can be encoded")
-    return json.dumps(
+    return dumps_json(
         _proposal_payload(proposal),
         ensure_ascii=True,
         sort_keys=True,
@@ -801,7 +846,7 @@ def encode_discovery_report(report: DiscoveryReport) -> str:
         "proposals": [_proposal_payload(proposal) for proposal in report.proposals],
         "saved_count": report.saved_count,
     }
-    artifact = json.dumps(
+    artifact = dumps_json(
         payload,
         ensure_ascii=True,
         sort_keys=True,

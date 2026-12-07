@@ -10,17 +10,44 @@ from sqlalchemy.engine import make_url
 
 from syncope.application.dto.catalog import AndroidCatalogPolicy, CatalogHashingPolicy, CatalogPolicy
 from syncope.application.dto.playlists import PlaylistScanPolicy
+from syncope.application.matching.ports import (
+    FastHashRuleSpec,
+    FilenameRuleSpec,
+    FullHashRuleSpec,
+    MatchingRuleSpec,
+    TagsRuleSpec,
+)
+from syncope.application.settings.pairs import DirectoryPair, DirectoryPairs, PlaylistPair, PlaylistPairs, PlaylistRef
+from syncope.application.settings.policies import (
+    DeletionPlanningSettings,
+    DeletionPlaylistsPolicy,
+    DeletionPolicy,
+    FullSyncSettings,
+    MatchingSettings,
+    PlaylistSyncSettings,
+)
 from syncope.config import defaults
 from syncope.config.errors import ConfigValidationError
 from syncope.config.loader import validate_model
 from syncope.config.models import (
     AppConfig,
     ConflictPolicy,
+    DeletionConfig,
     DeviceConfig,
+    FastHashRuleConfig,
+    FilenameRuleConfig,
+    FullHashRuleConfig,
     MatchingConfig,
     MatchRuleConfig,
+    TagsRuleConfig,
 )
-from syncope.config.pairs import DirectoryPairsConfig, PlaylistPairsConfig, infer_device_kind
+from syncope.config.pairs import (
+    DirectoryPairsConfig,
+    PlaylistPairConfig,
+    PlaylistPairsConfig,
+    PlaylistRefConfig,
+    infer_device_kind,
+)
 from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, RootRole, device_path, path_key
 from syncope.domain.sync.models import SyncTopology
 from syncope.domain.tracks.models import TrackFormat
@@ -369,6 +396,97 @@ def domain_devices(config: AppConfig, directory_pairs: DirectoryPairsConfig) -> 
     )
 
 
+def to_directory_pairs(config: DirectoryPairsConfig) -> DirectoryPairs:
+    """Convert the persisted directory pair schema to application values."""
+    return DirectoryPairs(
+        schema_version=config.schema_version,
+        targets=dict(config.targets.root),
+        playlist_targets=dict(config.playlist_targets.root),
+        pairs=tuple(
+            DirectoryPair(
+                id=pair.id,
+                slot=pair.slot,
+                paths=dict(pair.paths),
+                excluded={device_id: tuple(paths) for device_id, paths in pair.excluded.root.items()},
+                roles={device_id: tuple(roles) for device_id, roles in pair.roles.items()},
+            )
+            for pair in config.pairs
+        ),
+    )
+
+
+def to_playlist_sync_settings(config: AppConfig) -> PlaylistSyncSettings:
+    """Build playlist planning settings from the YAML schema."""
+    return PlaylistSyncSettings(
+        devices_master=config.devices.master,
+        playlist_format=config.playlists.format,
+        playlist_extensions=frozenset(config.library.playlist_extensions),
+        audio_extensions=frozenset(config.library.audio_extensions),
+        create_missing=config.playlists.create_missing,
+        duplicates=config.playlists.duplicates,
+        missing_entries=config.playlists.missing_entries,
+        matching_fingerprint_payload=config.matching.model_dump(mode="json"),
+    )
+
+
+def to_playlist_pairs(config: PlaylistPairsConfig) -> PlaylistPairs:
+    """Convert the persisted pair schema to application values."""
+    return PlaylistPairs(
+        schema_version=config.schema_version,
+        pairs=tuple(
+            PlaylistPair(
+                id=pair.id,
+                name=pair.name,
+                source=pair.source,
+                matched_by=pair.matched_by,
+                enabled=pair.enabled,
+                refs={
+                    device_id: PlaylistRef(
+                        playlist_id=ref.playlist_id,
+                        path=ref.path,
+                        name=ref.name,
+                        duplicates=ref.duplicates,
+                    )
+                    for device_id, ref in pair.refs.items()
+                },
+                confidence=pair.confidence,
+                master=pair.master,
+            )
+            for pair in config.pairs
+        ),
+    )
+
+
+def from_playlist_pair(value: PlaylistPair) -> PlaylistPairConfig:
+    """Convert one application pair back to the persisted schema."""
+    return PlaylistPairConfig(
+        id=value.id,
+        name=value.name,
+        source=value.source,
+        matched_by=value.matched_by,
+        enabled=value.enabled,
+        refs={
+            device_id: PlaylistRefConfig(
+                playlist_id=ref.playlist_id,
+                path=ref.path,
+                name=ref.name,
+                duplicates=ref.duplicates,
+            )
+            for device_id, ref in value.refs.items()
+        },
+        confidence=value.confidence,
+        master=value.master,
+    )
+
+
+def from_playlist_pairs(value: PlaylistPairs) -> PlaylistPairsConfig:
+    """Convert application pair values back to the persisted schema."""
+    return PlaylistPairsConfig(
+        schema_version=value.schema_version,
+        pairs=tuple(from_playlist_pair(pair) for pair in value.pairs),
+    )
+
+
 def validate_playlist_pairs(config: AppConfig, playlist_pairs: PlaylistPairsConfig) -> None:
     """Check that playlist references use configured devices and platform paths."""
     by_id = {device.id: device for device in config.devices.items}
@@ -412,6 +530,65 @@ def enabled_matching_rules(config: AppConfig) -> tuple[MatchRuleConfig, ...]:
     return tuple(sorted((rule for rule in config.matching.rules if rule.enabled), key=lambda rule: rule.priority))
 
 
+def _matching_rule_spec(rule: MatchRuleConfig) -> MatchingRuleSpec:
+    if isinstance(rule, TagsRuleConfig):
+        return TagsRuleSpec(
+            id=rule.id,
+            priority=rule.priority,
+            weight=rule.weight,
+            duration_tolerance_seconds=rule.duration_tolerance_seconds,
+            fuzzy=rule.fuzzy,
+            min_similarity=rule.min_similarity,
+        )
+    if isinstance(rule, FilenameRuleConfig):
+        return FilenameRuleSpec(
+            id=rule.id,
+            priority=rule.priority,
+            weight=rule.weight,
+            case_sensitive=rule.case_sensitive,
+            strip_extension=rule.strip_extension,
+        )
+    if isinstance(rule, FastHashRuleConfig):
+        return FastHashRuleSpec(id=rule.id, priority=rule.priority, weight=rule.weight)
+    if isinstance(rule, FullHashRuleConfig):
+        return FullHashRuleSpec(id=rule.id, priority=rule.priority, weight=rule.weight)
+    raise ConfigValidationError(f"unsupported matching rule type: {type(rule).__name__}")
+
+
+def to_matching_settings(config: AppConfig) -> MatchingSettings:
+    """Build the application matching contract from the YAML schema."""
+    return MatchingSettings(
+        rules=tuple(_matching_rule_spec(rule) for rule in effective_matching_rules(config.matching)),
+        accept_score=config.matching.accept_score,
+        fingerprint_payload=config.matching.model_dump(mode="json"),
+    )
+
+
+def to_deletion_planning_settings(config: AppConfig) -> DeletionPlanningSettings:
+    """Build deletion planner settings from the YAML schema."""
+    return DeletionPlanningSettings(
+        policy=deletion_policy(config),
+        matching_accept_score=config.matching.accept_score,
+    )
+
+
+def to_deletion_playlists_policy(config: DeletionConfig) -> DeletionPlaylistsPolicy:
+    """Build the playlist purge policy used by deletion operations."""
+    return DeletionPlaylistsPolicy(purge=config.playlists.purge, unsupported=config.playlists.unsupported)
+
+
+def to_full_sync_settings(config: AppConfig) -> FullSyncSettings:
+    """Build full-sync settings from the YAML schema."""
+    full_sync = config.full_sync
+    return FullSyncSettings(
+        scope_policy=full_sync.scope_policy,
+        missing_entries=full_sync.missing_entries,
+        missing_playlists=full_sync.missing_playlists,
+        playlists_create_missing=config.playlists.create_missing,
+        deletion_playlists=to_deletion_playlists_policy(config.deletion),
+    )
+
+
 def _env_value(env: Mapping[str, str], name: str) -> str | None:
     value = env.get(name)
     if value is None or not value.strip():
@@ -443,6 +620,7 @@ __all__ = [
     "AdbOptions",
     "ConfigFiles",
     "DatabaseOptions",
+    "DeletionPolicy",
     "HashingPolicy",
     "LoggingOptions",
     "RuntimePaths",
@@ -457,25 +635,23 @@ __all__ = [
     "domain_devices",
     "effective_matching_rules",
     "enabled_matching_rules",
+    "from_playlist_pair",
+    "from_playlist_pairs",
     "hashing_policy",
     "logging_options",
     "playlist_policy",
     "resolved_database_url",
     "runtime_paths",
     "sync_topology",
+    "to_deletion_planning_settings",
+    "to_deletion_playlists_policy",
+    "to_directory_pairs",
+    "to_full_sync_settings",
+    "to_matching_settings",
+    "to_playlist_pairs",
+    "to_playlist_sync_settings",
     "validate_playlist_pairs",
 ]
-
-
-@dataclass(frozen=True, slots=True)
-class DeletionPolicy:
-    """Effective explicit-deletion configuration for one invocation."""
-
-    matched_copies: str
-    matching_min_score: float | None
-    playlists_purge: bool
-    playlists_unsupported: str
-    deprecated_alias: bool
 
 
 def deletion_policy(config: AppConfig) -> DeletionPolicy:

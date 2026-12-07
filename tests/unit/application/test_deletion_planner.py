@@ -14,6 +14,7 @@ from factories.playlists import make_playlist
 from factories.tracks import make_duration, make_tags
 from syncope.application.deletion.errors import DeletionInvalidTargetError
 from syncope.application.deletion.planner import DeletionPlanner
+from syncope.config.converters import to_deletion_planning_settings, to_matching_settings
 from syncope.config.models import AppConfig, DevicesConfig, WindowsDeviceConfig
 from syncope.db.database import Database
 from syncope.domain.devices.models import DeviceKind
@@ -60,18 +61,19 @@ async def _seed(database: Database, track: Track, playlist: PlaylistId | None = 
 def _planner(database: Database, entry, transport) -> DeletionPlanner:
     provider = FakeProvider()
     provider.devices[entry.device_id.value] = transport
+    config = AppConfig(
+        schema_version=1,
+        devices=DevicesConfig(
+            master="pc",
+            items=(WindowsDeviceConfig(kind="windows", id="pc", name="pc"),),
+        ),
+    )
     return DeletionPlanner(
         FakeRegistry(entry),
         provider,
         database.unit_of_work,
         object(),  # type: ignore[arg-type]
-        AppConfig(
-            schema_version=1,
-            devices=DevicesConfig(
-                master="pc",
-                items=(WindowsDeviceConfig(kind="windows", id="pc", name="pc"),),
-            ),
-        ),
+        to_deletion_planning_settings(config),
         None,
         lambda _entry, _transport: FakeReader(transport),
         lambda _device, _transport: FakePublisher(transport),
@@ -198,8 +200,8 @@ async def test_plan_omni_accepted_copy_uses_matching_service(database: Database)
         FakeRegistry(pc, phone),
         provider,
         database.unit_of_work,
-        MatchingService(database.unit_of_work, config.matching),
-        config,
+        MatchingService(database.unit_of_work, to_matching_settings(config)),
+        to_deletion_planning_settings(config),
         None,
         lambda _entry, _transport: FakeReader(_transport),
         lambda _device, _transport: FakePublisher(_transport),

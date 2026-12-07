@@ -22,7 +22,10 @@ from syncope.application.playlists.sync.errors import (
 from syncope.application.playlists.sync.models import TrackOccurrence
 from syncope.application.playlists.sync.pairing import DiscoveryReport, PlaylistPairDiscovery
 from syncope.application.playlists.sync.reads import PlaylistSyncReads, TranslationContext
+from syncope.application.settings.pairs import PlaylistPairs
+from syncope.config.converters import to_playlist_pairs
 from syncope.config.errors import ConfigConflictError
+from syncope.config.pair_adapters import ConfigPlaylistPairStore
 from syncope.config.pairs import PlaylistPairsConfig, PlaylistPairSource
 from syncope.config.pairs_store import PlaylistPairStore
 from syncope.domain.devices.models import DeviceId, DeviceKind, DeviceRoot
@@ -259,7 +262,7 @@ class FakeUoW:
 
 
 class FakeStore:
-    def __init__(self, snapshot: PlaylistPairsConfig, *, conflict: bool = False) -> None:
+    def __init__(self, snapshot: PlaylistPairs, *, conflict: bool = False) -> None:
         self.snapshot = snapshot
         self.conflict = conflict
         self.loads = 0
@@ -267,11 +270,11 @@ class FakeStore:
         self.rows = ()
         self.complete: bool | None = None
 
-    async def load_or_empty(self) -> PlaylistPairsConfig:
+    async def load_or_empty(self) -> PlaylistPairs:
         self.loads += 1
         return self.snapshot
 
-    async def merge_auto(self, detected, *, complete: bool = True) -> PlaylistPairsConfig:
+    async def merge_auto(self, detected, *, complete: bool = True) -> PlaylistPairs:
         self.merges += 1
         self.rows = tuple(detected)
         self.complete = complete
@@ -356,7 +359,7 @@ def setup_discovery(
         return reader
 
     reads = PlaylistSyncReads(lambda: uow, reader_factory)
-    store = save_store or FakeStore(PlaylistPairsConfig(schema_version=1, pairs=()))
+    store = save_store or FakeStore(PlaylistPairs(schema_version=1, pairs=()))
     discovery = PlaylistPairDiscovery(reads, registry, provider, store)
     return discovery, provider, pc_transport, phone_transport, store, uow
 
@@ -491,7 +494,7 @@ def test_discovery_save_preserves_manual_and_disabled_rows(tmp_path) -> None:
         encoding="utf-8",
     )
     store = PlaylistPairStore(pair_file)
-    discovery, _provider, _pc, _phone, _store, _uow = setup_discovery(save_store=store)
+    discovery, _provider, _pc, _phone, _store, _uow = setup_discovery(save_store=ConfigPlaylistPairStore(store))
     report = asyncio.run(discovery.discover(DeviceId("pc"), DeviceId("phone"), save=True))
     assert report.saved_count == 1
     loaded = asyncio.run(store.load())
@@ -507,7 +510,7 @@ def test_discovery_save_preserves_manual_and_disabled_rows(tmp_path) -> None:
 
 
 def test_discovery_save_conflict_is_not_retried() -> None:
-    store = FakeStore(PlaylistPairsConfig(schema_version=1, pairs=()), conflict=True)
+    store = FakeStore(PlaylistPairs(schema_version=1, pairs=()), conflict=True)
     discovery, _provider, _pc, _phone, _store, _uow = setup_discovery(save_store=store)
     with pytest.raises(ConfigConflictError):
         asyncio.run(discovery.discover(DeviceId("pc"), DeviceId("phone"), save=True))
@@ -515,29 +518,31 @@ def test_discovery_save_conflict_is_not_retried() -> None:
 
 
 def test_discovery_reserves_alias_equivalent_existing_sides() -> None:
-    snapshot = PlaylistPairsConfig.model_validate(
-        {
-            "schema_version": 1,
-            "pairs": [
-                {
-                    "id": "manual-1",
-                    "name": "Road Trip",
-                    "source": "manual",
-                    "confidence": None,
-                    "matched_by": "manual",
-                    "master": "pc",
-                    "enabled": True,
-                    "refs": {
-                        "pc": {"playlist_id": None, "path": PC_PLAYLIST, "name": "Road Trip"},
-                        "phone": {
-                            "playlist_id": None,
-                            "path": "/sdcard/Music/Playlists/Road Trip.m3u8",
-                            "name": "Road Trip",
+    snapshot = to_playlist_pairs(
+        PlaylistPairsConfig.model_validate(
+            {
+                "schema_version": 1,
+                "pairs": [
+                    {
+                        "id": "manual-1",
+                        "name": "Road Trip",
+                        "source": "manual",
+                        "confidence": None,
+                        "matched_by": "manual",
+                        "master": "pc",
+                        "enabled": True,
+                        "refs": {
+                            "pc": {"playlist_id": None, "path": PC_PLAYLIST, "name": "Road Trip"},
+                            "phone": {
+                                "playlist_id": None,
+                                "path": "/sdcard/Music/Playlists/Road Trip.m3u8",
+                                "name": "Road Trip",
+                            },
                         },
-                    },
-                }
-            ],
-        }
+                    }
+                ],
+            }
+        )
     )
     discovery, _provider, _pc, _phone, _store, _uow = setup_discovery(save_store=FakeStore(snapshot))
     report = asyncio.run(discovery.discover(DeviceId("pc"), DeviceId("phone"), save=False))

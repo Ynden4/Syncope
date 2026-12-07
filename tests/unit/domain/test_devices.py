@@ -10,7 +10,15 @@ from factories.devices import ANDROID_ROOT, WINDOWS_ROOT, make_android_device, m
 from factories.paths import make_canonical, make_location
 from factories.snapshots import make_snapshot
 from syncope.domain.devices.errors import EmptyDeviceIdError, EmptyDeviceRootError, InvalidDeviceRootsError
-from syncope.domain.devices.models import Device, DeviceId, DeviceKind, DeviceRoot, RootRole, roles_for_path
+from syncope.domain.devices.models import (
+    Device,
+    DeviceId,
+    DeviceKind,
+    DeviceRoot,
+    RootRole,
+    android_path_forms,
+    roles_for_path,
+)
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.devices.scan import FilePrecondition, ScanProgressCallback, ScanResult
 from syncope.domain.paths.models import CanonicalPath, DeviceLocation
@@ -240,3 +248,26 @@ class TestBaseDevicePort:
         assert await transport.read_slice(location, 0, 1) == b""
         assert (await transport.take_snapshot()).snapshot.device_id == transport.device_id
         assert (await transport.take_snapshot_for([location])).snapshot.device_id == transport.device_id
+
+
+def test_android_path_forms_expands_primary_storage_aliases() -> None:
+    forms = android_path_forms("/storage/emulated/0/Music/A.flac")
+    assert forms == frozenset(
+        {
+            "/storage/emulated/0/Music/A.flac",
+            "/sdcard/Music/A.flac",
+            "/storage/self/primary/Music/A.flac",
+            "/mnt/sdcard/Music/A.flac",
+            "/storage/emulated/legacy/Music/A.flac",
+        }
+    )
+
+
+def test_android_path_forms_normalizes_other_primary_aliases() -> None:
+    assert "/storage/emulated/0/Music/A.flac" in android_path_forms("/sdcard/Music/A.flac")
+    assert "/storage/emulated/0/Music/A.flac" in android_path_forms("/mnt/sdcard/Music/A.flac")
+
+
+def test_android_path_forms_keeps_secondary_users_and_foreign_paths() -> None:
+    assert android_path_forms("/storage/emulated/10/Music/A.flac") == frozenset({"/storage/emulated/10/Music/A.flac"})
+    assert android_path_forms(r"C:\Music\A.flac") == frozenset({r"C:\Music\A.flac"})

@@ -36,14 +36,8 @@ from syncope.application.playlists.sync.reads import (
     PlaylistSyncReads,
     identity_scope,
 )
-from syncope.config.pairs import (
-    PlaylistMatchKind,
-    PlaylistPairConfig,
-    PlaylistPairsConfig,
-    PlaylistPairSource,
-    PlaylistRefConfig,
-    infer_device_kind,
-)
+from syncope.application.settings.enums import PlaylistMatchKind, PlaylistPairSource
+from syncope.application.settings.pairs import PlaylistPair, PlaylistPairs, PlaylistRef, infer_device_kind
 from syncope.domain.devices.models import DeviceId, DeviceKind, path_key
 from syncope.domain.devices.ports import BaseDevice
 from syncope.domain.paths.models import DeviceLocation, location_keys
@@ -52,18 +46,18 @@ from syncope.exceptions import DomainError
 
 
 class PlaylistPairStoreProtocol(Protocol):
-    async def load_or_empty(self) -> PlaylistPairsConfig: ...
+    async def load_or_empty(self) -> PlaylistPairs: ...
 
     async def merge_auto(
         self,
-        detected: Sequence[PlaylistPairConfig],
+        detected: Sequence[PlaylistPair],
         *,
         complete: bool = True,
-    ) -> PlaylistPairsConfig: ...
+    ) -> PlaylistPairs: ...
 
 
 def reserved_sides(
-    snapshot: PlaylistPairsConfig,
+    snapshot: PlaylistPairs,
     registry: DeviceRegistryProtocol,
 ) -> set[tuple[str, str]]:
     reserved: set[tuple[str, str]] = set()
@@ -106,21 +100,21 @@ def _header_keys(entry: DeviceEntry, headers: Sequence[PlaylistHeader]) -> froze
     return frozenset(keys)
 
 
-def _row_for(proposal: PlaylistPairProposal, left_kind: DeviceKind) -> PlaylistPairConfig:
+def _row_for(proposal: PlaylistPairProposal, left_kind: DeviceKind) -> PlaylistPair:
     windows_candidate = proposal.left if left_kind is DeviceKind.WINDOWS else proposal.right
     refs = {
-        proposal.left.device_id.value: PlaylistRefConfig(
+        proposal.left.device_id.value: PlaylistRef(
             playlist_id=None if proposal.left.playlist_id is None else proposal.left.playlist_id.value,
             path=proposal.left.location.raw_path,
             name=proposal.left.name,
         ),
-        proposal.right.device_id.value: PlaylistRefConfig(
+        proposal.right.device_id.value: PlaylistRef(
             playlist_id=None if proposal.right.playlist_id is None else proposal.right.playlist_id.value,
             path=proposal.right.location.raw_path,
             name=proposal.right.name,
         ),
     }
-    return PlaylistPairConfig(
+    return PlaylistPair(
         id=proposal.pair_id,
         name=windows_candidate.name,
         source=PlaylistPairSource.AUTO,
@@ -346,8 +340,8 @@ class PlaylistPairDiscovery:
 
     @staticmethod
     def _validate_save_snapshot(
-        snapshot: PlaylistPairsConfig,
-        rows: Sequence[PlaylistPairConfig],
+        snapshot: PlaylistPairs,
+        rows: Sequence[PlaylistPair],
         existing_keys: set[tuple[str, str]],
     ) -> None:
         existing_ids = {pair.id for pair in snapshot.pairs}

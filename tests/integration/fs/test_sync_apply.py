@@ -29,6 +29,7 @@ from syncope.domain.sync.models import (
     SyncSlotScope,
     SyncTopology,
 )
+from syncope.infra.cache.sync_workspace import CatalogSyncWorkspace
 from syncope.infra.fs.windows_device import WindowsDevice
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows adapter integration test")
@@ -153,7 +154,12 @@ async def test_windows_to_android_copy_is_created_and_verified(tmp_path: Path) -
     provider = FakeProvider()
     provider.devices["pc"] = windows
     provider.devices["phone"] = android
-    executor = SyncExecutor(registry, provider, database.unit_of_work, temp_root=tmp_path)
+    executor = SyncExecutor(
+        registry,
+        provider,
+        database.unit_of_work,
+        workspace_factory=lambda: CatalogSyncWorkspace(tmp_path, max_cache_bytes=1024 * 1024 * 1024),
+    )
     result = await executor.execute(plan, task_id=TaskId("apply-task"))
 
     assert result.error is None and result.completed == 1 and result.complete

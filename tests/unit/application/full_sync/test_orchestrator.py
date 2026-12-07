@@ -225,6 +225,45 @@ async def test_deletion_failure_skips_database_cleanup() -> None:
     assert events == ["catalog_copy", "playlist_write"]
 
 
+async def test_failed_playlist_delete_stops_before_database_cleanup() -> None:
+    events: list[str] = []
+    deletion = _FakeDeletionExecutor(
+        DeletionExecutionReport(playlist_deletes=(GuardOutcome(DeletionStepState.FAILED, "deletion_stale_plan"),))
+    )
+    assert deletion.report.failed == 1
+    assert not deletion.report.ok
+    orchestrator = FullSyncOrchestrator(deletion)  # type: ignore[arg-type]
+    report = await orchestrator.run(
+        _full_plan(with_deletion=True),
+        run_catalog_copy=lambda: _record(events, "catalog_copy"),
+        run_playlist_write=lambda: _record(events, "playlist_write"),
+        run_database_cleanup=lambda: _record(events, "database_cleanup"),
+    )
+    assert report.error is not None
+    assert report.error.code == "full_sync_delete_failed"
+    assert events == ["catalog_copy", "playlist_write"]
+
+
+async def test_run_report_counts_playlist_deletes() -> None:
+    deletion = _FakeDeletionExecutor(
+        DeletionExecutionReport(
+            playlist_deletes=(
+                GuardOutcome(DeletionStepState.DONE),
+                GuardOutcome(DeletionStepState.DONE),
+            )
+        )
+    )
+    orchestrator = FullSyncOrchestrator(deletion)  # type: ignore[arg-type]
+    report = await orchestrator.run(
+        _full_plan(with_deletion=True),
+        run_catalog_copy=lambda: _record([], "catalog_copy"),
+        run_playlist_write=lambda: _record([], "playlist_write"),
+        run_database_cleanup=lambda: _record([], "database_cleanup"),
+    )
+    assert report.ok
+    assert report.playlist_deletes == 2
+
+
 async def test_phase_lifecycle_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     logging.getLogger("syncope.application.full_sync.orchestrator").disabled = False
     caplog.set_level(logging.INFO, logger="syncope")
